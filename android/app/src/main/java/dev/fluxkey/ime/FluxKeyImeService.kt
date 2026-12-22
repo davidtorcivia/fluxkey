@@ -144,6 +144,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
      * Android 14 to 17 send nothing but UI_HIDDEN and BACKGROUND. UI_HIDDEN can come each time the keyboard closes. That
      * is too often to load the model again, and most of it is file pages that the system can drop by itself.
      */
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND) model.free()
