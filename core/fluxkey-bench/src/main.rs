@@ -4,8 +4,10 @@
 //!   fluxkey-bench compile-assets <freq_file> <bigram_file_or_dash> <out_dir>
 //!   fluxkey-bench bench [lexicon.flx] [ngram.fln]
 //!   fluxkey-bench eval <corpus.txt>|--personal|--repeat|--pairs FILE [options]     (accuracy; see `eval.rs`)
+//!   fluxkey-bench neural <corpus.txt> --gguf F [options]   (tap decoder alone; see `neural.rs`)
 
 mod eval;
+mod neural;
 mod repeat;
 
 use std::collections::HashMap;
@@ -33,6 +35,7 @@ fn main() {
             compile_assets(&args[2], &args[3], &args[4]);
         }
         Some("eval") => eval::main(&args[2..]),
+        Some("neural") => neural::main(&args[2..]),
         Some("bench") | None => {
             let lex_path = args.get(2).map(|s| s.as_str());
             let ngram_path = args.get(3).map(|s| s.as_str());

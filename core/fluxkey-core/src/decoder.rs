@@ -4,9 +4,11 @@
 use std::collections::HashMap;
 
 use crate::brain::{alpha_key, differs_in_first_case_only, has_inner_capital, PersonalBrain};
+use crate::gguf_lm::CharMix;
 use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
 use crate::lm::HybridLanguageModel;
 use crate::spatial::{SpatialModel, EVIDENCE_TEMPERATURE};
+use crate::tap_lm::Capitals;
 use crate::types::{letter_idx, AppCategory, Candidate, CommitAction, LetterCase, RetroactiveEdit, TapPoint};
 
 // A* heuristic beam pruning keeps top high-frequency long words alive at width 72 (~25% leaner than 96!).
@@ -318,6 +320,25 @@ impl WordDecoder {
             apos_idx += 1;
         }
         out
+    }
+
+    /// The word being typed as input for `TapDecoder::set_taps`. Letters that were already in the text are
+    /// certain. Typed apostrophes are left out: the tap protocol has none, the network spells them itself.
+    pub fn tap_mixes(&self, spatial: &SpatialModel, sharpness: f32) -> Vec<CharMix> {
+        let mix = |(i, &tap): (usize, &TapPoint)| {
+            let touch = if i < self.seeded { None } else { CharMix::from_spatial(spatial, tap, sharpness) };
+            touch.or_else(|| CharMix::letter(spatial.nearest_char(tap))).unwrap_or_default()
+        };
+        self.taps.iter().enumerate().map(mix).collect()
+    }
+
+    /// Capitals the user typed. One that the keyboard added at a sentence start says nothing about the word.
+    pub fn typed_capitals(&self) -> Capitals {
+        match self.word_case() {
+            WordCase::Upper => Capitals::All,
+            WordCase::Title if !self.starts_with_auto_capital() => Capitals::First,
+            _ => Capitals::Any,
+        }
     }
 
     /// Seed decoder state from an existing prefix right before the cursor (e.g., user backspaced

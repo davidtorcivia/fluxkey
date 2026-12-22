@@ -8,6 +8,7 @@ pub mod lexicon;
 pub mod lm;
 pub mod mmap;
 pub mod spatial;
+pub mod tap_lm;
 pub mod types;
 
 pub use engine::FluxKeyEngine;

@@ -577,14 +577,21 @@ impl SpatialModel {
         (dx * dx + dy * dy).sqrt()
     }
 
+    /// Log-likelihood of `tap` when aiming for letter `key_idx`, up to a constant shared by all keys. Unlike
+    /// [`Self::key_log_prob`] it is not flattened, so differences are real odds.
+    #[inline]
+    pub fn key_log_likelihood(&self, tap: TapPoint, key_idx: usize) -> f32 {
+        let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
+        self.active_gaussian(key_idx).log_likelihood(ax, ay)
+    }
+
     /// Nearest physical key to a tap (hand-drift-compensated, log-likelihood maximizing so
     /// high-variance keys cannot steal taps from low-variance neighbors), used for raw literal echo.
     pub fn nearest_char(&self, tap: TapPoint) -> char {
         let mut best_idx = 0usize;
         let mut best_ll = f32::NEG_INFINITY;
         for k in 0..26 {
-            let (ax, ay) = self.adjusted_coords_for_key(tap, k);
-            let ll = self.active_gaussian(k).log_likelihood(ax, ay);
+            let ll = self.key_log_likelihood(tap, k);
             if ll > best_ll {
                 best_ll = ll;
                 best_idx = k;

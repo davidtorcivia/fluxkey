@@ -279,6 +279,48 @@ enum SpaceMode {
     LeadingBpe,
 }
 
+/// Why a call that runs the network returned no result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Halt {
+    /// The caller's `stop` closure fired. Asking again continues with the steps already done.
+    Stopped,
+    /// The request cannot be answered. Repeating it unchanged fails again.
+    Failed(&'static str),
+}
+
+/// Input for one KV slot: a vocabulary token, or a blend of letter embeddings standing for one tap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Slot {
+    Token(usize),
+    Mix(CharMix),
+}
+
+/// Up to four letters (`0..26`) with weights summing to 1; unused entries have weight 0.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CharMix {
+    pub letters: [u8; 4],
+    pub weights: [f32; 4],
+}
+
+/// Token ids of the tap-decoding protocol (see `tap_lm.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapTokens {
+    /// Start of the tap section.
+    pub xbu: usize,
+    /// End of the taps, start of the word.
+    pub xbc: usize,
+    /// End of the word.
+    pub xec: usize,
+    /// The bare U+2581 token.
+    pub space: usize,
+    /// `<CHAR_A>`..`<CHAR_Z>`.
+    pub chars: [usize; 26],
+}
+
+/// KV slots available to tap-decoding models, whatever `llama.context_length` says: RoPE has no
+/// table to run out of, and 144 context characters + 40 taps + a 10-token word must fit.
+const TAP_SEQ_LEN: usize = 256;
+
 /// Incremental KV-cached Llama Transformer loaded from GGUF (zero-copy `mmap` backed!).
 pub struct GgufTransformerLm {
     data: MappedBytes,
@@ -289,6 +331,16 @@ pub struct GgufTransformerLm {
     layers: Vec<LayerTensors>,
     cfg: LlamaConfig,
     token_to_id: HashMap<String, usize>,
+    /// Embedded SentencePiece model; `None` falls back to greedy longest-match over the GGUF vocab.
+    spm: Option<SpmTokenizer>,
+    /// Token texts by id.
+    pieces: Vec<String>,
+    /// `Ok` when the model can decode taps, otherwise why it cannot.
+    tap: Result<TapTokens, String>,
+    /// Dequantised `<CHAR_x>` embedding rows `[26 * dim]` (empty unless `tap` is `Ok`).
+    char_embd: Vec<f32>,
+    /// Transformer steps run since load.
+    forwards: u64,
     /// Pre-indexed list of clean alphabetic whole-word tokens `(token_id, word)` for ultra-fast
     /// NEON next-word prediction directly from `cached_hidden`!
     next_word_candidates: Vec<(usize, String)>,
@@ -298,7 +350,7 @@ pub struct GgufTransformerLm {
     /// Compact anchor token set (~36 tokens) for fast local log-partition estimation on multi-subword probes.
     anchor_token_ids: Vec<usize>,
     space_mode: SpaceMode,
-    /// True on ARMv8.2+ CPUs supporting hardware `sdot` (`vdotq_s32`) instructions.
+    /// True when the CPU has an int8 x int8 kernel: ARMv8.2 `sdot`, or AVX2+FMA+F16C on x86-64.
     has_dotprod: bool,
     /// Precomputed RoPE `cos` & `sin` tables `[max_seq_len * (head_dim / 2)]` (0 trig calls per token!).
     rope_cos: Vec<f32>,
@@ -307,10 +359,10 @@ pub struct GgufTransformerLm {
     mlp_worker: Option<MlpWorker>,
 
     // Persistent incremental F16 KV-cache across typing context (50% less RAM & memory bandwidth!).
-    cached_tokens: Vec<usize>,
+    cached: Vec<Slot>,
     k_cache: Vec<Vec<u16>>, // [layer][pos * kv_dim] IEEE-754 binary16
     v_cache: Vec<Vec<u16>>, // [layer][pos * kv_dim] IEEE-754 binary16
-    cached_hidden: Vec<f32>, // Final RMSNorm'd hidden state after `cached_tokens`
+    cached_hidden: Vec<f32>, // Final RMSNorm'd hidden state after `cached`
     has_cached_hidden: bool,
     /// Pre-scored token logits for `cached_hidden` computed during background prewarm,
     /// turning ambiguous Spacebar neural reranking into an O(1) ~15 ns lookup!
@@ -338,7 +390,7 @@ impl std::fmt::Debug for GgufTransformerLm {
             .field("vocab_size", &self.cfg.vocab_size)
             .field("dim", &self.cfg.dim)
             .field("n_layers", &self.cfg.n_layers)
-            .field("cached_len", &self.cached_tokens.len())
+            .field("cached_len", &self.cached.len())
             .finish()
     }
 }
@@ -369,6 +421,8 @@ impl GgufTransformerLm {
 
         let mut kv_u32: HashMap<String, u32> = HashMap::new();
         let mut kv_f32: HashMap<String, f32> = HashMap::new();
+        let mut kv_str: HashMap<String, String> = HashMap::new();
+        let mut spm_proto: Option<&[u8]> = None;
         let mut tokens: Vec<String> = Vec::new();
         let mut scores: Vec<f32> = Vec::new();
         let mut alignment: usize = 32;
@@ -398,6 +452,10 @@ impl GgufTransformerLm {
                     let v = r.u64()?;
                     kv_u32.insert(key, v.min(u32::MAX as u64) as u32);
                 }
+                8 if key.starts_with("keyboardlm.") || key.starts_with("llama.") => {
+                    let v = r.gguf_str()?;
+                    kv_str.insert(key, v);
+                }
                 9 => {
                     // Array
                     let elem_type = r.u32()?;
@@ -412,6 +470,8 @@ impl GgufTransformerLm {
                         for _ in 0..len {
                             scores.push(r.f32()?);
                         }
+                    } else if key == "keyboardlm.ext_tokenizer_data" && elem_type <= 1 {
+                        spm_proto = Some(r.bytes(len)?);
                     } else {
                         for _ in 0..len {
                             r.skip_gguf_value(elem_type, 1)?;
@@ -496,11 +556,41 @@ impl GgufTransformerLm {
             return Err("head_dim must be even and >= 2 for RoPE".into());
         }
 
-        let max_seq_len = (kv_u32
+        if let Some(&n_rot) = kv_u32.get("llama.rope.dimension_count") {
+            if n_rot as usize != head_dim {
+                return Err(format!("llama.rope.dimension_count is {n_rot}, expected {head_dim}"));
+            }
+        }
+
+        // The embedded SentencePiece model is authoritative: its ids are what the network saw. If it
+        // cannot be read, context re-ranking still works on `tokenizer.ggml.tokens`; only tap
+        // decoding needs the exact ids.
+        let spm = match kv_str.get("keyboardlm.ext_tokenizer_type").map(String::as_str) {
+            Some("sentencepiece") => spm_proto
+                .ok_or_else(|| "missing keyboardlm.ext_tokenizer_data".to_string())
+                .and_then(SpmTokenizer::from_proto),
+            _ => Err("model embeds no SentencePiece tokenizer".to_string()),
+        };
+        if let Ok(spm) = &spm {
+            tokens = spm.pieces.iter().map(|p| p.text.clone()).collect();
+        }
+
+        let features: Vec<&str> = kv_str
+            .get("keyboardlm.features")
+            .map(|f| f.split_ascii_whitespace().collect())
+            .unwrap_or_default();
+        let wants_taps = ["xbu_char_autocorrect_v1", "char_embed_mixing_v1"]
+            .iter()
+            .all(|f| features.contains(f));
+
+        let mut max_seq_len = (kv_u32
             .get("llama.context_length")
             .copied()
             .unwrap_or(128) as usize)
             .clamp(8, 256); // Cap KV memory for mobile IME RAM budget!
+        if wants_taps {
+            max_seq_len = TAP_SEQ_LEN;
+        }
         let rms_eps = kv_f32
             .get("llama.attention.layer_norm_rms_epsilon")
             .copied()
@@ -509,9 +599,25 @@ impl GgufTransformerLm {
             .get("llama.rope.freq_base")
             .copied()
             .unwrap_or(10_000.0);
+        // Linear RoPE scaling divides positions by the factor. NTK/YaRN variants are not implemented.
+        let rope_factor = kv_f32
+            .get("llama.rope.scaling.factor")
+            .or_else(|| kv_f32.get("llama.rope.scale_linear"))
+            .copied()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(1.0);
+        let rope_scaling = kv_str.get("llama.rope.scaling.type").map(String::as_str);
+        let rope_supported = matches!(rope_scaling, None | Some("none") | Some("linear"));
+        let rope_factor = if rope_supported && rope_scaling != Some("none") {
+            rope_factor
+        } else {
+            1.0
+        };
+        // The tap protocol fixes `<s>` at 1 whatever the GGUF says.
         let bos_token_id = kv_u32
             .get("tokenizer.ggml.bos_token_id")
             .copied()
+            .filter(|_| !wants_taps)
             .unwrap_or(1) as usize;
         let eos_token_id = kv_u32
             .get("tokenizer.ggml.eos_token_id")
@@ -541,7 +647,9 @@ impl GgufTransformerLm {
             }
             token_to_id.insert(tok.clone(), i);
         }
-        let space_mode = if trail_sp >= lead_sp && trail_sp >= lead_bpe && trail_sp > 0 {
+        let space_mode = if features.contains(&"inverted_space") {
+            SpaceMode::TrailingSp
+        } else if trail_sp >= lead_sp && trail_sp >= lead_bpe && trail_sp > 0 {
             SpaceMode::TrailingSp
         } else if lead_bpe > lead_sp {
             SpaceMode::LeadingBpe
@@ -613,6 +721,15 @@ impl GgufTransformerLm {
             }
             Ok(tv)
         };
+        // `dims` are GGUF order: row length first.
+        let get_matrix = |name: &str, cols: usize, rows: usize| -> Result<TensorView, String> {
+            let tv = get_view(name)?;
+            let quantised = matches!(tv.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0);
+            if tv.dims != [cols, rows] || (quantised && cols % 32 != 0) {
+                return Err(format!("tensor '{name}' is {:?}, expected [{cols}, {rows}]", tv.dims));
+            }
+            Ok(tv)
+        };
         let load_norm = |name: &str| -> Result<Vec<f32>, String> {
             let tv = get_view(name)?;
             let slice = &data[tensor_data_offset + tv.offset..tensor_data_offset + tv.offset + tv.nbytes];
@@ -624,22 +741,13 @@ impl GgufTransformerLm {
             Ok(vec)
         };
 
-        // A projection matrix must really hold `rows x cols` weights. This also bounds `dim`,
-        // `hidden_dim` and the buffers sized from them by the size of the file.
-        let get_matrix = |name: &str, cols: usize, rows: usize| -> Result<TensorView, String> {
-            let tv = get_view(name)?;
-            if matches!(tv.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0) && cols % 32 != 0 {
-                return Err(format!("quantized tensor '{name}' needs a row length divisible by 32"));
-            }
-            if tv.nbytes < tv.ggml_type.byte_size(cols).saturating_mul(rows) {
-                return Err(format!("tensor '{name}' is smaller than {rows}x{cols}"));
-            }
-            Ok(tv)
-        };
-
-        let token_embd = get_view("token_embd.weight")?;
+        let vocab_rows = tensors
+            .get("token_embd.weight")
+            .and_then(|t| t.dims.get(1).copied())
+            .ok_or("missing token_embd.weight")?;
+        let token_embd = get_matrix("token_embd.weight", dim, vocab_rows)?;
         let output_weight = if tensors.contains_key("output.weight") {
-            get_view("output.weight")?
+            get_matrix("output.weight", dim, vocab_rows)?
         } else {
             token_embd.clone()
         };
@@ -691,7 +799,7 @@ impl GgufTransformerLm {
             let base = pos * rope_half;
             let pf = pos as f32;
             for i in 0..rope_half {
-                let (s, c) = (pf * freqs[i]).sin_cos();
+                let (s, c) = (pf / rope_factor * freqs[i]).sin_cos();
                 rope_cos[base + i] = c;
                 rope_sin[base + i] = s;
             }
@@ -712,8 +820,42 @@ impl GgufTransformerLm {
 
         #[cfg(target_arch = "aarch64")]
         let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let has_dotprod = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c");
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let has_dotprod = false;
+
+        // Tap decoding is only offered when the whole protocol is known to be reproduced exactly.
+        let tap = resolve_tap_tokens(&features, spm.as_ref().map_err(String::as_str), vocab_rows).and_then(|t| {
+            if !rope_supported {
+                return Err(format!("unsupported RoPE scaling {:?}", rope_scaling.unwrap_or("")));
+            }
+            // Biases, RoPE frequency tables or extra norms would be silently ignored below.
+            let known = |n: &str| match n.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
+                Some((_, part)) => matches!(
+                    part,
+                    "attn_norm.weight" | "attn_q.weight" | "attn_k.weight" | "attn_v.weight"
+                        | "attn_output.weight" | "ffn_norm.weight" | "ffn_gate.weight"
+                        | "ffn_up.weight" | "ffn_down.weight"
+                ),
+                None => matches!(n, "token_embd.weight" | "output.weight" | "output_norm.weight"),
+            };
+            match tensors.keys().find(|n| !known(n)) {
+                Some(n) => Err(format!("unexpected tensor '{n}'")),
+                None => Ok(t),
+            }
+        });
+        let mut char_embd = Vec::new();
+        if let Ok(t) = &tap {
+            char_embd = vec![0.0_f32; 26 * dim];
+            for (row, &tid) in char_embd.chunks_exact_mut(dim).zip(&t.chars) {
+                if !read_embedding_row_into(&data, tensor_data_offset, &token_embd, tid, row) {
+                    return Err("cannot read letter embeddings".into());
+                }
+            }
+        }
 
         #[cfg(target_arch = "aarch64")]
         let mlp_worker = if has_dotprod && hidden_dim >= 256 {
@@ -743,6 +885,11 @@ impl GgufTransformerLm {
                 bos_token_id,
             },
             token_to_id,
+            spm: spm.ok(),
+            pieces: tokens,
+            tap,
+            char_embd,
+            forwards: 0,
             next_word_candidates,
             sentinel_token_ids,
             anchor_token_ids,
@@ -752,7 +899,7 @@ impl GgufTransformerLm {
             rope_sin,
             #[cfg(target_arch = "aarch64")]
             mlp_worker,
-            cached_tokens: Vec::new(),
+            cached: Vec::with_capacity(max_seq_len),
             k_cache,
             v_cache,
             cached_hidden: vec![0.0_f32; dim],
@@ -777,8 +924,188 @@ impl GgufTransformerLm {
         self.cfg.vocab_size
     }
 
-    /// Greedy longest-match SentencePiece (`▁` leading or `inverted_space` trailing) / BPE (`Ġ`) encoder.
+    /// Token ids of the tap protocol, or why this model cannot decode taps.
+    pub fn tap_tokens(&self) -> Result<&TapTokens, &str> {
+        self.tap.as_ref().map_err(String::as_str)
+    }
+
+    pub fn supports_tap_decoding(&self) -> bool {
+        self.tap.is_ok()
+    }
+
+    /// Token texts by id; may be shorter than `n_logits()` when the matrices are padded.
+    pub fn pieces(&self) -> &[String] {
+        &self.pieces
+    }
+
+    pub fn n_logits(&self) -> usize {
+        self.output_weight.dims[1]
+    }
+
+    pub fn bos_token(&self) -> usize {
+        self.cfg.bos_token_id
+    }
+
+    /// Transformer steps run since load.
+    pub fn forward_count(&self) -> u64 {
+        self.forwards
+    }
+
+    /// Number of KV slots available.
+    pub fn max_slots(&self) -> usize {
+        self.cfg.max_seq_len
+    }
+
+    /// Make the KV cache hold exactly `want`, reusing the longest shared prefix.
+    ///
+    /// With `need_hidden` the hidden state after the last slot is valid too, which can cost one
+    /// repeated step. `stop` is polled before every step; whatever ends the call early, the slots
+    /// finished so far stay valid and a later call continues from there.
+    pub fn sync_slots(
+        &mut self,
+        want: &[Slot],
+        need_hidden: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), Halt> {
+        let mut common = self.cached.iter().zip(want).take_while(|(a, b)| a == b).count();
+        let complete = common == want.len();
+        if complete && need_hidden && !(self.cached.len() == common && self.has_cached_hidden) {
+            common = common.saturating_sub(1);
+        }
+        self.truncate_slots(common);
+        for &slot in &want[common..] {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            self.push_slot(slot)
+                .ok_or(Halt::Failed("invalid slot or KV cache full"))?;
+        }
+        Ok(())
+    }
+
+    /// Drop KV slots from `len` on. Their contents are overwritten by the next `push_slot`.
+    pub fn truncate_slots(&mut self, len: usize) {
+        if len < self.cached.len() {
+            self.cached.truncate(len);
+            self.forget_hidden();
+        }
+    }
+
+    fn forget_hidden(&mut self) {
+        self.has_cached_hidden = false;
+        self.logit_cache_valid = false;
+        self.cached_tid_logits.clear();
+    }
+
+    /// Append one slot and run the decoder on it. `None` if the cache is full or the slot invalid.
+    pub fn push_slot(&mut self, slot: Slot) -> Option<()> {
+        let pos = self.cached.len();
+        if pos >= self.cfg.max_seq_len {
+            return None;
+        }
+        self.forget_hidden();
+        let ok = match slot {
+            Slot::Token(t) => self.forward_one_token_into_cached(t, pos),
+            Slot::Mix(m) => self.load_mix(&m) && self.run_layers(pos),
+        };
+        if !ok {
+            return None;
+        }
+        self.has_cached_hidden = true;
+        self.cached.push(slot);
+        Some(())
+    }
+
+    /// Weighted sum of `<CHAR_x>` embedding rows into `buf_x`.
+    fn load_mix(&mut self, mix: &CharMix) -> bool {
+        let dim = self.cfg.dim;
+        self.buf_x.fill(0.0);
+        let mut used = false;
+        for (&l, &w) in mix.letters.iter().zip(&mix.weights) {
+            let start = l as usize * dim;
+            let Some(row) = self.char_embd.get(start..start + dim) else {
+                return false;
+            };
+            if w > 0.0 {
+                used = true;
+                for (o, &e) in self.buf_x.iter_mut().zip(row) {
+                    *o += w * e;
+                }
+            }
+        }
+        used
+    }
+
+    /// Logits over the whole vocabulary after the last pushed slot. `out` must hold `n_logits()`.
+    pub fn logits_into(&mut self, out: &mut [f32]) -> bool {
+        if !self.has_cached_hidden || out.len() != self.n_logits() {
+            return false;
+        }
+        matvec_view_fast(
+            &self.data,
+            self.tensor_data_offset,
+            &self.output_weight,
+            &self.cached_hidden,
+            out,
+            &mut self.buf_xq,
+            &mut self.buf_xs,
+            self.has_dotprod,
+            false,
+            #[cfg(target_arch = "aarch64")]
+            self.mlp_worker.as_ref(),
+        );
+        true
+    }
+
+    /// `f16` values needed to save one KV slot with `save_slot`.
+    pub fn slot_row_len(&self) -> usize {
+        2 * self.cfg.n_layers * self.kv_dim()
+    }
+
+    fn kv_dim(&self) -> usize {
+        self.cfg.dim / self.cfg.n_heads * self.cfg.n_kv_heads
+    }
+
+    /// Append the keys and values of slot `pos` to `out`.
+    pub fn save_slot(&self, pos: usize, out: &mut Vec<u16>) {
+        let kd = self.kv_dim();
+        for (k, v) in self.k_cache.iter().zip(&self.v_cache) {
+            out.extend_from_slice(&k[pos * kd..(pos + 1) * kd]);
+            out.extend_from_slice(&v[pos * kd..(pos + 1) * kd]);
+        }
+    }
+
+    /// Append a slot whose keys and values were saved earlier, without running the decoder.
+    pub fn restore_slot(&mut self, slot: Slot, row: &[u16]) -> Option<()> {
+        let (pos, kd) = (self.cached.len(), self.kv_dim());
+        if pos >= self.cfg.max_seq_len || row.len() != self.slot_row_len() {
+            return None;
+        }
+        for (l, kv) in row.chunks_exact(2 * kd).enumerate() {
+            self.k_cache[l][pos * kd..(pos + 1) * kd].copy_from_slice(&kv[..kd]);
+            self.v_cache[l][pos * kd..(pos + 1) * kd].copy_from_slice(&kv[kd..]);
+        }
+        self.forget_hidden();
+        self.cached.push(slot);
+        Some(())
+    }
+
+    /// The tokens the network was trained on: SentencePiece when the GGUF embeds its tokenizer, otherwise
+    /// [`Self::encode_greedy`].
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<usize> {
+        let Some(spm) = self.spm.as_ref().filter(|_| !text.is_empty()) else {
+            return self.encode_greedy(text, add_bos);
+        };
+        // Words are separated and terminated by one space, as in training.
+        let words = spm.encode(&format!("{} ", text.trim()));
+        let bos = Some(self.cfg.bos_token_id).filter(|&t| add_bos && t < self.cfg.vocab_size);
+        bos.into_iter().chain(words).collect()
+    }
+
+    /// Greedy longest match over the GGUF vocabulary: `▁` leading or (`inverted_space`) trailing, or
+    /// BPE with `Ġ`. Context re-ranking (`sync_context`, `score_candidates`) splits words this way
+    /// even if the model embeds a tokenizer, so that its results stay what they were.
+    fn encode_greedy(&self, text: &str, add_bos: bool) -> Vec<usize> {
         let mut ids = Vec::new();
         if add_bos && self.cfg.bos_token_id < self.cfg.vocab_size {
             ids.push(self.cfg.bos_token_id);
@@ -841,7 +1168,7 @@ impl GgufTransformerLm {
 
     /// Sync the persistent KV cache to `context_text` reusing the longest shared token prefix!
     pub fn sync_context(&mut self, context_text: &str) {
-        let mut target = self.encode(context_text, true);
+        let mut target = self.encode_greedy(context_text, true);
         if target.len() >= self.cfg.max_seq_len {
             let keep = self.cfg.max_seq_len - 5;
             let tail = target[target.len() - keep..].to_vec();
@@ -852,7 +1179,7 @@ impl GgufTransformerLm {
             target.extend(tail);
         }
         if target.is_empty() {
-            self.cached_tokens.clear();
+            self.cached.clear();
             self.has_cached_hidden = false;
             self.logit_cache_valid = false;
             self.cached_tid_logits.clear();
@@ -860,37 +1187,37 @@ impl GgufTransformerLm {
         }
 
         let mut common = 0usize;
-        while common < self.cached_tokens.len()
+        while common < self.cached.len()
             && common < target.len()
-            && self.cached_tokens[common] == target[common]
+            && self.cached[common] == Slot::Token(target[common])
         {
             common += 1;
         }
 
         if common == target.len()
-            && self.cached_tokens.len() == target.len()
+            && self.cached.len() == target.len()
             && self.has_cached_hidden
         {
             return;
         }
-        // If `target` is a strict prefix of `cached_tokens` (new sentence `[BOS]`, word deleted,
+        // If `target` is a strict prefix of `cached` (new sentence `[BOS]`, word deleted,
         // or cursor moved back), back up 1 token and recompute just the final token reusing KV 0..common!
         if common == target.len() {
             common = target.len().saturating_sub(1);
         }
 
-        self.cached_tokens.truncate(common);
+        self.cached.truncate(common);
         self.has_cached_hidden = false;
         self.logit_cache_valid = false;
         self.cached_tid_logits.clear();
         for &tok in &target[common..] {
-            let pos = self.cached_tokens.len();
+            let pos = self.cached.len();
             if pos >= self.cfg.max_seq_len {
                 break;
             }
             if self.forward_one_token_into_cached(tok, pos) {
                 self.has_cached_hidden = true;
-                self.cached_tokens.push(tok);
+                self.cached.push(Slot::Token(tok));
             }
         }
     }
@@ -1066,7 +1393,7 @@ impl GgufTransformerLm {
                     } else {
                         format!(" {cand}")
                     };
-                    toks = self.encode(&probe, false);
+                    toks = self.encode_greedy(&probe, false);
                 }
             }
 
@@ -1122,7 +1449,7 @@ impl GgufTransformerLm {
                 grp.1.push((idx, toks, is_split));
                 grp.2 |= collides;
             } else if probe_groups.len() < 2
-                && self.cached_tokens.len() + 2 < self.cfg.max_seq_len
+                && self.cached.len() + 2 < self.cfg.max_seq_len
             {
                 probe_groups.push((tid0, vec![(idx, toks, is_split)], collides));
             }
@@ -1131,7 +1458,7 @@ impl GgufTransformerLm {
         // True multi-subword continuation scoring via temporary KV probe (restores `saved_len` + `saved_hidden`,
         // leaving KV slots `0..saved_len` and `cached_tid_logits` 100% intact!).
         if !probe_groups.is_empty() {
-            let saved_len = self.cached_tokens.len();
+            let saved_len = self.cached.len();
             let saved_hidden = self.cached_hidden.clone();
             for (tid0, members, is_collision_group) in probe_groups {
                 if saved_len >= self.cfg.max_seq_len {
@@ -1204,7 +1531,7 @@ impl GgufTransformerLm {
                         extra_penalties[idx] = (weight * lp1).clamp(-2.2, 0.0);
                     }
                 }
-                self.cached_tokens.truncate(saved_len);
+                self.cached.truncate(saved_len);
                 self.cached_hidden.copy_from_slice(&saved_hidden);
             }
         }
@@ -1226,6 +1553,17 @@ impl GgufTransformerLm {
     /// Run a single Llama decoder step for `token_id` at `pos` using pre-allocated scratch buffers
     /// (ZERO heap allocations per token!), writing final RMSNorm'd hidden state directly into `self.cached_hidden`.
     fn forward_one_token_into_cached(&mut self, token_id: usize, pos: usize) -> bool {
+        read_embedding_row_into(
+            &self.data,
+            self.tensor_data_offset,
+            &self.token_embd,
+            token_id,
+            &mut self.buf_x,
+        ) && self.run_layers(pos)
+    }
+
+    /// Run the decoder stack on the input embedding already in `buf_x`, writing KV slot `pos`.
+    fn run_layers(&mut self, pos: usize) -> bool {
         let dim = self.cfg.dim;
         let hidden_dim = self.cfg.hidden_dim;
         let n_heads = self.cfg.n_heads;
@@ -1238,15 +1576,7 @@ impl GgufTransformerLm {
             return false;
         }
 
-        if !read_embedding_row_into(
-            &self.data,
-            self.tensor_data_offset,
-            &self.token_embd,
-            token_id,
-            &mut self.buf_x,
-        ) {
-            return false;
-        }
+        self.forwards += 1;
 
         let data: &[u8] = &self.data;
         let base_off = self.tensor_data_offset;
@@ -1330,7 +1660,7 @@ impl GgufTransformerLm {
                 for t in 0..seq_len {
                     let koff = t * kv_dim + kvh * head_dim;
                     let kh = &self.k_cache[l][koff..koff + head_dim];
-                    let s = dot_f32_f16(qh, kh) * scale;
+                    let s = dot_f32_f16(qh, kh, has_dotprod) * scale;
                     att_scores[t] = s;
                     if s > max_s {
                         max_s = s;
@@ -1353,7 +1683,7 @@ impl GgufTransformerLm {
                     let w = att_scores[t];
                     let voff = t * kv_dim + kvh * head_dim;
                     let vh = &self.v_cache[l][voff..voff + head_dim];
-                    axpy_f32_f16(out_h, w, vh);
+                    axpy_f32_f16(out_h, w, vh, has_dotprod);
                 }
             }
 
@@ -1549,6 +1879,25 @@ fn matvec_view_fast(
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if tv.ggml_type == GgmlType::Q8_0
+        && cols >= 32
+        && cols % 32 == 0
+        && has_dotprod
+        && buf_xq.len() >= cols
+        && buf_xs.len() >= cols / 32
+    {
+        let n_blocks = cols / 32;
+        // SAFETY: on x86-64 `has_dotprod` means AVX2, FMA and F16C were detected at load.
+        unsafe {
+            if !reuse_quant_x {
+                x86::quantize_x_q8_0(x, &mut buf_xq[..cols], &mut buf_xs[..n_blocks]);
+            }
+            x86::matvec_q8_0(slice, n_blocks, &buf_xq[..cols], &buf_xs[..n_blocks], out);
+        }
+        return;
+    }
+
     #[cfg(target_arch = "aarch64")]
     let _ = worker;
     let _ = (buf_xq, buf_xs, has_dotprod, reuse_quant_x);
@@ -1564,7 +1913,7 @@ fn matvec_view_fast(
 }
 
 /// Quantize f32 activation vector `x` into Q8_0 blocks `(scale, i8[32])` ONCE per `matvec` (~1 µs).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", test))]
 #[inline]
 pub(crate) fn quantize_x_q8_0(x: &[f32], xq: &mut [i8], xs: &mut [f32]) {
     for (b, (xc, qc)) in x.chunks_exact(32).zip(xq.chunks_exact_mut(32)).enumerate() {
@@ -1768,6 +2117,128 @@ unsafe fn matvec_q8_0_neon(slice: &[u8], row_bytes: usize, x: &[f32], out: &mut 
     }
 }
 
+/// AVX2 kernels with the same arithmetic as the `sdot` path: exact integer block sums, scaled and
+/// accumulated in the same order, so both produce identical results.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn quantize_x_q8_0(x: &[f32], xq: &mut [i8], xs: &mut [f32]) {
+        let sign = _mm256_set1_ps(-0.0);
+        // Largest float below 0.5: adding it and truncating rounds half away from zero.
+        let half = _mm256_set1_ps(0.499_999_97);
+        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        for ((xc, qc), s) in x.chunks_exact(32).zip(xq.chunks_exact_mut(32)).zip(xs) {
+            let v = [0, 8, 16, 24].map(|i| _mm256_loadu_ps(xc.as_ptr().add(i)));
+            let abs = v.map(|a| _mm256_andnot_ps(sign, a));
+            let m = _mm256_max_ps(_mm256_max_ps(abs[0], abs[1]), _mm256_max_ps(abs[2], abs[3]));
+            let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+            let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
+            let scale = amax / 127.0;
+            *s = scale;
+            let inv = _mm256_set1_ps(if scale > 0.0 { 1.0 / scale } else { 0.0 });
+            let q = v.map(|a| {
+                let p = _mm256_mul_ps(a, inv);
+                let bias = _mm256_or_ps(half, _mm256_and_ps(p, sign));
+                _mm256_cvttps_epi32(_mm256_add_ps(p, bias))
+            });
+            let lo = _mm256_packs_epi32(q[0], q[1]);
+            let hi = _mm256_packs_epi32(q[2], q[3]);
+            let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(lo, hi), order);
+            _mm256_storeu_si256(qc.as_mut_ptr().cast(), bytes);
+        }
+    }
+
+    /// Sum of 32 i8 products as eight i32 lanes. `|w|` fits u8 even for -128, and pairs of
+    /// products stay below i16 saturation (2 * 128 * 127).
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn dot32(w: *const u8, x: __m256i) -> __m256i {
+        let w = _mm256_loadu_si256(w.cast());
+        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
+        _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn matvec_q8_0(m: &[u8], n_blocks: usize, xq: &[i8], xs: &[f32], out: &mut [f32]) {
+        let row_bytes = n_blocks * 34;
+        let rows = (m.len() / row_bytes).min(out.len());
+        let scale_bits = |p: *const u8| i64::from(p.cast::<u16>().read_unaligned());
+        let mut r = 0;
+        while r + 4 <= rows {
+            let base = m.as_ptr().add(r * row_bytes);
+            let mut acc = _mm_setzero_ps();
+            for b in 0..n_blocks {
+                let x = _mm256_loadu_si256(xq.as_ptr().add(b * 32).cast());
+                let p = [0, 1, 2, 3].map(|i| base.add(i * row_bytes + b * 34));
+                let s = p.map(|p| dot32(p.add(2), x));
+                let s = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
+                let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+                let d = scale_bits(p[0])
+                    | scale_bits(p[1]) << 16
+                    | scale_bits(p[2]) << 32
+                    | scale_bits(p[3]) << 48;
+                let d = _mm_mul_ps(_mm_cvtph_ps(_mm_cvtsi64_si128(d)), _mm_set1_ps(xs[b]));
+                acc = _mm_add_ps(acc, _mm_mul_ps(d, _mm_cvtepi32_ps(s)));
+            }
+            _mm_storeu_ps(out.as_mut_ptr().add(r), acc);
+            r += 4;
+        }
+        for r in r..rows {
+            let base = m.as_ptr().add(r * row_bytes);
+            let mut acc = 0.0_f32;
+            for b in 0..n_blocks {
+                let p = base.add(b * 34);
+                let s = dot32(p.add(2), _mm256_loadu_si256(xq.as_ptr().add(b * 32).cast()));
+                let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+                let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+                let s = _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)));
+                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi64_si128(scale_bits(p))));
+                acc += d * xs[b] * s as f32;
+            }
+            out[r] = acc;
+        }
+        out[rows..].fill(0.0);
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_f32_f16(q: &[f32], k16: &[u16]) -> f32 {
+        let n = q.len().min(k16.len());
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i + 8 <= n {
+            let k = _mm256_cvtph_ps(_mm_loadu_si128(k16.as_ptr().add(i).cast()));
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(i)), k, acc);
+            i += 8;
+        }
+        let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+        let mut sum = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
+        for i in i..n {
+            sum += q[i] * super::f16_to_f32(k16[i]);
+        }
+        sum
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn axpy_f32_f16(out: &mut [f32], w: f32, v16: &[u16]) {
+        let n = out.len().min(v16.len());
+        let vw = _mm256_set1_ps(w);
+        let mut i = 0;
+        while i + 8 <= n {
+            let v = _mm256_cvtph_ps(_mm_loadu_si128(v16.as_ptr().add(i).cast()));
+            let o = out.as_mut_ptr().add(i);
+            _mm256_storeu_ps(o, _mm256_fmadd_ps(vw, v, _mm256_loadu_ps(o)));
+            i += 8;
+        }
+        for i in i..n {
+            out[i] += w * super::f16_to_f32(v16[i]);
+        }
+    }
+}
+
 fn decode_f32_or_f16(tv: &TensorView, slice: &[u8]) -> Option<Vec<f32>> {
     match tv.ggml_type {
         GgmlType::F32 => Some(
@@ -1787,7 +2258,13 @@ fn decode_f32_or_f16(tv: &TensorView, slice: &[u8]) -> Option<Vec<f32>> {
 }
 
 #[inline]
-fn dot_f32_f16(q: &[f32], k16: &[u16]) -> f32 {
+fn dot_f32_f16(q: &[f32], k16: &[u16], simd: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` means AVX2, FMA and F16C were detected at load.
+        return unsafe { x86::dot_f32_f16(q, k16) };
+    }
+    let _ = simd;
     let mut s0 = 0.0_f32;
     let mut s1 = 0.0_f32;
     let mut s2 = 0.0_f32;
@@ -1810,7 +2287,13 @@ fn dot_f32_f16(q: &[f32], k16: &[u16]) -> f32 {
 }
 
 #[inline]
-fn axpy_f32_f16(out: &mut [f32], w: f32, v16: &[u16]) {
+fn axpy_f32_f16(out: &mut [f32], w: f32, v16: &[u16], simd: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if simd {
+        // SAFETY: `simd` means AVX2, FMA and F16C were detected at load.
+        return unsafe { x86::axpy_f32_f16(out, w, v16) };
+    }
+    let _ = simd;
     let n = out.len().min(v16.len());
     let mut i = 0usize;
     while i + 4 <= n {
@@ -2061,32 +2544,15 @@ pub fn f32_to_f16(v: f32) -> u16 {
     }
 }
 
-/// Fast IEEE-754 binary16 -> f32 conversion.
+/// Exact IEEE-754 binary16 -> f32 conversion, without branches so that loops over it vectorise.
 #[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = ((h >> 15) as u32) << 31;
-    let exp = ((h >> 10) & 0x1F) as u32;
-    let frac = (h & 0x03FF) as u32;
-    let bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            // Subnormal.
-            let mut e = 127 - 14;
-            let mut f = frac;
-            while (f & 0x0400) == 0 {
-                f <<= 1;
-                e -= 1;
-            }
-            f &= 0x03FF;
-            sign | (e << 23) | (f << 13)
-        }
-    } else if exp == 31 {
-        sign | (0xFF << 23) | (frac << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (frac << 13)
-    };
-    f32::from_bits(bits)
+    let h = u32::from(h);
+    // The exponent and fraction moved into place are 2^112 too small; the product normalises
+    // subnormals as well.
+    let magnitude = f32::from_bits((h & 0x7FFF) << 13) * f32::from_bits(0x7780_0000);
+    let inf_or_nan = if h & 0x7C00 == 0x7C00 { 0x7F80_0000 } else { 0 };
+    f32::from_bits(magnitude.to_bits() | inf_or_nan | (h & 0x8000) << 16)
 }
 
 struct BinReader<'a> {
@@ -2126,6 +2592,18 @@ impl<'a> BinReader<'a> {
         Ok(v)
     }
 
+    fn varint(&mut self) -> Result<u64, String> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            v |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("varint too long".into())
+    }
+
     fn i32(&mut self) -> Result<i32, String> {
         Ok(self.u32()? as i32)
     }
@@ -2143,20 +2621,18 @@ impl<'a> BinReader<'a> {
         Ok(f32::from_bits(self.u32()?))
     }
 
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(len).filter(|&e| e <= self.data.len());
+        let end = end.ok_or("EOF reading GGUF string or byte array")?;
+        let b = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(b)
+    }
+
     fn gguf_str(&mut self) -> Result<String, String> {
         let len = self.u64()? as usize;
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "GGUF string length overflow".to_string())?;
-        if end > self.data.len() {
-            return Err("EOF reading GGUF string".into());
-        }
-        let s = std::str::from_utf8(&self.data[self.pos..end])
-            .map_err(|_| "invalid utf8 in GGUF string")?
-            .to_string();
-        self.pos = end;
-        Ok(s)
+        let s = std::str::from_utf8(self.bytes(len)?).map_err(|_| "invalid utf8 in GGUF string")?;
+        Ok(s.to_string())
     }
 
     fn skip_gguf_value(&mut self, vtype: u32, depth: u32) -> Result<(), String> {
@@ -2171,7 +2647,8 @@ impl<'a> BinReader<'a> {
                 self.u32()?;
             }
             8 => {
-                let _ = self.gguf_str()?;
+                let len = self.u64()? as usize;
+                self.bytes(len)?;
             }
             9 => {
                 if depth >= MAX_ARRAY_DEPTH {
@@ -2189,5 +2666,648 @@ impl<'a> BinReader<'a> {
             _ => return Err(format!("unknown GGUF value type {vtype}")),
         }
         Ok(())
+    }
+}
+
+/// Look up every token of the tap protocol, or say what is missing.
+fn resolve_tap_tokens(
+    features: &[&str],
+    spm: Result<&SpmTokenizer, &str>,
+    vocab_rows: usize,
+) -> Result<TapTokens, String> {
+    for f in ["inverted_space", "xbu_char_autocorrect_v1", "char_embed_mixing_v1"] {
+        if !features.contains(&f) {
+            return Err(format!("model lacks feature '{f}'"));
+        }
+    }
+    // This variant replaces the letter blend by a linear map of the raw coordinates.
+    if features.iter().any(|f| f.starts_with("experiment_linear")) {
+        return Err("coordinate-encoder models are not supported".into());
+    }
+    let spm = spm?;
+    let id = |piece: &str| {
+        spm.id_of(piece)
+            .filter(|&i| i < vocab_rows)
+            .ok_or_else(|| format!("model lacks token '{piece}'"))
+    };
+    let mut chars = [0usize; 26];
+    for (c, letter) in chars.iter_mut().zip('A'..='Z') {
+        *c = id(&format!("<CHAR_{letter}>"))?;
+    }
+    Ok(TapTokens {
+        xbu: id("<XBU>")?,
+        xbc: id("<XBC>")?,
+        xec: id("<XEC>")?,
+        space: id("\u{2581}")?,
+        chars,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PieceKind {
+    Normal,
+    Unknown,
+    Control,
+    UserDefined,
+    Unused,
+    Byte,
+}
+
+#[derive(Debug, Clone)]
+struct SpmPiece {
+    text: String,
+    score: f32,
+    kind: PieceKind,
+}
+
+/// SentencePiece inference (unigram Viterbi, BPE merges or characters) from a serialized
+/// `ModelProto`, including its normaliser. Produces the same ids as the reference library.
+#[derive(Debug, Clone)]
+struct SpmTokenizer {
+    pieces: Vec<SpmPiece>,
+    /// Pieces that can match in text. Control, unknown and byte pieces are only in `reserved`.
+    ids: HashMap<String, usize>,
+    reserved: HashMap<String, usize>,
+    unk: usize,
+    model_type: u64,
+    max_piece_len: usize,
+    min_score: f32,
+    max_score: f32,
+    user_defined: Vec<String>,
+    byte_fallback: bool,
+    space_is_suffix: bool,
+    add_dummy_prefix: bool,
+    remove_extra_whitespaces: bool,
+    escape_whitespaces: bool,
+    /// Double-array trie of normalisation rules and the NUL-separated replacements it points into.
+    rules: Vec<u32>,
+    replacements: Vec<u8>,
+}
+
+/// One protobuf field.
+enum Wire<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed32(u32),
+    Fixed64,
+}
+
+/// Walk the fields of one protobuf message.
+fn proto_fields<'a>(
+    buf: &'a [u8],
+    mut f: impl FnMut(u64, Wire<'a>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut r = BinReader::new(buf);
+    while r.pos < buf.len() {
+        let tag = r.varint()?;
+        let value = match tag & 7 {
+            0 => Wire::Varint(r.varint()?),
+            1 => {
+                r.u64()?;
+                Wire::Fixed64
+            }
+            2 => {
+                let len = r.varint()? as usize;
+                Wire::Bytes(r.bytes(len)?)
+            }
+            5 => Wire::Fixed32(r.u32()?),
+            t => return Err(format!("unsupported protobuf wire type {t}")),
+        };
+        f(tag >> 3, value)?;
+    }
+    Ok(())
+}
+
+const SP: char = '\u{2581}';
+
+impl SpmTokenizer {
+    const UNIGRAM: u64 = 1;
+    const BPE: u64 = 2;
+    const CHAR: u64 = 4;
+
+    fn from_proto(proto: &[u8]) -> Result<Self, String> {
+        let mut t = Self {
+            pieces: Vec::new(),
+            ids: HashMap::new(),
+            reserved: HashMap::new(),
+            unk: usize::MAX,
+            model_type: Self::UNIGRAM,
+            max_piece_len: 0,
+            min_score: f32::MAX,
+            // The reference starts from the smallest positive float, so this stays ~0 when every
+            // score is negative.
+            max_score: f32::MIN_POSITIVE,
+            user_defined: Vec::new(),
+            byte_fallback: false,
+            space_is_suffix: false,
+            add_dummy_prefix: true,
+            remove_extra_whitespaces: true,
+            escape_whitespaces: true,
+            rules: Vec::new(),
+            replacements: Vec::new(),
+        };
+        proto_fields(proto, |field, value| {
+            match (field, value) {
+                (1, Wire::Bytes(b)) => t.pieces.push(Self::parse_piece(b)?),
+                (2, Wire::Bytes(b)) => proto_fields(b, |field, value| {
+                    match (field, value) {
+                        (3, Wire::Varint(v)) => t.model_type = v,
+                        (24, Wire::Varint(v)) => t.space_is_suffix = v != 0,
+                        (35, Wire::Varint(v)) => t.byte_fallback = v != 0,
+                        _ => {}
+                    }
+                    Ok(())
+                })?,
+                (3, Wire::Bytes(b)) => proto_fields(b, |field, value| {
+                    match (field, value) {
+                        (2, Wire::Bytes(b)) => t.parse_charsmap(b)?,
+                        (3, Wire::Varint(v)) => t.add_dummy_prefix = v != 0,
+                        (4, Wire::Varint(v)) => t.remove_extra_whitespaces = v != 0,
+                        (5, Wire::Varint(v)) => t.escape_whitespaces = v != 0,
+                        _ => {}
+                    }
+                    Ok(())
+                })?,
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if ![Self::UNIGRAM, Self::BPE, Self::CHAR].contains(&t.model_type) {
+            return Err(format!("unsupported SentencePiece model type {}", t.model_type));
+        }
+        for (id, p) in t.pieces.iter().enumerate() {
+            let in_text =
+                matches!(p.kind, PieceKind::Normal | PieceKind::UserDefined | PieceKind::Unused);
+            let map = if in_text { &mut t.ids } else { &mut t.reserved };
+            if p.text.is_empty() || map.insert(p.text.clone(), id).is_some() {
+                return Err(format!("empty or duplicate SentencePiece piece {id}"));
+            }
+            t.max_piece_len = t.max_piece_len.max(p.text.len());
+            match p.kind {
+                PieceKind::Normal => {
+                    t.min_score = t.min_score.min(p.score);
+                    t.max_score = t.max_score.max(p.score);
+                }
+                PieceKind::UserDefined => t.user_defined.push(p.text.clone()),
+                PieceKind::Unknown => t.unk = id,
+                _ => {}
+            }
+        }
+        if t.unk == usize::MAX {
+            return Err("SentencePiece model has no unknown piece".into());
+        }
+        Ok(t)
+    }
+
+    fn parse_piece(buf: &[u8]) -> Result<SpmPiece, String> {
+        let mut p = SpmPiece {
+            text: String::new(),
+            score: 0.0,
+            kind: PieceKind::Normal,
+        };
+        proto_fields(buf, |field, value| {
+            match (field, value) {
+                (1, Wire::Bytes(b)) => {
+                    let s = std::str::from_utf8(b).map_err(|_| "invalid utf8 in piece")?;
+                    p.text = s.to_string();
+                }
+                (2, Wire::Fixed32(v)) => p.score = f32::from_bits(v),
+                (3, Wire::Varint(v)) => {
+                    p.kind = match v {
+                        1 => PieceKind::Normal,
+                        2 => PieceKind::Unknown,
+                        3 => PieceKind::Control,
+                        4 => PieceKind::UserDefined,
+                        5 => PieceKind::Unused,
+                        6 => PieceKind::Byte,
+                        _ => return Err(format!("unknown SentencePiece piece type {v}")),
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if p.score.is_nan() {
+            return Err("SentencePiece score is NaN".into());
+        }
+        Ok(p)
+    }
+
+    /// `<u32 trie bytes><trie units><replacement strings>`.
+    fn parse_charsmap(&mut self, b: &[u8]) -> Result<(), String> {
+        if b.is_empty() {
+            return Ok(());
+        }
+        let mut r = BinReader::new(b);
+        let trie_len = r.u32()? as usize;
+        let trie = r.bytes(trie_len)?;
+        self.rules = trie
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        self.replacements = b[r.pos..].to_vec();
+        Ok(())
+    }
+
+    fn id_of(&self, piece: &str) -> Option<usize> {
+        self.reserved.get(piece).or_else(|| self.ids.get(piece)).copied()
+    }
+
+    fn text_id(&self, piece: &str) -> Option<usize> {
+        self.ids.get(piece).copied()
+    }
+
+    /// Longest user-defined symbol at the start of `s`, in bytes.
+    fn user_defined_prefix(&self, s: &str) -> Option<usize> {
+        let hits = self.user_defined.iter().filter(|u| s.starts_with(u.as_str()));
+        hits.map(|u| u.len()).max()
+    }
+
+    /// Longest normalisation rule matching the start of `s`: `(bytes consumed, replacement)`.
+    fn rule_at(&self, s: &[u8]) -> Option<(usize, &str)> {
+        let offset = |u: u32| ((u >> 10) << ((u & (1 << 9)) >> 6)) as usize;
+        let mut pos = offset(*self.rules.first()?);
+        let mut best = None;
+        for (i, &c) in s.iter().enumerate() {
+            pos ^= c as usize;
+            let Some(&unit) = self.rules.get(pos) else { break };
+            if unit & 0x8000_00FF != c as u32 {
+                break;
+            }
+            pos ^= offset(unit);
+            if (unit >> 8) & 1 == 1 {
+                let Some(&leaf) = self.rules.get(pos) else { break };
+                best = Some((i + 1, (leaf & 0x7FFF_FFFF) as usize));
+            }
+        }
+        let (len, at) = best?;
+        let tail = self.replacements.get(at..)?;
+        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        Some((len, std::str::from_utf8(&tail[..end]).ok()?))
+    }
+
+    /// Replacement for the start of `s` and how many bytes of `s` it covers.
+    fn normalize_prefix<'a>(&'a self, s: &'a str) -> (&'a str, usize) {
+        if let Some(n) = self.user_defined_prefix(s) {
+            return (&s[..n], n);
+        }
+        match self.rule_at(s.as_bytes()) {
+            Some((n, rep)) if s.is_char_boundary(n) => (rep, n),
+            _ => {
+                let n = s.chars().next().map_or(0, char::len_utf8);
+                (&s[..n], n)
+            }
+        }
+    }
+
+    fn normalize(&self, text: &str) -> String {
+        let mut rest = text;
+        if self.remove_extra_whitespaces {
+            while !rest.is_empty() {
+                let (rep, n) = self.normalize_prefix(rest);
+                if rep != " " {
+                    break;
+                }
+                rest = &rest[n..];
+            }
+        }
+        if rest.is_empty() {
+            return String::new();
+        }
+        let space = if self.escape_whitespaces { SP } else { ' ' };
+        let mut out = String::with_capacity(text.len() + 16);
+        if self.add_dummy_prefix && !self.space_is_suffix {
+            out.push(space);
+        }
+        let mut after_space = self.remove_extra_whitespaces;
+        while !rest.is_empty() {
+            let (mut rep, n) = self.normalize_prefix(rest);
+            if after_space {
+                rep = rep.trim_start_matches(' ');
+            }
+            if !rep.is_empty() {
+                out.extend(rep.chars().map(|c| if c == ' ' { space } else { c }));
+                after_space = self.remove_extra_whitespaces && rep.ends_with(' ');
+            }
+            rest = &rest[n..];
+        }
+        if self.remove_extra_whitespaces {
+            out.truncate(out.trim_end_matches(space).len());
+        }
+        if self.add_dummy_prefix && self.space_is_suffix {
+            out.push(space);
+        }
+        out
+    }
+
+    fn encode(&self, text: &str) -> Vec<usize> {
+        let norm = self.normalize(text);
+        let spans = match self.model_type {
+            Self::BPE => self.bpe(&norm),
+            Self::CHAR => {
+                let ends = norm.char_indices().map(|(i, c)| (i, i + c.len_utf8()));
+                ends.map(|(a, b)| (a, b, self.text_id(&norm[a..b]).unwrap_or(self.unk))).collect()
+            }
+            _ => self.viterbi(&norm),
+        };
+        let mut ids: Vec<usize> = Vec::with_capacity(spans.len());
+        let mut after_unk = false;
+        for (a, b, id) in spans {
+            let unk = id == self.unk;
+            if unk && self.byte_fallback {
+                let bytes = norm.as_bytes()[a..b].iter();
+                ids.extend(bytes.map(|v| self.id_of(&format!("<0x{v:02X}>")).unwrap_or(self.unk)));
+            } else if !(unk && after_unk) {
+                // A run of unknown characters is a single token.
+                ids.push(id);
+            }
+            after_unk = unk;
+        }
+        ids
+    }
+
+    /// Highest-scoring segmentation. Ties keep the segmentation found first, scanning start
+    /// positions left to right and lengths upwards.
+    fn viterbi(&self, s: &str) -> Vec<(usize, usize, usize)> {
+        #[derive(Clone, Copy)]
+        struct Best {
+            score: f32,
+            start: usize,
+            id: usize,
+        }
+        let mut best: Vec<Option<Best>> = vec![None; s.len() + 1];
+        let offer = |best: &mut Vec<Option<Best>>, end: usize, score: f64, start, id| {
+            if best[end].is_none_or(|b| score > f64::from(b.score)) {
+                let score = score as f32;
+                best[end] = Some(Best { score, start, id });
+            }
+        };
+        let unk_score = self.min_score - 10.0;
+        for (start, c) in s.char_indices() {
+            let base = best[start].map_or(0.0, |b| b.score);
+            let mut has_single = false;
+            for (i, c2) in s[start..].char_indices() {
+                let len = i + c2.len_utf8();
+                if len > self.max_piece_len {
+                    break;
+                }
+                let Some(id) = self.text_id(&s[start..start + len]) else { continue };
+                let p = &self.pieces[id];
+                if p.kind == PieceKind::Unused {
+                    continue;
+                }
+                let score = if p.kind == PieceKind::UserDefined {
+                    f64::from(len as f32 * self.max_score) - 0.1
+                } else {
+                    f64::from(p.score)
+                };
+                offer(&mut best, start + len, score + f64::from(base), start, id);
+                has_single |= i == 0;
+            }
+            if !has_single {
+                let score = f64::from(unk_score + base);
+                offer(&mut best, start + c.len_utf8(), score, start, self.unk);
+            }
+        }
+        let mut spans = Vec::new();
+        let mut end = s.len();
+        while let (true, Some(b)) = (end > 0, best[end]) {
+            spans.push((b.start, end, b.id));
+            end = b.start;
+        }
+        spans.reverse();
+        spans
+    }
+
+    /// Byte-pair merges, best score first and leftmost on ties.
+    fn bpe(&self, s: &str) -> Vec<(usize, usize, usize)> {
+        #[derive(PartialEq)]
+        struct Merge {
+            score: f32,
+            left: usize,
+            right: usize,
+            len: usize,
+        }
+        impl Eq for Merge {}
+        impl PartialOrd for Merge {
+            fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Merge {
+            fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+                self.score.total_cmp(&o.score).then(o.left.cmp(&self.left))
+            }
+        }
+        struct Sym {
+            start: usize,
+            end: usize,
+            prev: Option<usize>,
+            next: Option<usize>,
+            frozen: bool,
+        }
+
+        let mut syms: Vec<Sym> = Vec::with_capacity(s.len());
+        let mut at = 0;
+        while at < s.len() {
+            let user = self.user_defined_prefix(&s[at..]);
+            let len = user.or_else(|| s[at..].chars().next().map(char::len_utf8)).unwrap_or(1);
+            let i = syms.len();
+            syms.push(Sym {
+                start: at,
+                end: at + len,
+                prev: i.checked_sub(1),
+                next: (at + len < s.len()).then_some(i + 1),
+                frozen: user.is_some(),
+            });
+            at += len;
+        }
+
+        // How each `Unused` piece was assembled, so it can be taken apart again.
+        let mut parts: HashMap<&str, usize> = HashMap::new();
+        let mut agenda = std::collections::BinaryHeap::new();
+        let mut consider = |syms: &[Sym],
+                            agenda: &mut std::collections::BinaryHeap<Merge>,
+                            left: Option<usize>,
+                            right: Option<usize>| {
+            let (Some(left), Some(right)) = (left, right) else { return };
+            let (a, b) = (&syms[left], &syms[right]);
+            if a.frozen || b.frozen {
+                return;
+            }
+            let text = &s[a.start..b.end];
+            if let Some(id) = self.text_id(text) {
+                let p = &self.pieces[id];
+                if p.kind == PieceKind::Unused {
+                    parts.insert(text, a.end - a.start);
+                }
+                agenda.push(Merge { score: p.score, left, right, len: text.len() });
+            }
+        };
+        for i in 1..syms.len() {
+            consider(&syms, &mut agenda, Some(i - 1), Some(i));
+        }
+        while let Some(m) = agenda.pop() {
+            let (l, r) = (&syms[m.left], &syms[m.right]);
+            let stale = l.start == l.end || r.start == r.end || r.end - l.start != m.len;
+            if stale || l.next != Some(m.right) {
+                continue;
+            }
+            let (end, next) = (r.end, r.next);
+            syms[m.right].start = end;
+            syms[m.left].end = end;
+            syms[m.left].next = next;
+            if let Some(n) = next {
+                syms[n].prev = Some(m.left);
+            }
+            let prev = syms[m.left].prev;
+            consider(&syms, &mut agenda, prev, Some(m.left));
+            consider(&syms, &mut agenda, Some(m.left), next);
+        }
+
+        let mut spans = Vec::new();
+        let mut i = (!syms.is_empty()).then_some(0);
+        while let Some(k) = i {
+            let mut stack = vec![(syms[k].start, syms[k].end)];
+            while let Some((a, b)) = stack.pop() {
+                let id = self.text_id(&s[a..b]);
+                let unused = id.is_some_and(|id| self.pieces[id].kind == PieceKind::Unused);
+                match parts.get(&s[a..b]).filter(|_| unused) {
+                    Some(&cut) => stack.extend([(a + cut, b), (a, a + cut)]),
+                    None => spans.push((a, b, id.unwrap_or(self.unk))),
+                }
+            }
+            i = syms[k].next;
+        }
+        spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reference encodings come from the SentencePiece library. `unigram` has a normalisation rule
+    /// trie; `bpe` has byte fallback, untouched whitespace and pieces marked unused.
+    #[test]
+    fn tokenizer_matches_sentencepiece() {
+        for (proto, cases) in [
+            (&include_bytes!("../tests/data/unigram.spm")[..], include_str!("../tests/data/unigram.txt")),
+            (&include_bytes!("../tests/data/bpe.spm")[..], include_str!("../tests/data/bpe.txt")),
+        ] {
+            let spm = SpmTokenizer::from_proto(proto).unwrap();
+            let lines: Vec<&str> = cases.lines().collect();
+            for pair in lines.chunks_exact(2) {
+                let text = format!("{} ", pair[0].replace("\\t", "\t"));
+                let want: Vec<usize> =
+                    pair[1].split_whitespace().map(|n| n.parse().unwrap()).collect();
+                assert_eq!(spm.encode(&text), want, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn f16_conversion_is_exact() {
+        for h in 0..=u16::MAX {
+            let (exp, frac) = (i32::from(h >> 10 & 31), f64::from(h & 0x3FF));
+            let sign = if h >> 15 == 1 { -1.0 } else { 1.0 };
+            let got = f16_to_f32(h);
+            assert_eq!(got.is_sign_negative(), h >> 15 == 1);
+            match exp {
+                31 if frac > 0.0 => assert!(got.is_nan()),
+                31 => assert!(got.is_infinite()),
+                0 => assert_eq!(f64::from(got), sign * frac * 2f64.powi(-24)),
+                _ => assert_eq!(f64::from(got), sign * (1024.0 + frac) * 2f64.powi(exp - 25)),
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_tokenizer_never_panics() {
+        for proto in [
+            &include_bytes!("../tests/data/unigram.spm")[..],
+            &include_bytes!("../tests/data/bpe.spm")[..],
+        ] {
+            for cut in (0..proto.len()).step_by(7) {
+                if let Ok(t) = SpmTokenizer::from_proto(&proto[..cut]) {
+                    t.encode("we’re here… ");
+                }
+            }
+            let mut seed = 77u32;
+            for _ in 0..3000 {
+                let mut bad = proto.to_vec();
+                for _ in 0..3 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let at = (seed >> 8) as usize % bad.len();
+                    bad[at] = seed as u8;
+                }
+                if let Ok(t) = SpmTokenizer::from_proto(&bad) {
+                    t.encode("we’re here… e\u{301} ok! ");
+                }
+            }
+        }
+    }
+
+    /// The AVX2 kernels must do the arithmetic of the portable Q8_0 x Q8_0 loop bit for bit.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_kernels_match_scalar() {
+        if !(is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c"))
+        {
+            return;
+        }
+        let mut seed = 1u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for (rows, blocks) in [(1, 1), (3, 2), (4, 1), (7, 3), (64, 16), (13, 48)] {
+            let cols = blocks * 32;
+            let row_bytes = blocks * 34;
+            let mut m = vec![0u8; rows * row_bytes];
+            for block in m.chunks_exact_mut(34) {
+                block[..2].copy_from_slice(&f32_to_f16(next() as f32 * 1e-10).to_le_bytes());
+                block[2..].iter_mut().for_each(|b| *b = next() as u8); // includes -128
+            }
+            let mut x: Vec<f32> = (0..cols).map(|_| next() as f32 / 4e6 - 2.0).collect();
+            // Exact halves after scaling, an all-zero block and extremes.
+            x[..4].copy_from_slice(&[127.0, 0.5, -0.5, -2.5]);
+            if blocks > 1 {
+                x[32..64].fill(0.0);
+            }
+
+            let (mut q, mut s) = (vec![0i8; cols], vec![0f32; blocks]);
+            let (mut q2, mut s2) = (q.clone(), s.clone());
+            quantize_x_q8_0(&x, &mut q, &mut s);
+            unsafe { x86::quantize_x_q8_0(&x, &mut q2, &mut s2) };
+            assert_eq!((&q, &s), (&q2, &s2));
+
+            let want: Vec<f32> = m
+                .chunks_exact(row_bytes)
+                .map(|row| {
+                    row.chunks_exact(34).enumerate().fold(0.0, |acc, (b, blk)| {
+                        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * s[b];
+                        let w = blk[2..].iter().map(|&w| i32::from(w as i8));
+                        let sum: i32 = w.zip(&q[b * 32..]).map(|(w, &x)| w * i32::from(x)).sum();
+                        acc + d * sum as f32
+                    })
+                })
+                .collect();
+            let mut out = vec![9.0; rows + 2];
+            unsafe { x86::matvec_q8_0(&m, blocks, &q, &s, &mut out) };
+            assert_eq!(out[..rows], want[..]);
+            assert_eq!(out[rows..], [0.0, 0.0]);
+
+            let k: Vec<u16> = (0..cols - 3).map(|_| f32_to_f16(next() as f32 / 4e6 - 2.0)).collect();
+            let magnitude: f32 = x.iter().map(|v| v.abs()).sum();
+            let (a, b) = (dot_f32_f16(&x, &k, true), dot_f32_f16(&x, &k, false));
+            assert!((a - b).abs() <= magnitude * 1e-6, "{a} {b}");
+            let (mut u, mut v) = (x.clone(), x.clone());
+            axpy_f32_f16(&mut u, 0.37, &k, true);
+            axpy_f32_f16(&mut v, 0.37, &k, false);
+            assert!(u.iter().zip(&v).all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0)));
+        }
     }
 }

@@ -1,0 +1,925 @@
+# Reference results for tap_tiny_q8.bin with its weights expanded to f32, computed with llama.cpp and SentencePiece.
+# text: string, token ids. case: kind, capitals, context, part of it the model is shown.
+# taps: letter shares. at: token ids (<XBU>, taps and <XBC> follow if 'xbc'), log-sum-exp, largest logits. all: every logit.
+# window: previous window, text, window. These and the windows of the cases come from a separate script (FUTO's rules plus our listed differences).
+# word: ln P under the decoding rules, '-' if they forbid it. best: most probable words.
+text		
+text	I'll see you on	67 168 94 35 48
+text	Hello, how are you? I'm	123 329 158 314 33 115 54 325 93 64 313 33 85
+text	don't forget to	114 60 323 329 42 33 36
+text	It's 5 o'clock.	127 293 33 93 317 321 79 321 318 320 33
+text	He said: "wait here" and	133 50 328 327 324 0 33 0 40 328 59 326 329 46 0 33 49
+text	well-known	165
+text	my mother's	61 55 93 42 326 329 39 317 53
+text	WHAT ARE YOU	97 123 122 312 33 122 305 300 33 128 299 210 33
+text	yes!	325 329 50 315 33
+text	no, that isn't what I	174 314 33 51 327 50 74 96 37
+text	we've got ten	40 329 317 316 329 33 166 272
+text	Anna, Ben and	122 44 44 328 314 33 310 329 44 33 49
+text	good morning	323 196 142
+text	I	37
+text	the	34
+text	where did you put my	118 324 327 324 33 35 57 151 61
+text	can you bring the	321 328 44 33 35 107 34
+text	a - b	328 33 157 33 319 33
+text	Tom's phone isn't in the	312 93 55 317 53 192 33 327 50 74 38 34
+text	  two  spaces 	270 50 57 328 321 329 53
+text	tab\tand\nnewline	42 328 319 0 328 44 324 0 44 329 40 52 327 44 329 33
+text	 leading	52 329 328 324 45
+text	trailing   	149 327 52 45
+text	café in	321 328 322 0 33 38
+text	it’s very	327 42 0 53 138
+text	wait… what	40 328 327 42 0 33 96
+text	ok 😀 see you	93 318 33 0 33 94 35
+text	naïve	44 328 0 316 329 33
+text	don't	114
+text	I'm	85
+text	it's	92
+text	can't	88
+text	we've	40 329 317 316 329 33
+text	you're	113
+text	isn't	327 50 74
+text	I'll	67 168
+text	o'clock	93 317 321 79 321 318 33
+text	well-known	165
+text	check-in	321 326 329 321 318 157 38
+text	Anna	239
+text	Ben	310 329 44 33
+text	Clara	230
+text	David	241
+text	Emma	247
+text	Frank	224
+text	congratulations	321 93 44 323 162 159 104
+text	recommendations	46 73 55 329 44 324 104
+text	responsibilities	39 108
+text	representatives	46 57 46 124 328 42 83
+text	straightforward	82 60 40 106
+text	unfortunately	99 60 42 99 328 42 329 52 325 33
+text	misunderstanding	55 327 50 64 150 77 44 324 45
+text	congratulations on the new job, Oscar.	321 93 44 323 162 159 104 48 34 112 146 299 50 321 328 39 320 33
+text	I think it's in the kitchen. I'll be there in eight minutes. Do you want cake or pizza for dinner? Thank you so much for the salad.	37 70 92 38 34 318 327 42 321 326 329 44 320 33 67 168 319 329 33 105 38 329 136 33 278 100 33 35 68 321 328 318 329 33 65 57 327 301 301 328 33 56 179 312 326 328 44 318 33 35 130 55 64 321 326 33 56 34 50 328 52 328 324 320 33
+text	did you move the book yet	324 327 324 33 35 256 34 170 33 325 329 42 33
+text	What do you think of the easy book	132 58 33 35 70 66 34 261 170 33
+text	We've got ten hours to cook the ticket.	97 329 317 316 329 33 166 272 163 39 53 36 215 34 171 320 33
+text	do you have any recommendations for Rome? Could you please open the door for me? Congratulations on the new job, Sam. I am fine, and you.	58 33 35 62 80 46 73 55 329 44 324 104 56 305 93 102 121 101 35 148 234 34 58 65 56 102 197 44 323 162 159 104 48 34 112 146 72 328 55 320 33 37 139 322 327 135 49 147
+text	See you tonight. The bus was quiet again.	72 329 329 33 35 219 71 319 110 33 43 264 246
+text	See you now. I'd rather stay at home soon! I don't think so	72 329 329 33 35 214 67 324 33 39 76 77 325 33 41 90 50 93 93 44 315 33 37 114 70 130
+text	a well-known doctor of mine works there. do you want salad or butter for dinner?	328 33 165 58 321 42 65 66 164 329 33 131 53 267 58 33 35 68 50 328 52 328 324 33 65 319 64 42 42 329 39 33 56 179
+text	I'm sorry about the misunderstanding on Sunday. Don't forget to start the charger	85 117 33 86 34 55 327 50 64 150 77 44 324 45 48 72 99 324 328 325 320 33 100 74 60 323 329 42 33 36 225 34 188 33
+text	Nobody knows where the bike is	307 93 319 93 324 325 33 125 53 118 34 319 327 318 329 33 47
+text	I'm going to the office later	85 63 45 36 34 277 52 328 42 329 39 33
+text	Turn left at the garden and go straight on! The bus was late again. Do you want pizza or pasta for dinner	312 64 39 44 33 87 41 34 274 49 63 33 82 33 93 44 315 33 71 319 110 33 43 252 246 100 33 35 68 57 327 301 301 328 33 65 57 328 77 33 56 324 327 44 44 329 39 33
+text	See you on Friday! the bike is on the table in the garage!	72 329 329 33 35 48 303 39 327 324 328 325 315 33 34 319 327 318 329 33 47 48 34 42 328 319 52 329 33 38 34 323 328 39 328 323 329 315 33
+text	We went to Dublin with Clara and had pasta.	129 40 143 36 193 144 230 49 326 328 324 33 57 328 77 320 33
+text	Turn left at the office and go straight on	312 64 39 44 33 87 41 34 277 49 63 33 82 33 48
+text	we should tell Tom tonight. do you want apples or pasta for dinner? Yes, I would love to! Let me know when you're late!	95 161 280 312 111 219 58 33 35 68 201 65 57 328 77 33 56 179 128 329 50 314 33 37 40 101 79 316 329 33 42 93 315 33 311 329 42 33 69 98 40 326 329 44 33 113 52 328 42 329 315 33
+text	I'd rather stay at home tomorrow! I really like your wonderful wallet. I really like your warm camera. Unfortunately, I can't come later.	67 324 33 39 76 77 325 33 41 90 42 93 55 93 39 39 93 40 315 33 37 46 103 325 33 52 327 318 329 33 75 207 33 189 320 33 37 46 103 325 33 52 327 318 329 33 75 250 185 320 33 210 44 60 42 99 328 42 329 141 37 88 152 227
+text	do you want tea or butter for dinner? see you on Saturday. My train leaves at two! See you on Sunday!	58 33 35 68 42 329 328 33 65 319 64 42 42 329 39 33 56 179 94 35 48 72 328 42 64 39 324 328 325 320 33 309 325 33 149 38 52 329 328 316 329 53 41 42 40 93 315 33 72 329 329 33 35 48 72 99 324 328 325 315 33
+text	if you see Mark, say hello from me. Can you bring the rice and the apples?	327 322 33 35 94 309 328 39 318 314 33 50 328 325 33 326 329 158 33 322 39 111 195 121 328 44 33 35 107 34 39 327 321 329 33 49 34 328 57 57 52 329 50 313 33
+text	I'm going to the bedroom soon. Mark and David are happy people	85 63 45 36 34 269 205 253 49 241 54 326 213 57 329 93 57 52 329 33
+text	what do you think of the warm letter	96 58 33 35 70 66 34 250 190 33
+text	He told me that he couldn't visit us. that's a easy idea.	133 42 84 69 51 326 329 33 145 316 327 50 59 110 320 33 228 317 53 328 33 261 327 324 329 328 320 33
+text	I am fine, and you. I think it's in the kitchen.	37 139 322 327 135 49 147 37 70 92 38 34 318 327 42 321 326 329 44 320 33
+text	He has a lot of responsibilities at the kitchen	133 326 328 53 328 33 79 42 33 66 39 108 41 34 259
+text	zxqv	301 308 304 316 33
+text	unbelievable	99 319 329 52 327 329 316 328 319 52 329 33
+text	x	308 33
+text	Q	286 33
+text	...	320 320 320 33
+text	?!	313 315 33
+text	3 eggs	295 33 329 323 323 53
+text	A.B.	122 320 310 320 33
+text	ha-ha	326 328 157 326 328 33
+text	'tis	317 42 47
+text	-	157 33
+text	'	317 33
+text	 	
+text	  	
+window	and this one goes	x y z and this one goes on	and this one goes on
+window	the	the cat and the dog	the cat and the dog
+window	see you on Monday then	I will see you on Monday then ok	see you on Monday then ok
+window	the weather in Rome is good	the weather in Rome is good and the weather in Rome is good today	the weather in Rome is good and the weather in Rome is good today
+window	the weather in Rome is good	the leather in Rome is good and	the leather in Rome is good and
+window		onetwo	two
+window		One. Two three	One. Two three
+window		  padded\t	padded
+window			
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz	zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz	
+window		no	no
+window		you	you
+window	you you you know that	you you you know that I	you you you know that I
+window		This	This
+window	This sentence is finished. And	This sentence is finished. And this	This sentence is finished. And this
+window	This sentence is finished. And this one goes on for	This sentence is finished. And this one goes on for quite	This sentence is finished. And this one goes on for quite
+window	This sentence is finished. And this one goes on for quite a while, as	This sentence is finished. And this one goes on for quite a while, as it	And this one goes on for quite a while, as it
+window	And this one goes on for quite a while, as it	This sentence is finished. And this one goes on for quite a while, as it does,	And this one goes on for quite a while, as it does,
+window	And this one goes on for quite a while, as it does,	This sentence is finished. And this one goes on for quite a while, as it does, until	And this one goes on for quite a while, as it does, until
+window	And this one goes on for quite a while, as it does, until	This sentence is finished. And this one goes on for quite a while, as it does, until the	And this one goes on for quite a while, as it does, until the
+window	And this one goes on for quite a while, as it does, until the	This sentence is finished. And this one goes on for quite a while, as it does, until the very	And this one goes on for quite a while, as it does, until the very
+window	And this one goes on for quite a while, as it does, until the very	This sentence is finished. And this one goes on for quite a while, as it does, until the very last	as it does, until the very last
+window	as it does, until the very last	This sentence is finished. And this one goes on for quite a while, as it does, until the very last word	as it does, until the very last word
+window	as it does, until the very last word	This sentence is finished. And this one goes on for quite a while, as it does, until the very last word of	as it does, until the very last word of
+window	as it does, until the very last word of	This sentence is finished. And this one goes on for quite a while, as it does, until the very last word of it.	as it does, until the very last word of it.
+window	as it does, until the very last word of it.	This sentence is finished. And this one goes on for quite a while, as it does, until the very last word of it. Then	as it does, until the very last word of it. Then
+window	as it does, until the very last word of it. Then	This sentence is finished. And this one goes on for quite a while, as it does, until the very last word of it. Then more	as it does, until the very last word of it. Then more
+window		we	we
+window	we started with one clause	we started with one clause that	we started with one clause that
+window	we started with one clause that is rather long, then	we started with one clause that is rather long, then a	we started with one clause that is rather long, then a
+window	we started with one clause that is rather long, then a second one that	we started with one clause that is rather long, then a second one that is	then a second one that is
+window	then a second one that is	we started with one clause that is rather long, then a second one that is long	then a second one that is long
+window	then a second one that is long	we started with one clause that is rather long, then a second one that is long too,	then a second one that is long too,
+window	then a second one that is long too,	we started with one clause that is rather long, then a second one that is long too, and	then a second one that is long too, and
+window	then a second one that is long too, and	we started with one clause that is rather long, then a second one that is long too, and a	then a second one that is long too, and a
+window	then a second one that is long too, and a	we started with one clause that is rather long, then a second one that is long too, and a third,	then a second one that is long too, and a third,
+window	then a second one that is long too, and a third,	we started with one clause that is rather long, then a second one that is long too, and a third, and	then a second one that is long too, and a third, and
+window	then a second one that is long too, and a third, and	we started with one clause that is rather long, then a second one that is long too, and a third, and more	then a second one that is long too, and a third, and more
+window	then a second one that is long too, and a third, and more	we started with one clause that is rather long, then a second one that is long too, and a third, and more after	then a second one that is long too, and a third, and more after
+window	then a second one that is long too, and a third, and more after	we started with one clause that is rather long, then a second one that is long too, and a third, and more after that	then a second one that is long too, and a third, and more after that
+window		a	a
+window	a b c d e	a b c d e f	a b c d e f
+window	a b c d e f g h i j	a b c d e f g h i j k	a b c d e f g h i j k
+window	a b c d e f g h i j k l m n o	a b c d e f g h i j k l m n o p	a b c d e f g h i j k l m n o p
+window	a b c d e f g h i j k l m n o p q	a b c d e f g h i j k l m n o p q r	n o p q r
+window	n o p q r	a b c d e f g h i j k l m n o p q r s	o p q r s
+window	o p q r s	a b c d e f g h i j k l m n o p q r s t	p q r s t
+window	p q r s t	a b c d e f g h i j k l m n o p q r s t u	q r s t u
+window	q r s t u	a b c d e f g h i j k l m n o p q r s t u v	r s t u v
+window	r s t u v	a b c d e f g h i j k l m n o p q r s t u v w	s t u v w
+window	s t u v w	a b c d e f g h i j k l m n o p q r s t u v w x	t u v w x
+window	t u v w x	a b c d e f g h i j k l m n o p q r s t u v w x y	u v w x y
+window	u v w x y	a b c d e f g h i j k l m n o p q r s t u v w x y z	v w x y z
+window	v w x y z	a b c d e f g h i j k l m n o p q r s t u v w x y z a	w x y z a
+window	w x y z a	a b c d e f g h i j k l m n o p q r s t u v w x y z a b	x y z a b
+window	x y z a b	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c	y z a b c
+window	y z a b c	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d	z a b c d
+window	z a b c d	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e	a b c d e
+window	a b c d e	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f	b c d e f
+window	b c d e f	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g	c d e f g
+window	c d e f g	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h	d e f g h
+window	d e f g h	a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i	e f g h i
+window		wait	wait
+window	wait 😀 😀 😀 😀	wait 😀 😀 😀 😀 😀	wait 😀 😀 😀 😀 😀
+window	wait 😀 😀 😀 😀 😀 😀 😀 😀 this	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line
+window	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the
+window	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the basic	many symbols outside the basic
+window	many symbols outside the basic	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the basic plane	many symbols outside the basic plane
+window	many symbols outside the basic plane	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the basic plane 😀	many symbols outside the basic plane 😀
+window	many symbols outside the basic plane 😀	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the basic plane 😀 😀	many symbols outside the basic plane 😀 😀
+window	many symbols outside the basic plane 😀 😀	wait 😀 😀 😀 😀 😀 😀 😀 😀 this line has many symbols outside the basic plane 😀 😀 ok	many symbols outside the basic plane 😀 😀 ok
+window		Is	Is
+window	Is it here? Yes! It	Is it here? Yes! It is	Is it here? Yes! It is
+window	Is it here? Yes! It is here, on the table	Is it here? Yes! It is here, on the table in	Is it here? Yes! It is here, on the table in
+window	Is it here? Yes! It is here, on the table in the kitchen, next to	Is it here? Yes! It is here, on the table in the kitchen, next to the	Is it here? Yes! It is here, on the table in the kitchen, next to the
+window	Is it here? Yes! It is here, on the table in the kitchen, next to the	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee	It is here, on the table in the kitchen, next to the coffee
+window	It is here, on the table in the kitchen, next to the coffee	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that	It is here, on the table in the kitchen, next to the coffee that
+window	It is here, on the table in the kitchen, next to the coffee that	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you	It is here, on the table in the kitchen, next to the coffee that you
+window	It is here, on the table in the kitchen, next to the coffee that you	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you did	on the table in the kitchen, next to the coffee that you did
+window	on the table in the kitchen, next to the coffee that you did	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you did not	on the table in the kitchen, next to the coffee that you did not
+window	on the table in the kitchen, next to the coffee that you did not	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you did not drink	on the table in the kitchen, next to the coffee that you did not drink
+window	on the table in the kitchen, next to the coffee that you did not drink	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you did not drink this	next to the coffee that you did not drink this
+window	next to the coffee that you did not drink this	Is it here? Yes! It is here, on the table in the kitchen, next to the coffee that you did not drink this morning	next to the coffee that you did not drink this morning
+window		first	first
+window	first	first line\nsecond	second
+window	second	first line\nsecond line	second line
+window	second line	first line\nsecond line of	second line of
+window	second line of	first line\nsecond line of the	second line of the
+window	second line of the	first line\nsecond line of the message	second line of the message
+window	second line of the message	first line\nsecond line of the message is	second line of the message is
+window	second line of the message is	first line\nsecond line of the message is the	second line of the message is the
+window	second line of the message is the	first line\nsecond line of the message is the one	second line of the message is the one
+window	second line of the message is the one	first line\nsecond line of the message is the one that	second line of the message is the one that
+window	second line of the message is the one that	first line\nsecond line of the message is the one that counts	second line of the message is the one that counts
+window	second line of the message is the one that counts	first line\nsecond line of the message is the one that counts and	second line of the message is the one that counts and
+window	second line of the message is the one that counts and	first line\nsecond line of the message is the one that counts and it	second line of the message is the one that counts and it
+window	second line of the message is the one that counts and it	first line\nsecond line of the message is the one that counts and it can	second line of the message is the one that counts and it can
+window	second line of the message is the one that counts and it can	first line\nsecond line of the message is the one that counts and it can be	second line of the message is the one that counts and it can be
+window	second line of the message is the one that counts and it can be	first line\nsecond line of the message is the one that counts and it can be long	second line of the message is the one that counts and it can be long
+window	second line of the message is the one that counts and it can be long	first line\nsecond line of the message is the one that counts and it can be long as	it can be long as
+window	it can be long as	first line\nsecond line of the message is the one that counts and it can be long as well,	it can be long as well,
+window	it can be long as well,	first line\nsecond line of the message is the one that counts and it can be long as well, you	it can be long as well, you
+window	it can be long as well, you	first line\nsecond line of the message is the one that counts and it can be long as well, you know,	it can be long as well, you know,
+window	it can be long as well, you know,	first line\nsecond line of the message is the one that counts and it can be long as well, you know, very	it can be long as well, you know, very
+window	it can be long as well, you know, very	first line\nsecond line of the message is the one that counts and it can be long as well, you know, very long	it can be long as well, you know, very long
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz	
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz and	
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz and then	
+window		zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz and then words	
+window		I	I
+window	I think so, I think	I think so, I think so,	I think so, I think so,
+window	I think so, I think so, I think so, I	I think so, I think so, I think so, I think	I think so, I think so, I think so, I think
+window	I think so, I think so, I think so, I think so, I think so,	I think so, I think so, I think so, I think so, I think so, I	I think so, I think so, I think so, I think so, I think so, I
+window	I think so, I think so, I think so, I think so, I think so, I think	I think so, I think so, I think so, I think so, I think so, I think so,	I think so, I think so, I think so, I think so, I think so,
+window	I think so, I think so, I think so, I think so, I think so,	I think so, I think so, I think so, I think so, I think so, I think so, I	I think so, I think so, I think so, I think so, I think so, I
+window	I think so, I think so, I think so, I think so, I think so, I	I think so, I think so, I think so, I think so, I think so, I think so, I think	I think so, I think so, I think so, I think so, I think so, I think
+window	I think so, I think so, I think so, I think so, I think so, I think	I think so, I think so, I think so, I think so, I think so, I think so, I think so,	I think so, I think so, I think so, I think so, I think so,
+window	I think so, I think so, I think so, I think so, I think so,	I think so, I think so, I think so, I think so, I think so, I think so, I think so, I	I think so, I think so, I think so, I think so, I think so, I
+window	I think so, I think so, I think so, I think so, I think so, I	I think so, I think so, I think so, I think so, I think so, I think so, I think so, I think	I think so, I think so, I think so, I think so, I think so, I think
+window	I think so, I think so, I think so, I think so, I think so, I think	I think so, I think so, I think so, I think so, I think so, I think so, I think so, I think so	I think so, I think so, I think so, I think so, I think so
+case	next_word	none		
+taps	
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+all	-5.7812 -0.6614 -4.7108 -1.4341 -1.2333 -5.1806 -6.6627 -4.5233 -4.6837 -4.5341 -6.3679 -5.0689 -5.8004 -5.4288 -5.9507 -4.2192 -3.0849 -4.048 -3.3379 -4.0913 -4.9243 -2.6244 -2.1451 -4.2101 -4.6037 -4.5508 -3.6094 -4.5181 -5.1861 -3.883 -3.7617 -4.4765 -4.2117 3.1122 4.6671 2.7505 2.0765 5.7737 1.7797 1.9593 3.8583 1.5769 3.6748 1.6256 1.4739 0.3942 1.0591 2.9287 1.3148 1.2057 3.0921 1.3027 3.664 0.6311 3.0497 1.2464 0.8328 0.8323 3.819 2.8346 0.3972 3.5513 1.2885 0.94 0.3758 0.1408 0.4175 4.9001 0.4254 0.911 0.8656 4.8945 4.6771 0.7908 -0.9602 3.0495 -0.8757 0.1596 0.081 0.7053 0.3287 0.6438 0.2327 -1.748 -0.5629 4.5277 0.5277 0.4424 0.8475 0.3844 0.1282 -1.1503 3.5744 1.2348 3.599 3.6884 3.6355 4.3008 0.2605 3.0662 4.3668 -0.7797 -0.6175 -0.6418 -1.1215 2.7252 -1.3903 -0.0395 -2.7536 0.0301 -0.421 -1.3535 -0.5366 3.1016 3.0455 3.1443 2.6024 3.2315 2.966 -1.7555 2.9851 4.0695 3.8016 3.9538 0.3297 0.294 -0.3873 3.9298 4.0547 4.0074 -0.3683 -1.2766 3.9149 4.0038 -0.3212 -2.3385 -1.2131 -1.6421 -0.0262 0.4709 -1.248 -2.3225 -0.1196 -1.5596 -0.6228 -0.4459 -1.7565 -1.0549 -0.3638 0.2547 -0.9098 -2.0777 -0.758 -1.5102 0.022 -1.3237 -1.0181 -0.8699 -1.6825 -1.43 -0.6178 0.0338 -1.2299 -0.5334 -1.3029 -0.0865 -0.2983 -1.5582 -1.0669 -0.5055 -0.3173 -0.7862 -2.131 3.2186 3.7868 3.1885 -1.5213 -2.5061 -0.833 -1.6956 3.1936 -1.1033 -1.0254 -0.8751 -0.8386 -1.4472 -0.8284 -2.1058 -1.1263 -1.2519 -1.4694 -1.5972 -1.8805 -0.8468 -1.1919 -1.655 -1.3267 3.2867 -1.4446 -1.2277 3.3671 -1.2148 -1.8082 -1.0206 -1.2123 -1.6519 -1.7797 -1.4321 3.3583 3.072 3.038 -1.9925 2.9878 -1.5311 -1.6572 -1.0968 1.7262 -1.068 -1.4012 -1.2109 -1.1181 -1.8601 -0.5787 -0.8646 1.8325 -1.2569 -1.1505 -1.5626 2.8864 -2.008 1.8471 1.9358 1.7603 1.8104 -1.6727 -1.0382 -1.1964 -1.1285 -1.2811 1.4351 -1.002 1.8151 1.6703 -1.6587 1.7192 -1.9806 -2.0306 1.859 1.5512 -1.6113 -1.312 -1.9555 -1.1462 1.6051 -2.4945 -3.037 -1.4101 1.8457 -2.3171 -1.9777 -1.4606 -1.7748 -1.8965 -1.8469 -1.7811 -1.3785 -1.8837 -2.2126 -1.7361 -3.7434 -1.6118 -1.1048 -1.4163 -2.5414 -3.4359 -1.8345 -1.3282 -1.7767 -1.6011 -2.1905 -1.5793 3.0792 -1.0772 -6.2152 -6.4216 -5.2864 -5.8612 -7.3007 -5.4581 -7.0191 -4.9787 -6.0002 -6.1381 -6.7812 -6.3285 -6.0537 -6.2118 -5.9801 -5.8539 -1.7379 -1.857 -1.377 -3.23 -1.0818 -6.8366 -1.7753 -1.1126 3.8959 -1.7117 3.9781 2.1066 3.9543 5.12 -0.2319 0.7014 0.3724 0.4879 -0.1019 0.4657 1.8963 0.8404 4.1867 1.4488 3.1699 3.3743 3.1024 4.135 3.152 3.4482 2.6622
+word	early	-9.2567
+word	congratulations	-4.9812
+word	check-in	-7.4898
+word	I'm	-3.5785
+word	I	-2.3325
+word	The	-3.2117
+word	the	-3.4391
+best	I -2.3325	The -3.2117	the -3.4391	I'm -3.5785
+case	next_word	none	where did you put my	where did you put my
+taps	
+at	ctx	1 118 324 327 324 33 35 57 151 61	12.6395	319:10.5449 321:10.5095 194:10.2089 186:10.1132 190:10.0854 318:9.9841
+all	-1.4336 0.2794 -1.5589 -0.9243 -1.6706 0.5942 -1.8753 -0.177 -1.8322 2.9859 -1.2186 -1.4679 0.2502 0.7985 -0.3543 0.2966 -1.3425 -2.0924 -5.1831 -0.8553 -1.3171 -0.0144 -3.4554 0.9428 -3.1979 2.0118 -0.0013 1.3772 0.329 2.1926 1.1207 2.8868 -0.7373 -0.959 0.1679 -1.1567 -3.98 -1.6753 0.9235 0.2526 4.2874 1.3762 2.3953 1.3104 2.2795 0.4908 1.6583 0.5112 1.774 0.8586 1.4628 2.2221 2.8003 -2.2214 -1.1479 0.6359 -2.6088 2.9796 2.2215 -1.1172 -1.8948 -1.0747 -0.639 3.0601 -2.0538 0.5283 -2.9703 -2.0894 -3.9667 -3.2086 -0.7089 -1.1171 0.4694 5.6578 1.05 -7.9056 -2.1321 3.2541 1.2103 -4.5615 -2.5236 -2.7922 -2.1055 0.6373 1.7702 -2.3166 -4.6601 -1.8053 -1.2742 0.2101 -1.1575 -1.9991 -0.7606 1.8571 -3.5109 -2.5628 -0.6202 1.1578 -4.0445 0.4041 -0.3162 -5.9313 -1.9368 -3.2151 -7.1476 -1.1708 -0.0292 -2.4881 -5.0235 -0.8054 -0.6638 -3.7189 2.6452 -1.1941 0.662 -0.03 -1.0503 -0.4667 -1.8295 -2.3344 2.3364 0.5651 -1.9022 0.763 2.5152 1.2032 -2.7687 -1.2762 0.2854 -1.7217 -1.9212 -2.7367 -2.5005 1.1206 -0.0388 -2.2177 -2.2358 0.5467 -1.0271 1.2468 1.7172 0.7901 -1.7117 -0.3807 -0.8032 1.7316 1.4517 -0.9292 -3.9696 2.4613 1.5425 -3.4065 -0.1528 -3.3355 -2.1791 -3.1971 -2.9507 0.7536 -3.4271 -4.9175 -2.1806 2.376 -3.2943 -2.2622 -1.1306 -8.3829 -7.6406 -0.1661 -2.7852 -1.2155 9.5409 9.4543 -3.0038 -4.6718 0.8536 -4.4623 -2.9463 1.2595 2.555 -0.8581 -2.5284 9.6646 -4.2654 -4.6941 3.9893 9.9474 10.1132 -2.0316 9.8531 9.835 10.0854 2.757 9.8215 -3.3564 10.2089 -2.7737 1.8886 1.5144 -4.0516 -6.0704 1.0989 4.5489 -0.2074 -2.5183 0.3203 0.1837 2.0525 3.9623 -3.7737 -6.2641 0.4927 -2.4464 -2.3384 -0.8071 -1.0892 -0.6133 -2.3411 -3.6895 -1.3875 0.2984 -2.088 -0.2796 0.5856 0.9362 -3.8266 -2.9909 2.2769 -0.4357 0.9374 1.6457 -0.7648 -4.9342 -4.0003 -4.4632 -2.2733 0.5437 -0.4989 -0.6714 1.8076 -3.0212 -0.7675 -4.6261 0.2682 -0.2808 -3.3726 0.2546 0.6064 -1.8546 -3.349 -0.8466 1.4796 -0.7614 2.7325 -3.2265 3.0745 -1.3779 -2.5424 -4.682 2.8293 2.4733 3.0677 3.1768 2.2371 1.8073 2.8424 -1.2871 2.751 -1.4172 -2.504 1.8611 -2.1425 -0.7421 -1.1216 0.8445 1.9432 2.0598 1.9457 0.7832 -1.3912 3.5013 1.8129 -4.4274 -1.8645 -1.9647 -2.2389 -0.5694 -1.4019 -1.9068 -2.1328 -1.9903 -1.5761 -0.7311 -0.6402 -2.0705 -1.8405 -1.594 -0.9958 -1.0078 -1.1866 -3.1049 -1.2916 1.0025 0.8049 0.5585 -1.8426 -2.0547 -1.1802 1.239 1.9948 1.4073 0.1202 -3.3046 0.1342 -2.5219 1.582 -1.8807 2.0419 -1.1983 9.9841 10.5449 -2.2359 10.5095 2.8839 3.6993 -0.2524 3.0682 9.6448 -0.4365 1.8143 4.0832
+word	Oscar	-15.9885
+word	too	-15.8365
+word	much	-26.5496
+word	I'm	-14.9561
+word	guitar	-2.4313
+word	umbrella	-2.5268
+word	bike	-2.5413
+best	guitar -2.4313	umbrella -2.5268	bike -2.5413	letter -2.5544
+case	empty_context	none		
+taps	s:1 e:1 n:1 t:1
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+at	xbc	1	13.8316	124:13.8267 73:6.6652 40:6.3144 244:6.0041 265:5.9846 114:5.9129
+word	sent	-0.0054
+word	any	-13.1709
+word	much	-26.8388
+word	he	-19.6859
+word	can't	-9.3003
+word	coming	-7.499
+word	went	-7.5647
+best	sent -0.0054	coming -7.499	went -7.5647	Sam -7.8275
+case	exact	none	We went to Paris with Nora	We went to Paris with Nora
+taps	a:1 n:1 d:1
+at	ctx	1 129 40 143 36 182 144 216	15.6508	49:15.6491 5:8.6715 143:6.6092 50:6.5871 41:6.2996 81:6.2148
+at	xbc	1 129 40 143 36 182 144 216	17.1901	49:17.1896 239:8.6716 81:7.7569 54:7.2845 80:6.7124 138:6.1535
+word	and	-0.0005
+word	She	-22.705
+word	Rome	-19.9604
+word	late	-18.0574
+word	you're	-25.4802
+word	Anna	-8.5185
+word	all	-9.4332
+best	and -0.0005	Anna -8.5185	all -9.4332	are -9.9056
+case	noisy	none	Unfortunately, I can't come today!	Unfortunately, I can't come today!
+taps	t:1 g:1 a:1 t:1 s:1
+at	ctx	1 210 44 60 42 99 328 42 329 141 37 88 152 42 93 324 328 325 315 33	8.989	37:6.6759 312:6.1684 67:5.8854 71:5.815 72:5.6431 97:5.5302
+at	xbc	1 210 44 60 42 99 328 42 329 141 37 88 152 42 93 324 328 325 315 33	12.1153	228:11.5375 312:11.1393 257:7.83 42:7.6101 325:6.8415 113:6.537
+word	That's	-1.0234
+word	Let	-14.1098
+word	Henry	-9.438
+word	you're	-5.5783
+word	we've	-20.3021
+word	that's	-0.5797
+word	Grace	-4.2852
+best	that's -0.5797	That's -1.0234	Grace -4.2852	today -4.6737
+case	noisy	none	the book is on	the book is on
+taps	t:1 g:0.596545,h:0.403455 e:1
+at	ctx	1 34 170 33 47 48	19.092	34:19.092 71:7.717 41:7.6274 61:7.327 105:7.283 116:6.9694
+at	xbc	1 34 170 33 47 48	18.6456	34:18.6446 71:11.3868 116:10.1726 42:6.41 118:6.2747 40:6.2527
+word	the	-0.001
+word	does	-18.7199
+word	works	-25.2721
+word	Let's	-22.4412
+word	The	-7.2588
+word	this	-8.473
+best	the -0.001	The -7.2588	this -8.473	where -12.3708
+case	very_noisy	none	I am fine, and you. I've been thinking about	I am fine, and you. I've been thinking about
+taps	c:1 m:1 a:0.771314,q:0.228686 r:1 a:1
+at	ctx	1 37 139 322 327 135 49 147 67 316 329 33 319 91 126 45 86	12.7899	242:10.423 224:10.3968 230:10.2798 257:10.1908 310:10.1543 253:9.9677
+at	xbc	1 37 139 322 327 135 49 147 67 316 329 33 319 91 126 45 86	11.6937	230:11.385 239:8.8696 247:8.6502 185:8.4888 266:8.3305 253:7.9313
+word	Clara	-0.3087
+word	Emma	-3.0436
+word	going	-16.3549
+word	love	-15.9439
+word	can't	-6.3653
+word	Anna	-2.8241
+best	Clara -0.3087	Anna -2.8241	Emma -3.0436	camera -3.2062
+case	transposed	none	let's have pasta at my place later. we went to Berlin	let's have pasta at my place later. we went to Berlin
+taps	w:1 t:1 i:1 h:1
+at	ctx	1 52 329 42 317 53 62 57 328 77 33 41 61 167 227 95 40 143 36 187	16.0262	144:16.0238 48:8.6896 216:7.7523 38:7.6608 75:7.1965 199:7.1936
+at	xbc	1 52 329 42 317 53 62 57 328 77 33 41 61 167 227 95 40 143 36 187	15.5193	144:15.513 76:9.8839 203:7.6436 329:7.4211 182:7.1807 75:6.7583
+word	with	-0.0063
+word	today	-15.0471
+word	lot	-24.0704
+word	isn't	-23.8621
+word	it's	-15.6374
+word	ather	-5.6354
+word	Boston	-7.8757
+best	with -0.0063	ather -5.6354	Boston -7.8757	Paris -8.3386
+case	missing_letter	none	My train leaves at nine. could you please bring the door for me? if you see	if you see
+taps	f:1 a:1 n:1 k:1
+at	ctx	1 309 325 33 149 38 52 329 328 316 329 53 41 44 327 44 329 320 33 321 101 35 148 107 34 58 65 56 102 327 322 33 35 94	11.2838	123:9.2446 180:8.8665 306:8.6834 303:8.6723 121:8.6703 175:8.6618
+at	xbc	1 309 325 33 149 38 52 329 328 316 329 53 41 44 327 44 329 320 33 321 101 35 148 107 34 58 65 56 102 327 322 33 35 94	11.9005	224:11.5512 253:9.9807 120:8.7646 239:8.368 230:8.1996 312:7.4992
+word	Frank	-0.2924
+word	quiet	-14.0032
+word	start	-11.5495
+word	couldn't	-12.0333
+word	Mark	-1.8032
+word	thanks	-3.9581
+best	Frank -0.2924	Mark -1.8032	Clara -3.6211	Anna -3.8616
+case	one_letter	none	can you bring the	can you bring the
+taps	i:1
+at	ctx	1 321 328 44 33 35 107 34	12.6689	321:11.2455 57:10.7248 50:10.4005 42:10.3552 319:10.2645 329:10.1556
+at	xbc	1 321 328 44 33 35 107 34	11.619	37:11.4224 35:9.4731 56:7.1238 64:6.8417 65:6.5667 106:6.2776
+word	I	-0.1966
+word	he	-17.4225
+word	The	-12.0038
+word	fix	-17.413
+word	you	-2.1459
+word	for	-4.4952
+best	I -0.1966	you -2.1459	for -4.4952	or -5.0523
+case	long_word	none	You're	You're
+taps	m:1 i:1 s:0.648558,d:0.351442 u:1 n:1 d:1 e:1 r:1 d:0.652955,s:0.347045 t:0.827893,y:0.172107 a:1 n:0.631937,m:0.368063 d:1 i:0.747311,o:0.252689 n:1 g:0.879395,f:0.120605
+at	ctx	1 128 202	17.5159	39:17.5153 46:9.4815 63:7.8076 117:6.5068 158:6.4142 40:6.2984
+at	xbc	1 128 202	16.1	55:16.0967 99:8.9823 44:8.8514 319:7.903 197:7.7784 321:7.3047
+word	misunderstanding	-0.0183
+word	doctor	-15.3209
+word	start	-15.9228
+word	us	-14.9169
+word	misunderstandations	-5.0953
+word	mis	-12.7463
+best	misunderstanding -0.0183	misunderstandations -5.0953	mis -6.8535	now -7.281
+case	apostrophe	none	well-known	well-known
+taps	o:1 c:1 l:1 o:1 c:1 k:1
+at	ctx	1 165	12.5712	322:11.4397 319:10.3954 55:10.3743 58:10.1916 328:10.0508 99:9.9997
+at	xbc	1 165	10.3892	181:9.2831 161:9.0135 58:8.0548 73:7.3765 50:7.3479 192:6.9954
+word	o'clock	-68.5463
+word	what	-9.2946
+word	If	-12.8729
+word	clean	-6.5659
+word	don't	-10.6143
+word	laptop	-1.1286
+word	should	-1.3757
+word	doctor	-2.4279
+best	laptop -1.1286	should -1.3757	doctor -2.4279	coming -3.1285
+case	caps_first	first	my mother's	my mother's
+taps	m:1 o:0.881247,i:0.118753 n:1 d:1 a:1 y:1
+at	ctx	1 61 55 93 42 326 329 39 317 53	12.115	328:11.1049 62:10.8166 87:10.1506 63:9.4007 56:9.3399 41:8.7549
+at	xbc	1 61 55 93 42 326 329 39 317 53	11.3752	73:11.0282 55:9.2598 309:9.0911 68:7.1428 80:6.8605 253:6.6993
+word	Monday	-2.2889
+word	mine	-
+word	quiet	-
+word	I'll	-13.5578
+word	Mark	-4.676
+word	Nobody	-5.7094
+best	Monday -2.2889	Mark -4.676	Nobody -5.7094	Sunday -7.4574
+case	caps_all	all	Anna, Ben and	Anna, Ben and
+taps	i:1 s:1
+at	ctx	1 122 44 44 328 314 33 310 329 44 33 49	12.4414	216:10.2001 231:10.0792 224:10.0149 239:9.9536 241:9.9168 312:9.8666
+at	xbc	1 122 44 44 328 314 33 310 329 44 33 49	14.2163	47:14.1987 212:8.7258 92:8.6849 127:8.0964 110:7.6676 38:7.4601
+word	IS	-33.168
+word	straightforward	-
+word	on	-
+word	Who's	-
+word	I	-9.3249
+word	A	-13.0764
+word	J	-21.94
+best	I -9.3249	A -13.0764	J -13.9755	6 -14.0093
+case	long_context	none	the hallway. I haven't had time to open it. I can't find my car, have you seen it. Laura and David are new people. That's a early idea. Sorry, I was busy yesterday. I've been thinking about Ben all day let me know when you're early. How was your day at work	How was your day at work
+taps	d:0.641,f:0.359 o:1 e:1 s:1
+at	ctx	1 34 326 103 40 328 325 320 33 37 326 328 316 329 74 326 328 324 33 89 36 234 156 37 88 109 61 321 328 39 314 33 62 35 50 91 156 232 49 241 54 112 260 312 326 328 42 317 53 328 33 226 327 324 329 328 320 33 72 206 314 33 37 43 319 110 325 33 238 67 316 329 33 319 91 126 45 86 310 329 44 33 81 324 328 325 33 52 329 42 33 69 98 40 326 329 44 33 113 329 328 39 52 325 320 33 123 198 43 75 324 328 325 33 41 131 33	12.7066	51:12.5104 166:9.9071 82:9.3563 62:8.5356 35:8.3815 56:8.293
+at	xbc	1 34 326 103 40 328 325 320 33 37 326 328 316 329 74 326 328 324 33 89 36 234 156 37 88 109 61 321 328 39 314 33 62 35 50 91 156 232 49 241 54 112 260 312 326 328 42 317 53 328 33 226 327 324 329 328 320 33 72 206 314 33 37 43 319 110 325 33 238 67 316 329 33 319 91 126 45 86 310 329 44 33 81 324 328 325 33 52 329 42 33 69 98 40 326 329 44 33 113 329 328 39 52 325 320 33 123 198 43 75 324 328 325 33 41 131 33	11.2862	128:10.2994 325:9.231 281:9.1804 208:9.154 47:8.38 110:8.1634
+word	does	-0.6598
+word	let's	-14.744
+word	doctor	-9.6076
+word	pasta	-19.7141
+word	o'clock	-58.5208
+word	Ye	-15.6647
+word	Does	-0.7797
+best	does -0.6598	Does -0.7797	good -5.7556	idea -5.8026
+case	spaces	none	trailing   	trailing
+taps	s:1 o:0.861459,p:0.138541 o:0.712527,i:0.287473 n:0.882702,m:0.117298
+at	ctx	1 149 327 52 45	11.0824	36:9.5273 315:9.4206 320:9.3415 49:9.0121 38:8.4856 56:8.3073
+at	xbc	1 149 327 52 45	14.0004	50:13.9966 244:6.9589 182:6.582 130:5.4902 248:5.3815 234:5.3712
+word	soon	-0.0159
+word	send	-9.8663
+word	station	-15.9639
+word	and	-12.6547
+word	o'clock	-62.3897
+word	soup	-5.4589
+best	soon -0.0159	soup -5.4589	Sam -7.0414	sotoo -7.1334
+case	next_word	none	He said: "wait here" and	He said: "wait here" and
+taps	
+at	ctx	1 133 50 328 327 324 0 33 0 40 328 59 326 329 46 0 33 49	14.104	34:14.0994 147:6.7318 71:6.527 37:6.4962 218:6.3705 116:5.8324
+word	Let	-14.6347
+word	turn	-15.5599
+word	Laura	-12.3831
+word	the	-0.0046
+word	The	-7.577
+word	I	-7.6077
+best	the -0.0046	The -7.577	I -7.6077	this -8.2716
+case	next_word	none	It's all quite straightforward if you fix it slowly. he told me that	It's all quite straightforward if you fix it slowly. he told me that
+taps	
+at	ctx	1 127 81 134 42 329 33 82 60 40 106 327 322 33 35 322 327 308 33 59 273 326 329 33 42 84 69 51	17.3101	326:17.3097 329:8.4189 78:7.4859 52:6.8038 95:6.6926 133:6.6715
+word	Thursday	-18.6553
+word	this	-11.6047
+word	cook	-15.4802
+word	he	-0.0007
+word	e	-9.2366
+word	here	-9.8242
+best	he -0.0007	e -9.2366	here -9.8242	hello -9.9608
+case	empty_context	none		
+taps	n:1 o:0.581627,i:0.418373
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+at	xbc	1	13.9849	307:13.4641 174:13.0618 309:8.1037 48:7.5973 85:6.5947 312:6.3894
+word	No	-0.5219
+word	busy	-16.8581
+word	go	-11.3449
+word	come	-17.9038
+word	it's	-15.0609
+word	no	-0.9233
+word	My	-5.9059
+best	No -0.5219	no -0.9233	My -5.9059	on -6.3876
+case	exact	none	They won't be	They won't be
+taps	h:1 e:1 r:1 e:1
+at	ctx	1 312 326 329 325 33 40 137 319 329 33	17.0313	78:17.0302 105:8.3984 38:8.293 154:8.0691 166:8.0144 37:7.3388
+at	xbc	1 312 326 329 325 33 40 137 319 329 33	17.711	78:17.7101 105:9.3603 131:9.325 38:8.349 34:7.6636 319:7.4815
+word	here	-0.0009
+word	phone	-15.9072
+word	going	-16.098
+word	London	-19.6298
+word	well-known	-19.1877
+word	there	-8.3507
+word	works	-8.6447
+best	here -0.0009	there -8.3507	works -8.6447	in -9.3619
+case	noisy	none	Sorry,	Sorry,
+taps	i:1
+at	ctx	1 72 206 314 33	16.4934	37:16.4928 62:7.3348 48:7.145 68:6.1618 203:6.1419 270:6.1109
+at	xbc	1 72 206 314 33	16.5844	37:16.584 182:6.8744 39:6.2029 110:6.0626 193:5.9506 183:5.4588
+word	I	-0.0003
+word	doctor	-16.5222
+word	We've	-31.2545
+word	home	-16.9738
+word	Paris	-9.71
+word	rice	-10.4504
+best	I -0.0003	Paris -9.71	rice -10.4504	us -10.5219
+case	noisy	none	Nobody knows where	Nobody knows where
+taps	t:1 h:1 r:0.590062,e:0.409938
+at	ctx	1 307 93 319 93 324 325 33 125 53 118	17.0337	34:17.0332 71:8.1532 320:7.6736 52:7.0635 315:6.6663 53:6.5354
+at	xbc	1 307 93 319 93 324 325 33 125 53 118	20.1378	34:20.1375 71:12.073 116:7.8147 61:6.7559 314:5.7266 37:5.2133
+word	the	-0.0003
+word	start	-20.2426
+word	Berlin	-17.3221
+word	thanks	-24.6905
+word	check-in	-31.5452
+word	The	-8.0648
+word	this	-12.3231
+best	the -0.0003	The -8.0648	this -12.3231	my -13.3819
+case	very_noisy	none	your uncle	your uncle
+taps	j:0.70402,k:0.29598 s:1
+at	ctx	1 75 99 321 52 329 33	15.1767	47:15.1726 327:8.0633 66:7.6586 41:7.3978 155:6.9242 102:6.85
+at	xbc	1 75 99 321 52 329 33	14.5513	47:14.5297 318:9.8253 319:9.0574 212:7.9855 328:7.7523 110:7.3364
+word	is	-0.0216
+word	father	-24.0728
+word	until	-17.4735
+word	call	-13.9864
+word	keys	-5.4395
+word	bus	-5.5015
+best	is -0.0216	keys -5.4395	bus -5.5015	k -5.7177
+case	transposed	none	turn left at the station and go straight on. what do you think of the cold	what do you think of the cold
+taps	c:1 a:1 e:1 m:1 r:1 a:1
+at	ctx	1 42 64 39 44 33 87 41 34 77 42 327 48 49 63 33 82 33 245 96 58 33 35 70 66 34 321 84	12.149	319:10.6185 321:10.1178 190:9.9817 170:9.7628 186:9.3321 192:9.3037
+at	xbc	1 42 64 39 44 33 87 41 34 77 42 327 48 49 63 33 82 33 245 96 58 33 35 70 66 34 321 84	13.1971	185:13.168 230:8.4679 247:7.5069 167:7.03 196:6.9262 181:6.8728
+word	camera	-0.0148
+word	Berlin	-14.2835
+word	The	-15.8896
+word	Mark	-12.0605
+word	Clara	-6.6488
+word	Emma	-8.0472
+best	camera -0.0148	laptop -5.546	umbrella -5.7864	guitar -6.586
+case	missing_letter	none	I'd rather stay at home	I'd rather stay at home
+taps	t:1 o:1 n:1 g:1 h:1 t:1
+at	ctx	1 67 324 33 39 76 77 325 33 41 90	13.0334	42:11.5929 50:10.7599 219:10.6555 205:10.6443 44:10.5577 221:10.4776
+at	xbc	1 67 324 33 39 76 77 325 33 41 90	15.9689	42:15.9668 44:7.967 52:7.8961 174:7.8033 60:7.3038 312:7.2215
+word	tonight	-0.0036
+word	cold	-23.7188
+word	are	-15.4775
+word	beautiful	-16.994
+word	told	-8.1107
+word	nobody	-8.2136
+best	tonight -0.0036	told -8.1107	nobody -8.2136	lit -8.2975
+case	one_letter	none	good morning	good morning
+taps	a:1
+at	ctx	1 323 196 142	11.2489	122:9.0745 180:8.6959 311:8.616 303:8.5849 305:8.542 309:8.5406
+at	xbc	1 323 196 142	9.6556	328:8.899 239:6.6835 314:6.5998 57:6.5364 216:6.3356 247:6.3019
+word	a	-4.199
+word	could	-16.1161
+word	does	-9.0125
+word	any	-7.0058
+word	ask	-0.8073
+word	Anna	-2.9721
+word	Nora	-3.3201
+best	ask -0.8073	Anna -2.9721	Nora -3.3201	Emma -3.3538
+case	long_word	none	He has a lot of responsibilities at	He has a lot of responsibilities at
+taps	c:1 o:1 n:1 g:1 r:1 a:0.533716,s:0.297511,w:0.168773 t:1 y:0.644006,u:0.355994 k:0.664726,l:0.335274 a:0.50695,s:0.49305 t:0.605227,g:0.394773 i:1 o:0.773606,i:0.226394 n:1 s:1
+at	ctx	1 133 326 328 53 328 33 79 42 33 66 39 108 41	20.1415	34:20.1414 90:10.3884 61:8.9975 71:8.6038 116:8.4492 75:6.9861
+at	xbc	1 133 326 328 53 328 33 79 42 33 66 39 108 41	12.9876	197:12.502 321:11.984 46:7.9404 82:6.5856 77:6.4946 39:6.1742
+word	congratulations	-1.0098
+word	time	-10.2158
+word	birthday	-15.7086
+word	desk	-24.6651
+word	isn't	-12.9598
+word	Congratulations	-0.4876
+word	recommendations	-6.1356
+best	Congratulations -0.4876	congratulations -1.0098	recommendations -6.1356	straightn't -6.9465
+case	apostrophe	none	well-known	well-known
+taps	o:1 c:1 l:1 o:1 c:1 k:1
+at	ctx	1 165	12.5712	322:11.4397 319:10.3954 55:10.3743 58:10.1916 328:10.0508 99:9.9997
+at	xbc	1 165	10.3892	181:9.2831 161:9.0135 58:8.0548 73:7.3765 50:7.3479 192:6.9954
+word	o'clock	-68.5463
+word	Unfortunately	-13.7461
+word	book	-5.0572
+word	move	-12.4818
+word	laptop	-1.1286
+word	should	-1.3757
+word	doctor	-2.4279
+best	laptop -1.1286	should -1.3757	doctor -2.4279	coming -3.1285
+case	caps_first	first	a - b	a - b
+taps	t:1 h:1 u:1 r:1 s:1 d:0.663371,s:0.336629 a:1 y:1
+at	ctx	1 328 33 157 33 319 33	12.1671	62:11.8869 68:9.8038 43:9.0652 46:8.2005 51:8.0427 56:8.0367
+at	xbc	1 328 33 157 33 319 33	14.5478	312:14.5392 228:8.8443 303:7.7003 309:7.0239 72:6.8442 42:6.4389
+word	Thursday	-0.0153
+word	when	-
+word	was	-
+word	hat	-
+word	can't	-
+word	Tuesday	-6.642
+word	Friday	-7.0479
+best	Thursday -0.0153	Tuesday -6.642	Friday -7.0479	Thuesday -7.1019
+case	caps_all	all	well-known	well-known
+taps	c:1 h:0.938372,j:0.061628 e:1 e:1 s:1 e:1
+at	ctx	1 165	12.5712	322:11.4397 319:10.3954 55:10.3743 58:10.1916 328:10.0508 99:9.9997
+at	xbc	1 165	14.819	321:14.812 319:9.1775 322:7.5629 188:7.131 44:7.1282 42:6.9955
+word	CHEESE	-58.2977
+word	Are	-
+word	Sunday	-
+word	my	-
+word	o'clock	-
+word	I	-13.8478
+word	W	-15.1418
+best	I -13.8478	W -15.1418	C -15.6667	0 -16.1063
+case	long_context	none	See you on Friday! Let me know when you're wonderful. unfortunately, I can't come tomorrow. I'm going to the garden today. I'll be there in nine minutes. I'm sorry about the misunderstanding on Friday We've got seven hours to bring the ticket! are you coming to Rome on Tuesday Unfortunately, I can't come now. I don't think so. unfortunately, I can't come soon. Who's going to drive the teacher.	
+taps	s:1 o:0.651782,i:0.348218 r:1 r:1 y:0.943139,u:0.056861
+at	ctx	1 72 329 329 33 35 48 303 39 327 324 328 325 315 33 311 329 42 33 69 98 40 326 329 44 33 113 207 320 33 99 60 42 99 328 42 329 141 37 88 152 204 85 63 45 36 34 274 221 67 168 319 329 33 105 38 268 278 85 117 33 86 34 55 327 50 64 150 77 44 324 45 48 303 39 327 324 328 325 33 97 329 317 316 329 33 166 235 163 39 53 36 107 34 171 315 33 54 35 73 45 36 199 48 312 64 329 50 324 328 325 33 210 44 60 42 99 328 42 329 141 37 88 152 214 37 114 70 237 99 60 42 99 328 42 329 141 37 88 152 205 97 326 93 317 53 63 45 36 324 39 327 316 329 33 34 42 329 328 321 326 329 39 320 33	10.2407	47:8.3949 37:8.3414 311:7.9067 50:7.5669 319:7.1299 312:6.8182
+at	xbc	1 72 329 329 33 35 48 303 39 327 324 328 325 315 33 311 329 42 33 69 98 40 326 329 44 33 113 207 320 33 99 60 42 99 328 42 329 141 37 88 152 204 85 63 45 36 34 274 221 67 168 319 329 33 105 38 268 278 85 117 33 86 34 55 327 50 64 150 77 44 324 45 48 303 39 327 324 328 325 33 97 329 317 316 329 33 166 235 163 39 53 36 107 34 171 315 33 54 35 73 45 36 199 48 312 64 329 50 324 328 325 33 210 44 60 42 99 328 42 329 141 37 88 152 214 37 114 70 237 99 60 42 99 328 42 329 141 37 88 152 205 97 326 93 317 53 63 45 36 324 39 327 316 329 33 34 42 329 328 321 326 329 39 320 33	10.7825	311:9.9342 122:9.2064 52:8.8266 66:7.1058 75:6.7642 232:6.5982
+word	sorry	-0.5266
+word	open	-17.8135
+word	didn't	-17.2259
+word	cook	-18.1845
+word	A	-7.547
+word	Lonight	-14.914
+word	Ly	-22.7856
+best	sorry -0.5266	Sorry -0.9136	She -7.2469	Worry -7.4934
+case	unicode	none	it’s very	it’s very
+taps	t:1 o:1
+at	ctx	1 327 42 0 53 138	11.2877	326:9.6665 84:8.8923 319:8.8211 252:8.6831 226:8.6775 112:8.5558
+at	xbc	1 327 42 0 53 138	12.2042	63:11.9607 58:10.0225 161:8.656 145:7.825 73:7.7927 36:7.6964
+word	to	-4.5078
+word	got	-16.5973
+word	table	-26.4864
+word	No	-13.6374
+word	can't	-7.7613
+word	going	-0.8327
+word	go	-1.0636
+word	do	-2.2069
+best	going -0.8327	go -1.0636	do -2.2069	should -3.5482
+case	empty_context	none		
+taps	t:1 i:1 c:0.898691,v:0.101309 k:0.914848,j:0.085152 e:1 t:1 s:1
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+at	xbc	1	13.2334	171:13.2035 194:8.3701 42:7.5715 126:7.2556 228:6.857 39:6.6862
+word	tickets	-0.0759
+word	have	-11.92
+word	meant	-23.2203
+word	ask	-21.3449
+word	ticket	-3.322
+word	guitar	-4.8653
+best	tickets -0.0759	ticket -3.322	guitar -4.8653	ticketany -5.4786
+case	exact	none	They won't be here until Saturday. where did you put my letter? this is the great phone that I want	this is the great phone that I want
+taps	t:1 o:1
+at	ctx	1 312 326 329 325 33 40 137 319 329 33 78 160 72 328 42 64 39 324 328 325 320 33 118 324 327 324 33 35 57 151 61 190 313 33 116 47 34 263 192 33 51 37 68	17.6277	36:17.6273 80:8.394 68:7.2811 160:7.1289 136:7.024 70:6.9997
+at	xbc	1 312 326 329 325 33 40 137 319 329 33 78 160 72 328 42 64 39 324 328 325 320 33 118 324 327 324 33 35 57 151 61 190 313 33 116 47 34 263 192 33 51 37 68	19.1316	36:19.1315 68:9.052 70:8.3415 80:8.293 160:7.9554 104:7.4437
+word	to	-0.0001
+word	straight	-21.4349
+word	Does	-21.7304
+word	library	-24.643
+word	want	-13.0862
+word	think	-11.6541
+best	to -0.0001	until -10.8335	think -11.6541	ations -12.9505
+case	very_noisy	none	Did	Did
+taps	y:0.8713,u:0.1287 o:0.921786,p:0.078214 i:0.404273,u:0.337572,j:0.258156
+at	ctx	1 175 327 324 33	18.8011	35:18.801 154:7.1138 148:7.0027 147:6.7873 51:6.4817 66:6.2986
+at	xbc	1 175 327 324 33	18.6055	35:18.6054 131:8.5864 147:7.1843 234:7.1019 153:7.0829 75:7.0353
+word	you	-0.0001
+word	they	-31.7897
+word	car	-21.3521
+word	put	-15.3749
+word	work	-10.0341
+word	open	-11.5037
+best	you -0.0001	work -10.0341	open -11.5037	ext -11.5227
+case	transposed	none	Does Grace know	Does Grace know
+taps	h:0.892711,g:0.107289 t:1 a:1 t:0.893252,r:0.106748
+at	ctx	1 208 257 98	18.5417	51:18.5411 98:10.9604 328:6.7735 38:6.6752 137:6.5465 86:6.3462
+at	xbc	1 208 257 98	15.9395	51:15.9371 326:8.9427 228:8.0011 90:7.7125 82:6.9461 312:6.6706
+word	that	-0.0023
+word	tickets	-23.3865
+word	knows	-16.1926
+word	lives	-24.869
+word	hat	-7.1962
+word	that's	-8.0087
+best	that -0.0023	hat -7.1962	that's -8.0087	home -8.2269
+case	missing_letter	none	I don't	I don't
+taps	t:1 h:1 i:1 k:0.879259,l:0.120741
+at	ctx	1 37 114	15.4907	70:15.4891 114:8.0923 60:6.8034 103:6.4829 139:6.4453 95:6.2848
+at	xbc	1 37 114	15.9193	70:15.9157 36:9.7597 114:8.671 312:7.2252 116:6.8382 120:6.0581
+word	think	-0.0036
+word	Happy	-14.4749
+word	here	-16.1868
+word	stay	-22.4857
+word	to	-6.1595
+word	don't	-7.2483
+best	think -0.0036	to -6.1595	don't -7.2483	This -8.7218
+case	one_letter	none		
+taps	a:1
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+at	xbc	1	12.7209	122:12.1212 328:11.8903 139:6.5099 81:6.327 244:5.8671 54:5.8074
+word	a	-0.8315
+word	Sunday	-17.5412
+word	nice	-16.7796
+word	isn't	-15.2789
+word	A	-0.6003
+word	am	-6.211
+best	A -0.6003	a -0.8315	am -6.211	all -6.3939
+case	long_word	none	A well-known uncle of mine works there! I've been thinking about Rosa all day. Who's going to ask the mother. I have to	I have to
+taps	r:0.76636,e:0.23364 e:1 c:1 o:0.948548,i:0.051452 m:1 m:1 e:0.626089,r:0.373911 n:1 d:1 a:0.543835,s:0.456165 t:1 i:1 o:0.923792,p:0.076208 n:1 s:1
+at	ctx	1 122 33 165 99 321 52 329 33 66 164 329 33 131 53 42 255 67 316 329 33 319 91 126 45 86 233 81 324 328 325 320 33 97 326 93 317 53 63 45 36 328 119 34 55 93 42 326 329 39 320 33 37 62 36	12.3676	256:9.9328 251:9.806 322:9.7675 225:9.6819 236:9.647 107:9.6434
+at	xbc	1 122 33 165 99 321 52 329 33 66 164 329 33 131 53 42 255 67 316 329 33 319 91 126 45 86 233 81 324 328 325 320 33 97 326 93 317 53 63 45 36 328 119 34 55 93 42 326 329 39 320 33 37 62 36	11.6889	55:11.279 39:9.1214 99:8.9829 321:8.6506 46:7.8632 66:7.7546
+word	recommendations	-0.0275
+word	meet	-25.4255
+word	right	-11.6265
+word	that	-20.0952
+word	met	-21.2377
+word	responsibilities	-6.5203
+word	melhan	-29.3576
+best	recommendations -0.0275	recommet -5.8515	really -6.3656	recom -6.5082
+case	apostrophe	none	the	the
+taps	c:1 h:1 e:1 c:1 k:0.500375,m:0.263643,j:0.1648,n:0.071182 i:1 n:1
+at	ctx	1 34	11.3416	319:9.7917 40:9.7714 321:9.7476 73:9.4752 326:7.4813 170:7.2531
+at	xbc	1 34	16.1387	321:16.1332 121:10.3442 73:9.1388 319:8.6955 185:8.0698 188:6.8903
+word	check-in	-0.0119
+word	close	-15.5028
+word	Thursday	-26.4893
+word	book	-10.6339
+word	Can	-6.0182
+word	chicken	-7.2773
+best	check-in -0.0119	Can -6.0182	chicken -7.2773	cheese -7.3197
+case	caps_first	first	He said: "wait here" and	He said: "wait here" and
+taps	p:1 a:1 r:1 i:0.763315,o:0.236685 s:1
+at	ctx	1 133 50 328 327 324 0 33 0 40 328 59 326 329 46 0 33 49	14.104	34:14.0994 147:6.7318 71:6.527 37:6.4962 218:6.3705 116:5.8324
+at	xbc	1 133 50 328 327 324 0 33 0 40 328 59 326 329 46 0 33 49	11.0562	182:9.8705 57:9.4074 201:9.2087 39:8.3116 125:7.8606 154:7.6907
+word	Paris	-1.1857
+word	four	-
+word	Clara	-6.5144
+word	straight	-
+word	don't	-
+word	London	-5.8572
+word	Oscar	-6.0243
+best	Paris -1.1857	London -5.8572	Oscar -6.0243	Clara -6.5144
+case	caps_all	all	It's 5 o'clock.	It's 5 o'clock.
+taps	f:1 i:1 v:1 e:0.866523,w:0.070742,s:0.062735
+at	ctx	1 127 293 33 93 317 321 79 321 318 320 33	8.8057	37:6.4911 312:5.965 67:5.6937 72:5.5659 71:5.5296 85:5.3537
+at	xbc	1 127 293 33 93 317 321 79 321 318 320 33	10.2528	277:9.5122 321:7.7885 236:7.2487 322:7.0323 324:7.0224 67:7.0198
+word	FIVE	-64.2714
+word	day	-
+word	really	-
+word	There	-
+word	C	-9.0038
+word	DI	-9.6264
+word	O	-10.5292
+best	C -9.0038	DI -9.6264	O -10.5292	D -10.6493
+case	long_context	none	The check-in desk is next to the bedroom! What do you think of the good bag? what time do you want to call me? Good morning Peter, how are you I'll be there in nine minutes happy birthday Sam. Sorry, I was hard yesterday He told me that he couldn't text us!	
+taps	t:1 h:1 e:1
+at	ctx	1 71 321 326 329 321 318 157 38 324 329 119 47 44 153 36 34 319 329 324 39 93 93 55 315 33 132 58 33 35 70 66 34 323 196 319 328 323 313 33 96 89 58 33 35 68 36 321 81 102 180 196 142 306 329 42 329 39 314 33 115 54 35 67 168 319 329 33 105 38 268 164 64 42 329 53 326 213 169 72 328 55 320 33 72 206 314 33 37 43 326 106 325 329 50 42 329 39 324 328 325 33 133 42 84 69 51 326 329 33 145 42 153 110 315 33	8.9416	37:6.6898 312:5.9089 71:5.8109 67:5.7198 34:5.525 85:5.5051
+at	xbc	1 71 321 326 329 321 318 157 38 324 329 119 47 44 153 36 34 319 329 324 39 93 93 55 315 33 132 58 33 35 70 66 34 323 196 319 328 323 313 33 96 89 58 33 35 68 36 321 81 102 180 196 142 306 329 42 329 39 314 33 115 54 35 67 168 319 329 33 105 38 268 164 64 42 329 53 326 213 169 72 328 55 320 33 72 206 314 33 37 43 326 106 325 329 50 42 329 39 324 328 325 33 133 42 84 69 51 326 329 33 145 42 153 110 315 33	11.0625	34:10.7291 71:8.2398 69:7.525 41:7.4041 270:7.3242 37:7.0078
+word	the	-0.7492
+word	soon	-29.6428
+word	late	-17.8195
+word	open	-14.1946
+word	The	-0.6436
+word	me	-14.2335
+best	The -0.6436	the -0.7492	They -7.9062	they -8.4674
+case	spaces	none	trailing   	trailing
+taps	m:1 i:0.871351,u:0.128649 n:1 u:1 t:1 e:1 s:0.866808,a:0.133192
+at	ctx	1 149 327 52 45	11.0824	36:9.5273 315:9.4206 320:9.3415 49:9.0121 38:8.4856 56:8.3073
+at	xbc	1 149 327 52 45	14.9782	164:14.9665 319:10.0761 52:8.2361 278:7.3079 210:7.1093 126:6.9687
+word	minutes	-0.0211
+word	five	-22.8408
+word	Emma	-12.7951
+word	close	-16.1421
+word	we've	-34.9242
+word	butter	-5.929
+word	brother	-6.3692
+best	minutes -0.0211	butter -5.929	brother -6.3692	minread -6.8448
+case	empty_context	none		
+taps	l:1 e:0.885433,w:0.114567 t:1 s:1
+at	ctx	1	8.1062	37:5.7737 312:5.12 67:4.9001 71:4.8945 72:4.6771 34:4.6671
+at	xbc	1	14.3472	311:13.9292 52:13.2574 122:7.052 232:7.0464 66:6.6194 79:6.288
+word	Let's	-0.4221
+word	me	-11.1085
+word	drive	-13.347
+word	sell	-14.1687
+word	let's	-1.0959
+word	Let	-6.1079
+best	Let's -0.4221	let's -1.0959	Let -6.108	let -6.9262
+case	exact	none	it's all	it's all
+taps	q:1 u:1 i:1 t:1 e:1
+at	ctx	1 92 81	18.3623	134:18.362 323:7.991 76:7.898 110:7.8787 328:7.7071 77:7.3009
+at	xbc	1 92 81	15.3224	134:15.3191 264:8.6392 77:7.7884 64:6.6603 191:6.2669 40:6.1859
+word	quite	-0.0037
+word	umbrella	-19.1985
+word	Grace	-10.2716
+word	nice	-9.8783
+word	quiet	-6.6832
+word	station	-7.6318
+best	quite -0.0037	quiet -6.6832	station -7.6318	qui -8.7812
+case	very_noisy	none	don't forget to clean the bag. Rosa said that the salad was small! It's very cold	It's very cold
+taps	j:1 n:0.607352,j:0.392648
+at	ctx	1 114 60 323 329 42 33 36 222 34 319 328 323 320 33 233 50 328 327 324 33 51 34 50 328 52 328 324 33 43 50 55 103 315 33 127 138 321 84	18.4683	38:18.4682 238:7.521 326:7.0036 57:6.4909 260:6.4471 325:6.2162
+at	xbc	1 114 60 323 329 42 33 36 222 34 319 328 323 320 33 233 50 328 327 324 33 51 34 50 328 52 328 324 33 43 50 55 103 315 33 127 138 321 84	16.0204	38:16.0154 319:10.0461 48:9.0018 302:8.1706 51:7.5555 85:6.7761
+word	in	-0.0055
+word	pasta	-19.5719
+word	Paris	-17.1139
+word	going	-14.4327
+word	I'm	-11.677
+word	big	-7.4516
+word	on	-6.1915
+best	in -0.0055	on -6.1915	big -7.4516	bike -7.5795
+case	transposed	none	how was your day at work? let me know when you're big! Happy birthday	how was your day at work? let me know when you're big! Happy birthday
+taps	a:1 m:1 r:1 k:1
+at	ctx	1 115 43 75 324 328 325 33 41 176 52 329 42 33 69 98 40 326 329 44 33 113 319 327 323 315 33 123 213 169	10.9625	310:8.8789 312:8.4085 175:8.1347 123:8.0565 305:7.9932 303:7.9905
+at	xbc	1 115 43 75 324 328 325 33 41 176 52 329 42 33 69 98 40 326 329 44 33 113 319 327 323 315 33 123 213 169	13.0809	253:13.0342 247:8.5699 232:8.2755 216:7.7142 239:7.637 183:6.9381
+word	Mark	-0.0468
+word	busy	-19.6283
+word	does	-13.5842
+word	text	-20.38
+word	we've	-17.4395
+word	Emma	-4.511
+word	Laura	-4.8054
+best	Mark -0.0468	Emma -4.511	Laura -4.8054	Nora -5.3667
+case	missing_letter	none	A well-known mother of mine works there. we've got ten hours to sell the keys. yes, I would love to. Good	Good
+taps	m:1 o:1 r:1 n:1 i:1 g:1
+at	ctx	1 122 33 165 55 93 42 326 329 39 33 66 164 329 33 131 53 267 40 329 317 316 329 33 166 272 163 39 53 36 220 34 318 329 325 50 320 33 325 329 50 314 33 37 40 101 79 316 329 33 240 180 196	16.0073	142:16.0061 319:8.5787 49:7.7909 326:6.2102 42:6.0059 167:5.7651
+at	xbc	1 122 33 165 55 93 42 326 329 39 33 66 164 329 33 131 53 267 40 329 317 316 329 33 166 272 163 39 53 36 220 34 318 329 325 50 320 33 325 329 50 314 33 37 40 101 79 316 329 33 240 180 196	13.0624	142:13.0105 55:9.5178 309:7.576 183:7.5535 73:7.0609 42:6.9613
+word	morning	-0.0053
+word	five	-27.1502
+word	she	-19.641
+word	drive	-14.2572
+word	mother	-7.3798
+word	London	-9.2981
+best	morning -0.0053	Nobody -6.9113	Monday -7.1335	mother -7.3798
+case	one_letter	none	I	I
+taps	i:1
+at	ctx	1 37	12.0261	62:10.2339 326:10.1439 139:10.1012 88:10.0731 114:10.0433 70:9.9982
+at	xbc	1 37	12.4929	36:12.3798 48:9.6563 38:8.1577 37:7.4189 160:7.4046 109:7.2456
+word	I	-5.074
+word	umbrella	-10.8303
+word	she	-16.8904
+word	What	-12.983
+word	to	-0.1131
+word	on	-2.8366
+word	in	-4.3352
+best	to -0.1131	on -2.8366	in -4.3352	I -5.074
+case	long_word	none	Yes, I would love	Yes, I would love
+taps	r:0.939653,t:0.060347 e:1 s:1 p:1 o:1 n:1 s:0.949267,a:0.050733 i:1 b:1 i:1 l:1 i:1 t:0.931441,r:0.068559 i:1 e:1 s:0.841544,a:0.158456
+at	ctx	1 128 329 50 314 33 37 40 101 79 316 329 33	12.7726	240:12.0083 42:11.4484 36:11.4268 267:5.7892 44:5.6509 202:5.335
+at	xbc	1 128 329 50 314 33 37 40 101 79 316 329 33	17.0608	39:17.0604 46:8.0519 164:6.9327 321:6.8604 57:6.5893 52:5.9186
+word	responsibilities	-0.0018
+word	See	-24.0001
+word	now	-16.5798
+word	soup	-14.8079
+word	rather	-8.2919
+word	r	-8.5179
+best	responsibilities -0.0018	rather -8.2919	r -8.5179	rs -9.033
+case	apostrophe	none	It's 5 o'clock.	It's 5 o'clock.
+taps	i:0.881158,o:0.118842 s:1 n:1 t:1
+at	ctx	1 127 293 33 93 317 321 79 321 318 320 33	8.8057	37:6.4911 312:5.965 67:5.6937 72:5.5659 71:5.5296 85:5.3537
+at	xbc	1 127 293 33 93 317 321 79 321 318 320 33	9.9332	67:9.3625 100:7.8919 127:7.3204 154:6.9757 92:6.4014 114:6.0055
+word	isn't	-6.2209
+word	straight	-11.0378
+word	late	-10.2805
+word	good	-10.712
+word	I've	-1.4121
+word	I'd	-1.4914
+word	Don't	-2.0524
+best	I've -1.4121	I'd -1.4914	Don't -2.0524	I'll -2.3697
+case	caps_first	first	can you bring the	can you bring the
+taps	r:1 o:0.889337,i:0.110663 m:1 e:1
+at	ctx	1 321 328 44 33 35 107 34	12.6689	321:11.2455 57:10.7248 50:10.4005 42:10.3552 319:10.2645 329:10.1556
+at	xbc	1 321 328 44 33 35 107 34	14.3233	199:14.2816 39:9.8405 57:9.2259 182:9.2243 183:8.6452 56:8.4058
+word	Rome	-0.0417
+word	when	-
+word	See	-23.6231
+word	office	-
+word	we've	-
+word	Paris	-5.099
+word	London	-5.6781
+best	Rome -0.0417	Paris -5.099	London -5.6781	Dublin -8.8204
+case	caps_all	all	I'll see you on	I'll see you on
+taps	h:1 a:1 d:0.857783,s:0.142217
+at	ctx	1 67 168 94 35 48	12.6006	312:11.2876 303:11.1816 72:11.1646 309:10.6873 97:9.7111 310:7.9948
+at	xbc	1 67 168 94 35 48	13.521	326:13.5096 328:8.5371 319:5.8405 312:5.6113 42:5.458 123:5.4567
+word	HAD	-35.6565
+word	aunt	-
+word	be	-
+word	My	-
+word	I	-11.9716
+word	7	-26.3111
+word	O	-23.8002
+best	I -11.9716	7 -15.2269	O -15.3241	2 -15.5103
+case	long_context	none	Good morning Oscar, how are you. does David know that we are here? Do you have any responsibilities for Paris? Don't forget to read the bag. The bus was great again. Peter said that the bread was warm! It was early, thanks for asking. Thank you so much for the butter. Congratulations on the new job, David. a well-known brother of mine works there	a well-known brother of mine works there
+taps	m:1 y:1
+at	ctx	1 180 196 142 299 50 321 328 39 314 33 115 54 147 281 241 98 51 95 54 177 100 33 35 62 80 39 108 56 306 328 39 327 50 313 33 100 74 60 323 329 42 33 36 172 34 319 328 323 320 33 71 319 110 33 43 263 246 231 50 328 327 324 33 51 34 319 172 43 40 328 39 55 315 33 200 33 43 329 328 39 141 120 53 56 249 312 326 328 44 318 33 35 130 55 64 321 326 33 56 34 319 64 42 42 329 39 320 33 197 44 323 162 159 104 48 34 112 146 175 328 316 327 324 320 33 328 33 165 319 39 93 42 326 329 39 33 66 164 329 33 131 53 105	15.1402	54:15.1333 38:9.9344 55:6.448 148:6.0868 78:6.0407 327:5.685
+at	xbc	1 180 196 142 299 50 321 328 39 314 33 115 54 147 281 241 98 51 95 54 177 100 33 35 62 80 39 108 56 306 328 39 327 50 313 33 100 74 60 323 329 42 33 36 172 34 319 328 323 320 33 71 319 110 33 43 263 246 231 50 328 327 324 33 51 34 319 172 43 40 328 39 55 315 33 200 33 43 329 328 39 141 120 53 56 249 312 326 328 44 318 33 35 130 55 64 321 326 33 56 34 319 64 42 42 329 39 320 33 197 44 323 162 159 104 48 34 112 146 175 328 316 327 324 320 33 328 33 165 319 39 93 42 326 329 39 33 66 164 329 33 131 53 105	9.8428	69:7.5436 52:7.5149 110:7.5001 311:7.2007 41:7.0483 102:6.9473
+word	my	-0.0646
+word	tell	-11.3625
+word	and	-10.6193
+word	London	-12.8341
+word	me	-11.019
+word	us	-17.2514
+word	at	-7.8804
+best	my -0.0646	My -2.9326	they -6.9847	this -7.2273
+case	unicode	none	wait… what	wait… what
+taps	c:1 l:1 o:1 s:1 e:0.908207,w:0.091793
+at	ctx	1 40 328 327 42 0 33 96	15.0382	89:14.4428 58:14.2329 37:7.4274 199:6.3705 62:6.2015 140:5.1914
+at	xbc	1 40 328 327 42 0 33 96	11.943	236:11.8863 152:7.2853 167:7.0108 58:6.7074 230:6.6477 89:5.9195
+word	close	-0.0567
+word	follow	-11.3105
+word	Did	-17.8942
+word	you	-13.9463
+word	come	-4.6577
+word	place	-4.9322
+best	close -0.0567	come -4.6577	place -4.9322	Clara -5.2953
+case	spaces	none	trailing   	trailing
+taps	a:1 t:1
+at	ctx	1 149 327 52 45	11.0824	36:9.5273 315:9.4206 320:9.3415 49:9.0121 38:8.4856 56:8.3073
+at	xbc	1 149 327 52 45	17.1846	41:17.1836 36:9.3479 80:8.9848 49:7.8206 81:7.4197 68:7.2929
+word	at	-0.001
+word	eggs	-21.7651
+word	ticket	-16.0679
+word	cheese	-28.0243
+word	to	-7.8367
+word	any	-8.1998
+best	at -0.001	to -7.8367	any -8.1998	and -9.364
+case	unicode	none	it’s very	it’s very
+taps	c:0.685005,x:0.314995 o:0.93369,p:0.06631 n:1 f:0.795446,g:0.204554 r:1 a:1 t:0.86232,r:0.13768 u:1 l:1 a:1 t:0.724498,f:0.190743,g:0.084759 i:1 o:1 n:1 s:1
+at	ctx	1 327 42 0 53 138	11.2877	326:9.6665 84:8.8923 319:8.8211 252:8.6831 226:8.6775 112:8.5558
+at	xbc	1 327 42 0 53 138	12.4525	321:12.1033 197:11.1125 46:7.0627 82:6.7604 99:6.7298 319:6.5679
+word	Congratulations	-1.3423
+word	send	-10.8994
+word	know	-17.886
+word	coffee	-19.6759
+word	congratulations	-0.3576
+word	recommendations	-5.7519
+best	congratulations -0.3576	Congratulations -1.3423	recommendations -5.7519	unfortunate -5.8863
+case	spaces	none	 leading	leading
+taps	t:1 o:0.884497,i:0.115503 l:0.809857,k:0.190143 d:0.547086,x:0.452914
+at	ctx	1 52 329 328 324 45	12.6196	48:12.4499 36:10.0482 245:8.8784 38:8.5747 57:8.5674 86:6.8992
+at	xbc	1 52 329 328 324 45	13.0813	42:13.0256 36:9.7771 44:7.4118 280:7.1414 57:7.0722 55:7.0192
+word	told	-0.0628
+word	representatives	-11.5144
+word	congratulations	-28.0869
+word	meant	-15.9758
+word	I'm	-17.3793
+word	to	-3.3042
+word	tell	-5.9399
+best	told -0.0628	to -3.3042	tell -5.9399	put -6.0732
+case	unicode	none	it’s very	it’s very
+taps	m:1 y:1
+at	ctx	1 327 42 0 53 138	11.2877	326:9.6665 84:8.8923 319:8.8211 252:8.6831 226:8.6775 112:8.5558
+at	xbc	1 327 42 0 53 138	9.5772	117:8.0892 309:7.9935 73:7.7973 92:7.4958 55:6.6778 61:6.4808
+word	my	-3.0964
+word	big	-5.906
+word	fish	-14.4107
+word	Good	-11.7609
+word	well-known	-13.2832
+word	My	-1.5849
+word	it's	-2.0814
+word	sorrying	-2.1034
+best	My -1.5849	it's -2.0814	sorrying -2.1034	sorry -2.3442
+case	caps_all	all	It's 5 o'clock.	It's 5 o'clock.
+taps	m:1 i:1 l:1 k:1
+at	ctx	1 127 293 33 93 317 321 79 321 318 320 33	8.8057	37:6.4911 312:5.965 67:5.6937 72:5.5659 71:5.5296 85:5.3537
+at	xbc	1 127 293 33 93 317 321 79 321 318 320 33	10.4569	55:9.7732 256:8.3521 183:8.2391 253:7.8645 67:6.7903 79:6.7217
+word	MILK	-49.0937
+word	I've	-
+word	there	-
+word	minutes	-
+word	L	-9.5827
+word	P	-10.5274
+word	U	-10.804
+word	O	-10.91
+word	4	-23.0086
+best	L -9.5827	P -10.5274	U -10.804	O -10.91

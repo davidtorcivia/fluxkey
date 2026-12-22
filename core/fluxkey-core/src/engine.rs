@@ -5,9 +5,11 @@ use std::path::Path;
 
 use crate::brain::{alpha_key, has_inner_capital, BrainSnapshot, PersonalBrain};
 use crate::decoder::{picked_up_casing, LatticeSlot, WordDecoder, LATTICE_HISTORY};
+use crate::gguf_lm::CharMix;
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
 use crate::spatial::SpatialModel;
+use crate::tap_lm::{Capitals, SHARPNESS};
 use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, LetterCase, Posture, TapPoint};
 
 /// From this log-probability on, a word is too common to take its capitals from a single use.
@@ -581,6 +583,15 @@ impl FluxKeyEngine {
         let raw = self.decoder.raw_literal(&self.spatial);
         let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
         (raw, preview)
+    }
+
+    /// Input for a neural tap decoder working on the same word: see [`crate::tap_lm::TapDecoder`].
+    pub fn tap_mixes(&self) -> Vec<CharMix> {
+        self.decoder.tap_mixes(&self.spatial, SHARPNESS)
+    }
+
+    pub fn typed_capitals(&self) -> Capitals {
+        self.decoder.typed_capitals()
     }
 
     pub fn has_active_word(&self) -> bool {
