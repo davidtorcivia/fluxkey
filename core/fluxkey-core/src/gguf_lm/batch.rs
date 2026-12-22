@@ -503,12 +503,11 @@ impl GgufTransformerLm {
         w.some_rows(&self.output_weight, tokens, state, &mut self.scratch.rounded)
     }
 
-    /// Compute `node_sums` for the given nodes, reading the output matrix once. Their logits,
-    /// `n_logits` each, are appended to `keep`.
+    /// Compute `node_sums` for the given nodes, `(tree, node)`, reading the output matrix once. Their
+    /// logits, `n_logits` each, are appended to `keep`.
     pub(crate) fn finish_nodes(
         &mut self,
-        tree: usize,
-        nodes: &[usize],
+        nodes: &[(usize, usize)],
         mut keep: Option<&mut Vec<f32>>,
         stop: &dyn Fn() -> bool,
     ) -> Result<(), Halt> {
@@ -523,7 +522,7 @@ impl GgufTransformerLm {
         let s = &mut self.scratch;
         for (part, nodes) in nodes.chunks(MAX_BATCH).enumerate() {
             s.x.clear();
-            for &n in nodes {
+            for &(tree, n) in nodes {
                 s.x.extend_from_slice(&self.trees[tree].hidden[n * dim..(n + 1) * dim]);
             }
             w.round(&[&self.output_weight], &s.x, dim, &mut s.rounded);
@@ -552,7 +551,7 @@ impl GgufTransformerLm {
                 }
                 marked = &marked[here..];
             }
-            for (&n, [all, some]) in nodes.iter().zip(sums) {
+            for (&(tree, n), [all, some]) in nodes.iter().zip(sums) {
                 if !all.ln().is_finite() {
                     return Err(Halt::Failed("logits are not finite"));
                 }
@@ -636,9 +635,9 @@ mod tests {
     }
 
     fn all_logits(lm: &mut GgufTransformerLm, tree: usize) -> Vec<f32> {
-        let nodes: Vec<usize> = (0..lm.tree_len(tree)).collect();
+        let nodes: Vec<_> = (0..lm.tree_len(tree)).map(|n| (tree, n)).collect();
         let mut logits = Vec::new();
-        lm.finish_nodes(tree, &nodes, Some(&mut logits), GO).unwrap();
+        lm.finish_nodes(&nodes, Some(&mut logits), GO).unwrap();
         logits
     }
 
@@ -726,7 +725,7 @@ mod tests {
                     // The output matrix comes after the states. A logit of -infinity in it is only a
                     // token that never follows.
                     let run = match run {
-                        Ok(()) if i == 3 => lm.finish_nodes(0, &[0, 1], None, GO),
+                        Ok(()) if i == 3 => lm.finish_nodes(&[(0, 0), (0, 1)], None, GO),
                         early => early.map_err(|_| Halt::Failed("early")),
                     };
                     let want = if i == 3 { "logits are not finite" } else { "early" };

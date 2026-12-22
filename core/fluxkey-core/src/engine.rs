@@ -8,8 +8,10 @@ use crate::decoder::{picked_up_casing, LatticeSlot, WordDecoder, LATTICE_HISTORY
 use crate::gguf_lm::CharMix;
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
+use crate::model_worker::{Inline, Job, ModelLink, When};
 use crate::spatial::SpatialModel;
-use crate::tap_lm::{Capitals, SHARPNESS};
+use crate::tap_lm::{context_window, Capitals, TapDecoder, SHARPNESS};
+use crate::text_before::TextBefore;
 use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, LetterCase, Posture, TapPoint};
 
 /// From this log-probability on, a word is too common to take its capitals from a single use.
@@ -88,8 +90,9 @@ pub struct FluxKeyEngine {
     /// The newest word if the user went back to change it. What they type in its place says what was
     /// wrong with it.
     taken_back: Option<TakenBack>,
-    /// Cached high-confidence next-word ghost completion computed during background prewarm.
-    cached_next_word: Option<(String, f32)>,
+    /// What the language model gets to see. Stays empty in private fields.
+    before: TextBefore,
+    pub model: ModelLink,
     /// True in password / incognito fields: suppresses all brain, confusion, stats & spatial learning!
     incognito: bool,
     /// Checksum of the newest `save_brain_bytes` snapshot not yet reported as safely on disk.
@@ -135,7 +138,8 @@ impl FluxKeyEngine {
             pending_obs: None,
             deleted_slots: Vec::with_capacity(10),
             taken_back: None,
-            cached_next_word: None,
+            before: TextBefore::default(),
+            model: ModelLink::default(),
             incognito: false,
             unconfirmed_save: None,
         }
@@ -147,7 +151,9 @@ impl FluxKeyEngine {
     /// Everything learned or loaded (brain, lexicon, LM, spatial model) and all modes, notably
     /// incognito, are kept.
     pub fn recover_after_panic(&mut self) {
+        let revision = self.decoder.revision + 1;
         self.decoder = WordDecoder::new();
+        self.decoder.revision = revision;
         self.cycle_index = 0;
         self.last_commit_active = false;
         self.last_commit_original_winner.clear();
@@ -155,7 +161,8 @@ impl FluxKeyEngine {
         self.pending_obs = None;
         self.deleted_slots.clear();
         self.taken_back = None;
-        self.cached_next_word = None;
+        self.before.set("");
+        self.post(false);
         // Learning may have been interrupted before it flagged the change.
         self.brain.dirty = true;
         for p in 0..Posture::COUNT {
@@ -183,6 +190,7 @@ impl FluxKeyEngine {
         self.lexicon = lex;
         self.decoder
             .rebuild_beam(&self.spatial, &self.lexicon, &self.brain);
+        self.post(false);
         count
     }
 
@@ -202,36 +210,55 @@ impl FluxKeyEngine {
         Ok(())
     }
 
-    pub fn load_gguf_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
-        let model = crate::gguf_lm::GgufTransformerLm::load_file(path)?;
-        Ok(self.set_neural_model(Some(model)))
+    /// Run the model inside the engine's calls, for tests and the evaluation. The app uses
+    /// [`crate::shared::SharedEngine`].
+    pub fn use_model_in_place(&mut self, decoder: TapDecoder, opts: Inline) {
+        self.model.run_in_place(decoder, opts);
+        self.post(false);
     }
 
-    /// Install an already-parsed GGUF model (loaded off-lock to keep UI thread completely unstalled!).
-    pub fn set_neural_model(&mut self, model: Option<crate::gguf_lm::GgufTransformerLm>) -> usize {
-        self.lm.set_neural_model(model)
+    /// Whether the model may see what is typed.
+    fn is_shown(&self) -> bool {
+        !self.incognito || self.model.in_place().is_some_and(|m| m.in_private)
     }
 
-    /// Snapshot detached neural handles so FFI can prewarm or swap GGUF without holding the main engine lock!
-    pub fn neural_handles(
-        &self,
-    ) -> (
-        std::sync::Arc<std::sync::Mutex<Option<crate::gguf_lm::GgufTransformerLm>>>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        self.lm.neural_handles()
+    /// Call this after every change of the word being typed or of the text before it.
+    fn post(&mut self, opened: bool) {
+        let (revision, window) = if self.is_shown() {
+            (self.decoder.revision, context_window(self.before.as_str(), self.model.window()))
+        } else {
+            self.before.set("");
+            (0, String::new())
+        };
+        if !self.model.note(revision, window, opened) {
+            return;
+        }
+        if self.model.in_place().is_some_and(|m| m.when == When::EachTap) {
+            self.work_in_place();
+        }
     }
 
-    /// Snapshot `(sentence_words, neural_arc, loaded_flag)` in ~0.5 µs so background prewarm runs 100% lock-free wrt UI taps!
-    pub fn prewarm_snapshot(
-        &self,
-    ) -> (
-        Vec<String>,
-        std::sync::Arc<std::sync::Mutex<Option<crate::gguf_lm::GgufTransformerLm>>>,
-        std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let (neural, loaded_flag) = self.lm.neural_handles();
-        (self.decoder.sentence_words.clone(), neural, loaded_flag)
+    pub(crate) fn work_in_place(&mut self) {
+        if let Some(opts) = self.model.in_place() {
+            let job = self.model_job(opts.ask.words);
+            self.model.work_in_place(job);
+        }
+    }
+
+    /// The present state for the model, with the best `most` candidates.
+    pub fn model_job(&self, most: usize) -> Job {
+        if !self.is_shown() || self.decoder.taps().is_empty() {
+            return self.model.job(Vec::new(), Capitals::Any, Vec::new());
+        }
+        let words = self.decoder.candidate_words(
+            &self.spatial,
+            &self.lexicon,
+            &self.lm,
+            &self.brain,
+            self.current_app,
+            most,
+        );
+        self.model.job(self.tap_mixes(), self.typed_capitals(), words)
     }
 
     /// Load a brain file. On `Err` the live brain and spatial model are unchanged.
@@ -307,6 +334,7 @@ impl FluxKeyEngine {
             // Set the flag before learning the last public word: if that panicked, the private field
             // must not be left with learning still enabled.
             self.incognito = true;
+            self.post(false);
             self.learn_pending_observation();
         } else if !incognito && self.incognito {
             // Wipe transient incognito history so nothing typed privately can leak as `prev1`/`prev2`
@@ -317,33 +345,49 @@ impl FluxKeyEngine {
             self.decoder.lattice.clear();
             self.decoder.sentence_words.clear();
             self.deleted_slots.clear();
-            self.cached_next_word = None;
+            self.before.set("");
             self.last_commit_active = false;
         }
         self.incognito = incognito;
+        self.post(false);
     }
 
     pub fn set_app_package(&mut self, package_name: &str) {
         self.current_app = AppCategory::from_package_name(package_name);
     }
 
-    /// [`Self::set_context_words`] from the text before the cursor.
+    /// The text before the cursor, which the user wrote and which is not private.
     pub fn set_context_text(&mut self, text: &str) {
-        self.set_context_words(&context_words(text));
-        self.note_text_before(text);
+        self.set_words(&context_words(text));
+        self.note_symbol_before(text);
+        self.before.set(text);
+        self.post(true);
     }
 
     /// Tell the engine what stands right before the next word if it did not commit that itself.
     pub fn note_text_before(&mut self, text: &str) {
+        self.note_symbol_before(text);
+        self.before.note(text);
+        self.post(false);
+    }
+
+    fn note_symbol_before(&mut self, text: &str) {
         let last = text.trim_end_matches(|c: char| c.is_whitespace() && c != '\n').chars().next_back();
         self.decoder.after_symbol = last.is_some_and(|c| !c.is_alphabetic() && c != '\'');
+    }
+
+    /// [`Self::set_context_text`] for text without punctuation.
+    pub fn set_context_words(&mut self, words: &[String]) {
+        self.set_words(words);
+        self.before.set(&words.join(" "));
+        self.post(true);
     }
 
     /// Seed sliding context from surrounding text read from `InputConnection`.
     /// Preserves existing `LatticeSlot`s (with their full saved candidate lists!) whenever
     /// the surrounding text still matches our recent typed words, so backspacing or moving the
     /// cursor back to an earlier word keeps Swipe-Down / Swipe-Up autocorrect options intact!
-    pub fn set_context_words(&mut self, words: &[String]) {
+    fn set_words(&mut self, words: &[String]) {
         self.decoder.sentence_words.clear();
         let sent_start = words.len().saturating_sub(24);
         for w in &words[sent_start..] {
@@ -462,21 +506,6 @@ impl FluxKeyEngine {
         Some((slot.committed.clone(), slot.raw_literal.clone(), was_auto, alts))
     }
 
-    /// Speculatively advance the neural Transformer KV-cache for the current sentence context
-    /// AND optionally compute a high-confidence next-word ghost completion!
-    pub fn prewarm_neural(&mut self, compute_prediction: bool) -> Option<(String, f32)> {
-        let ctx = self.decoder.sentence_words.clone();
-        let pred = self.lm.prewarm_and_predict(&ctx, compute_prediction);
-        if compute_prediction {
-            self.cached_next_word = pred.clone();
-        }
-        pred
-    }
-
-    pub fn cached_next_word(&self) -> Option<&(String, f32)> {
-        self.cached_next_word.as_ref()
-    }
-
     /// Supervised 1-Minute Calibration mini-game: feed known expected word + exact tap coords
     /// directly into the posture-aware 2D Gaussian model!
     pub fn calibrate_word(&mut self, expected_word: &str, taps: &[TapPoint]) -> usize {
@@ -558,6 +587,7 @@ impl FluxKeyEngine {
             self.spatial.posture.observe_tap(tap);
             self.decoder
                 .push_letter(tap, case, &self.spatial, &self.lexicon, &self.brain);
+            self.post(false);
         }
         let raw = self.decoder.raw_literal(&self.spatial);
         let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
@@ -568,6 +598,7 @@ impl FluxKeyEngine {
     pub fn push_apostrophe(&mut self) -> (String, String) {
         self.last_commit_active = false;
         self.decoder.push_apostrophe();
+        self.post(false);
         let raw = self.decoder.raw_literal(&self.spatial);
         let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
         (raw, preview)
@@ -580,6 +611,7 @@ impl FluxKeyEngine {
         if self.decoder.is_empty() {
             self.reactivate_last_slot();
         }
+        self.post(false);
         let raw = self.decoder.raw_literal(&self.spatial);
         let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
         (raw, preview)
@@ -603,16 +635,22 @@ impl FluxKeyEngine {
     /// lattice/sentence context to `preceding_text` so stale words never cause phantom merges!
     pub fn seed_prefix(&mut self, prefix: &str, preceding_text: &str, now_ms: u64) {
         self.hold_if_changed(&format!("{preceding_text}{prefix}"), true);
-        self.set_context_text(preceding_text);
+        self.set_words(&context_words(preceding_text));
+        self.note_symbol_before(preceding_text);
+        self.before.shorten_to(preceding_text);
         self.decoder
             .seed_prefix(prefix, &self.spatial, &self.lexicon, &self.brain, now_ms);
+        self.post(false);
     }
 
     /// The user deleted a character before the cursor and `text` is left. If only a space or a digit after
     /// the last word is gone, that word still stands.
     pub fn on_char_deleted(&mut self, text: &str) {
         self.hold_if_changed(text, false);
-        self.set_context_text(text);
+        self.set_words(&context_words(text));
+        self.note_symbol_before(text);
+        self.before.shorten_to(text);
+        self.post(false);
     }
 
     /// Puts the last word on hold if `text` no longer ends with it, or if it is being continued.
@@ -733,11 +771,14 @@ impl FluxKeyEngine {
     pub fn clear_current_word(&mut self) {
         self.decoder.clear_current_word();
         self.reactivate_last_slot();
+        self.post(false);
     }
 
     pub fn reset_sentence(&mut self) {
         self.flush_pending_observation();
         self.decoder.reset_sentence();
+        self.before.end_sentence();
+        self.post(false);
     }
 
     /// Only real words enter the personal counts: known, taught, or regularly derived from those.
@@ -800,14 +841,30 @@ impl FluxKeyEngine {
         let typed_title_case = self.decoder.has_typed_title_case();
         let auto_capital = self.decoder.has_auto_capital();
         let after_symbol = self.decoder.after_symbol;
+        if self.model.in_place().is_some_and(|m| m.when == When::AtCommit) {
+            self.work_in_place();
+        }
+        let scores = if self.decoder.is_empty() || !self.is_shown() { None } else { self.model.take_scores() };
         let action = self.decoder.commit_word(
             &self.spatial,
             &self.lexicon,
-            &mut self.lm,
+            &self.lm,
             &self.brain,
             self.current_app,
             now_ms,
+            scores.as_ref(),
         );
+        if !action.committed.is_empty() {
+            if action.merged_prev_word {
+                self.before.replace_last(&action.merged_old_prev, &action.committed, 0);
+            } else {
+                if let Some(retro) = &action.retroactive {
+                    self.before.replace_last(&retro.old_word, &retro.new_word, 0);
+                }
+                self.before.add_word(&action.committed);
+            }
+        }
+        self.post(false);
 
         // If this commit merged or retroactively updated the previous word, update/discard pending_obs
         // BEFORE flushing so PersonalBrain never records an obsolete or partial previous word!
@@ -851,7 +908,6 @@ impl FluxKeyEngine {
         self.last_commit_active = !action.committed.is_empty() && !action.expanded_snippet;
         self.last_commit_original_winner = action.committed.clone();
         self.last_commit_raw = action.raw_literal.clone();
-        self.cached_next_word = None;
         if !self.incognito && !action.committed.is_empty() {
             self.brain
                 .stats
@@ -895,6 +951,8 @@ impl FluxKeyEngine {
         if let Some(last_sw) = self.decoder.sentence_words.last_mut() {
             *last_sw = chosen.clone();
         }
+        self.before.replace_last(&old_word, &chosen, 0);
+        self.post(false);
 
         if !self.incognito && self.last_commit_original_winner == old_word {
             self.brain.doubt_learned(&old_word);
@@ -959,6 +1017,8 @@ impl FluxKeyEngine {
         if let Some(last_sw) = self.decoder.sentence_words.last_mut() {
             *last_sw = raw_cased.clone();
         }
+        self.before.replace_last(&old_word, &raw_cased, 0);
+        self.post(false);
 
         let learned_new = !self.incognito && !raw_cased.contains(' ');
         Some((old_word, raw_cased, learned_new))
@@ -973,7 +1033,9 @@ impl FluxKeyEngine {
         }
         if self.decoder.sentence_words.len() >= 2 {
             let s_idx = self.decoder.sentence_words.len() - 2;
-            self.decoder.sentence_words[s_idx] = restored_prev_word.to_string();
+            let undone = std::mem::replace(&mut self.decoder.sentence_words[s_idx], restored_prev_word.to_string());
+            self.before.replace_last(&undone, restored_prev_word, 1);
+            self.post(false);
         }
         if let Some(ref mut p) = self.pending_obs {
             p.prev1 = Some(restored_prev_word.to_string());
@@ -1047,6 +1109,8 @@ impl FluxKeyEngine {
                 self.pending_obs = None;
             }
         }
+        self.before.remove_word(deleted_word);
+        self.post(false);
         self.reactivate_last_slot();
     }
 
@@ -1084,6 +1148,8 @@ impl FluxKeyEngine {
             self.decoder.lattice.remove(0);
         }
         self.decoder.sentence_words.push(word.to_string());
+        self.before.add_word(word);
+        self.post(false);
         self.reactivate_last_slot();
     }
 
@@ -1096,7 +1162,7 @@ impl FluxKeyEngine {
             self.lexicon.word_count(),
             self.brain.learned_words.len(),
             self.brain.anti_corrections.len(),
-            self.lm.has_neural(),
+            self.model.is_loaded(),
             self.spatial.posture.current as u8,
         )
     }

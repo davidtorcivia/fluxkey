@@ -5,8 +5,10 @@
 //!   fluxkey-bench bench [lexicon.flx] [ngram.fln]
 //!   fluxkey-bench eval <corpus.txt>|--personal|--repeat|--pairs FILE [options]     (accuracy; see `eval.rs`)
 //!   fluxkey-bench neural <corpus.txt> --gguf F [options]   (tap decoder alone; see `neural.rs`)
+//!   fluxkey-bench live <corpus.txt> [--gguf F] [options]   (engine and model in real time; see `live.rs`)
 
 mod eval;
+mod live;
 mod neural;
 mod repeat;
 
@@ -36,11 +38,11 @@ fn main() {
         }
         Some("eval") => eval::main(&args[2..]),
         Some("neural") => neural::main(&args[2..]),
+        Some("live") => live::main(&args[2..]),
         Some("bench") | None => {
             let lex_path = args.get(2).map(|s| s.as_str());
             let ngram_path = args.get(3).map(|s| s.as_str());
-            let gguf_path = args.get(4).map(|s| s.as_str());
-            run_benchmark(lex_path, ngram_path, gguf_path);
+            run_benchmark(lex_path, ngram_path);
         }
         Some(other) => {
             eprintln!("Unknown subcommand: {other}");
@@ -238,7 +240,7 @@ impl Rng {
     }
 }
 
-fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>, gguf_path: Option<&str>) {
+fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>) {
     let mut engine = FluxKeyEngine::new();
     if let Some(lp) = lex_path {
         let t0 = Instant::now();
@@ -256,36 +258,6 @@ fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>, gguf_path: Op
             t0.elapsed().as_secs_f64() * 1000.0
         );
     }
-    if let Some(gp) = gguf_path {
-        let t0 = Instant::now();
-        let vocab = engine.load_gguf_file(gp).expect("load GGUF model");
-        println!(
-            "Loaded GGUF Transformer (vocab={vocab}) in {:.2} ms",
-            t0.elapsed().as_secs_f64() * 1000.0
-        );
-        // Semantic smoke checks directly against the loaded GGUF model!
-        let mut guard = engine.lm.neural.lock().unwrap();
-        let nn = guard.as_mut().unwrap();
-        for (ctx, a, b) in [
-            ("I can't", "wait", "weight"),
-            ("over", "there", "their"),
-            ("I want", "to", "too"),
-            ("lose", "weight", "wait"),
-            ("we'll", "see", "sea"),
-        ] {
-            let t1 = Instant::now();
-            let scores = nn.score_candidates(ctx, &[a.to_string(), b.to_string()]);
-            println!(
-                "  GGUF semantic check: \"{ctx}\" -> {a} ({:.2}) vs {b} ({:.2}) [{:.2} ms] {}",
-                scores[0],
-                scores[1],
-                t1.elapsed().as_secs_f64() * 1000.0,
-                if scores[0] > scores[1] { "PASS" } else { "MISS" }
-            );
-        }
-        drop(guard);
-    }
-
     let layout = default_qwerty_layout();
     let mut rng = Rng(0x5EED_F10C);
 
@@ -396,8 +368,6 @@ fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>, gguf_path: Op
                 let t0 = Instant::now();
                 let act = engine.commit_word(clock_ms);
                 commit_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
-                // Simulate async background KV-cache prewarm while user's thumbs move to next word.
-                engine.prewarm_neural(true);
                 clock_ms += 120;
 
                 total_words += 1;

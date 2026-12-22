@@ -18,7 +18,7 @@
 //! What a call costs is mostly the number of *passes* over the weights and the number of tokens
 //! (*steps*) in them. A tap, the end of the taps and all candidate words fit one pass, so to score
 //! words after a tap, record the tap with `record_taps` and let `score_detailed` run everything
-//! together. `push_tap` followed by `score_detailed` gives the same scores in two passes. While more
+//! together; `prepare` puts the first round of `score_next` into the same pass. `push_tap` followed by `score_detailed` gives the same scores in two passes. While more
 //! taps are to come, `ScoreOptions::max_rounds: 1` saves the second round about half of the calls need
 //! for other-case variants. After the word, `set_context` runs all that can be known before the next
 //! tap; with next-word suggestions, `record_context` and `predict_next` do so in one pass as well.
@@ -348,7 +348,11 @@ impl TapDecoder {
     /// Set the text before the word being typed without running the network. The next call that
     /// needs it computes it, together with whatever else is missing.
     pub fn record_context(&mut self, text: &str) {
-        let window = context_window(text, &self.window);
+        self.record_window(context_window(text, &self.window));
+    }
+
+    /// `record_context` for a caller that uses `context_window` itself.
+    pub fn record_window(&mut self, window: String) {
         if window != self.window {
             // Leave room for `<XBU>`, the taps, `<XBC>` and a word with its end marker.
             let room = self
@@ -433,7 +437,7 @@ impl TapDecoder {
     /// Cached until context or taps change. Fails without taps.
     pub fn finish(&mut self, stop: Stop) -> Result<(), Halt> {
         self.run(Mode::Taps, &[], stop)?;
-        self.finish_nodes(Mode::Taps, stop)
+        self.finish_nodes(&[Mode::Taps], stop)
     }
 
     /// The tokens between trunk and word, and the trunk slots before them. In the tree of `mode`
@@ -458,8 +462,14 @@ impl TapDecoder {
             return Err(Halt::Failed("no taps"));
         }
         self.build_want();
-        let tree = mode as usize;
         let mut add = Vec::with_capacity(branches.len() + 1);
+        self.graft(mode, branches, &mut add);
+        self.lm.extend(&self.want, &add, stop)
+    }
+
+    /// Turn `branches` and the root of `mode`, if it is missing, into work for a pass.
+    fn graft(&self, mode: Mode, branches: &[(usize, usize)], add: &mut Vec<Branch>) {
+        let tree = mode as usize;
         if self.lm.tree_len(tree) == 0 {
             let (tokens, prefix) = self.root(mode);
             for (i, token) in tokens.into_iter().enumerate() {
@@ -469,15 +479,61 @@ impl TapDecoder {
         }
         let tokens = branches.iter();
         add.extend(tokens.map(|&(parent, token)| Branch { tree, after: After::Node(parent), token }));
-        self.lm.extend(&self.want, &add, stop)
     }
 
     /// Compute the sums of all nodes that have none yet.
-    fn finish_nodes(&mut self, mode: Mode, stop: Stop) -> Result<(), Halt> {
-        let tree = mode as usize;
-        let nodes = 0..self.lm.tree_len(tree);
-        let open: Vec<usize> = nodes.filter(|&n| self.lm.node_sums(tree, n).is_none()).collect();
-        self.lm.finish_nodes(tree, &open, None, stop)
+    fn finish_nodes(&mut self, modes: &[Mode], stop: Stop) -> Result<(), Halt> {
+        let trees = modes.iter().map(|&m| m as usize);
+        let nodes = trees.flat_map(|t| (0..self.lm.tree_len(t)).map(move |n| (t, n)));
+        let open: Vec<_> = nodes.filter(|&(t, n)| self.lm.node_sums(t, n).is_none()).collect();
+        self.lm.finish_nodes(&open, None, stop)
+    }
+
+    /// Run what the first round of `score_next(next)` and of `score_detailed(words)` needs, in one pass
+    /// for both if it fits. Asking for those scores afterwards is then almost free.
+    pub fn prepare(
+        &mut self,
+        next: &[&str],
+        words: &[&str],
+        opts: &ScoreOptions,
+        stop: Stop,
+    ) -> Result<(), Halt> {
+        self.build_want();
+        let mut add = Vec::new();
+        for (mode, words) in [(Mode::Next, next), (Mode::Taps, words)] {
+            if words.is_empty() || mode == Mode::Taps && self.taps.is_empty() {
+                continue;
+            }
+            let given: Vec<Vec<usize>> = words
+                .iter()
+                .map(|w| self.spell(w, mode, opts))
+                .filter(|ids| !ids.is_empty())
+                .collect();
+            let (chain, prefix) = self.root(mode);
+            let room = self.lm.max_slots().saturating_sub(prefix + chain.len());
+            let most = opts.max_steps.min(MAX_FOLLOWED);
+            let mut steps = self.missing_steps(mode, chain.len() - 1, room, given.iter().map(|ids| &ids[..]));
+            steps.truncate(most);
+            if self.lm.tree_len(mode as usize) + chain.len() + steps.len() > TREE_SLOTS {
+                // Rare. `score_in` clears the tree and starts over.
+                continue;
+            }
+            self.graft(mode, &steps, &mut add);
+        }
+        self.lm.extend(&self.want, &add, stop)?;
+        self.finish_nodes(&[Mode::Next, Mode::Taps], stop)
+    }
+
+    /// The tokens of `word`; none if the protocol cannot produce it.
+    fn spell(&self, word: &str, mode: Mode, opts: &ScoreOptions) -> Vec<usize> {
+        let mut ids = self.lm.encode(word, false);
+        if !self.rules.spells(&ids, mode) {
+            return Vec::new();
+        }
+        if opts.require_end && mode == Mode::Taps {
+            ids.push(self.rules.tok.xec);
+        }
+        ids
     }
 
     /// `ln P(word | context, taps)` for each word with the default options. Words that are not
@@ -527,12 +583,9 @@ impl TapDecoder {
                 .then(|| toggled_initial(word))
                 .flatten();
             for (n, w) in std::iter::once(*word).chain(other.as_deref()).enumerate() {
-                let mut ids = self.lm.encode(w, false);
-                if !self.rules.spells(&ids, mode) {
+                let ids = self.spell(w, mode, opts);
+                if ids.is_empty() {
                     continue;
-                }
-                if opts.require_end && mode == Mode::Taps {
-                    ids.push(self.rules.tok.xec);
                 }
                 if n == 0 {
                     given.push(ids.clone());
@@ -571,7 +624,7 @@ impl TapDecoder {
                 continue;
             }
             self.run(mode, &ahead, stop)?;
-            self.finish_nodes(mode, stop)?;
+            self.finish_nodes(&[mode], stop)?;
             rounds += 1;
             let mut run = ScoreRun {
                 seqs,
@@ -752,7 +805,7 @@ impl TapDecoder {
         full.nodes.clear();
         full.nodes.push(root);
         full.logits.clear();
-        self.lm.finish_nodes(mode as usize, &full.nodes, Some(&mut full.logits), stop)?;
+        self.lm.finish_nodes(&[(mode as usize, root)], Some(&mut full.logits), stop)?;
         self.extend(full, mode, None, &hyps, width, prefix, &mut next);
 
         // Hypotheses beyond the beam width.
@@ -847,7 +900,8 @@ impl TapDecoder {
             nodes.push(node);
         }
         self.run(mode, &add, stop)?;
-        self.lm.finish_nodes(tree, &nodes, Some(&mut full.logits), stop)?;
+        let in_tree: Vec<_> = nodes.iter().map(|&n| (tree, n)).collect();
+        self.lm.finish_nodes(&in_tree, Some(&mut full.logits), stop)?;
         full.nodes.extend(nodes);
         Ok(())
     }

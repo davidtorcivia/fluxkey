@@ -7,8 +7,11 @@ pub mod gguf_lm;
 pub mod lexicon;
 pub mod lm;
 pub mod mmap;
+pub mod model_worker;
+pub mod shared;
 pub mod spatial;
 pub mod tap_lm;
+mod text_before;
 pub mod types;
 
 pub use engine::FluxKeyEngine;
@@ -133,7 +136,7 @@ mod tests {
     }
 
     #[test]
-    fn supervised_calibration_next_word_and_stats_roundtrip() {
+    fn supervised_calibration_and_stats_roundtrip() {
         let mut engine = FluxKeyEngine::new();
         let layout = default_qwerty_layout();
         // Simulate right-shifted supervised calibration on "hello".
@@ -148,12 +151,6 @@ mod tests {
         let updated = engine.calibrate_word("hello", &taps);
         assert_eq!(updated, 5);
         assert!(engine.spatial.calibrated_key_count() >= 4);
-
-        // High-confidence phrase next-word prediction ("on my" -> "way").
-        engine.set_context_words(&["on".into(), "my".into()]);
-        assert!(engine.prewarm_neural(false).is_none());
-        let pred = engine.prewarm_neural(true);
-        assert_eq!(pred.as_ref().map(|x| x.0.as_str()), Some("way"));
 
         // Explicit one-handed posture hint & best_calibrated_posture reporting.
         let mut oh_engine = FluxKeyEngine::new();
@@ -282,6 +279,12 @@ mod tests {
     }
 
     /// A tiny valid 1-layer, d=4, vocab=4 F32 GGUF v3 model.
+    /// Random weights and a few words, but with everything `TapDecoder` needs.
+    pub(crate) fn tiny_tap_model() -> crate::tap_lm::TapDecoder {
+        let lm = GgufTransformerLm::from_bytes(include_bytes!("../tests/data/tap_tiny_q8.bin").to_vec());
+        crate::tap_lm::TapDecoder::new(lm.expect("a good file")).expect("a tap model")
+    }
+
     pub(crate) fn tiny_gguf() -> Vec<u8> {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(b"GGUF");
@@ -527,12 +530,6 @@ mod tests {
                 act.candidates
             );
         }
-
-        // 4. Detached neural prewarm handle works off the main engine lock!
-        engine.set_context_words(&["on".into(), "my".into()]);
-        let (ctx, neural_arc, loaded) = engine.prewarm_snapshot();
-        let pred = lm::HybridLanguageModel::prewarm_and_predict_detached(&neural_arc, &loaded, &ctx, true);
-        assert_eq!(pred.as_ref().map(|x| x.0.as_str()), Some("way"));
     }
 
     #[test]
@@ -827,11 +824,10 @@ mod reliability_tests {
     use crate::brain::crc32;
     use crate::gguf_lm::GgufTransformerLm;
     use crate::lexicon::Lexicon;
-    use crate::lm::{HybridLanguageModel, NgramLm};
+    use crate::lm::NgramLm;
     use crate::spatial::default_qwerty_layout;
-    use crate::tests::tiny_gguf;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::Ordering;
+    use crate::model_worker::{Inline, When};
+    use crate::tests::{tiny_gguf, tiny_tap_model};
 
     /// SplitMix64, so every run replays the same cases.
     struct Rng(u64);
@@ -1069,6 +1065,10 @@ mod reliability_tests {
         for seed in 0..12 {
             let mut rng = Rng(seed);
             let mut e = FluxKeyEngine::new();
+            if seed % 4 == 0 {
+                let when = if seed == 0 { When::EachTap } else { When::AtCommit };
+                e.use_model_in_place(tiny_tap_model(), Inline { when, ..Inline::default() });
+            }
             let mut now = 1u64;
             for _ in 0..250 {
                 now += rng.below(400) as u64;
@@ -1125,7 +1125,7 @@ mod reliability_tests {
                         e.load_brain_bytes(&blob).expect("own brain must load");
                     }
                     24 => {
-                        e.prewarm_neural(true);
+                        e.note_text_before(text);
                         e.reset_sentence();
                     }
                     _ => e.recover_after_panic(),
@@ -1138,45 +1138,6 @@ mod reliability_tests {
             type_word(&mut e, "hello");
             assert!(!e.commit_word(now).committed.is_empty());
         }
-    }
-
-    #[test]
-    fn neural_panic_unloads_the_model_and_a_new_one_can_be_installed() {
-        let model = || Some(GgufTransformerLm::from_bytes(tiny_gguf()).unwrap());
-        let mut lm = HybridLanguageModel::default();
-        let ctx = ["hello".to_string()];
-        let cands = ["world".to_string(), "hello".to_string()];
-
-        // A panic during inference.
-        assert_eq!(lm.set_neural_model(model()), 4);
-        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_some());
-        assert!(HybridLanguageModel::with_neural(&lm.neural, &lm.neural_loaded, true, |_| -> () {
-            panic!("inference bug")
-        })
-        .is_none());
-        assert!(!lm.neural.is_poisoned() && !lm.has_neural());
-        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_none());
-
-        // A mutex poisoned by some other holder.
-        for block in [true, false] {
-            assert_eq!(lm.set_neural_model(model()), 4);
-            let slot = std::sync::Arc::clone(&lm.neural);
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                let _guard = slot.lock().unwrap();
-                panic!("died holding the lock");
-            }));
-            assert!(lm.neural.is_poisoned());
-            if block {
-                assert_eq!(lm.set_neural_model(model()), 4, "installing must work on a poisoned mutex");
-                assert!(lm.has_neural());
-            } else {
-                assert!(lm.rerank_with_neural(&ctx, &cands, false).is_none());
-                assert!(!lm.has_neural(), "the interrupted model must not be reused");
-            }
-            assert!(!lm.neural.is_poisoned());
-        }
-        lm.neural_loaded.store(true, Ordering::Release); // a stale flag alone must be harmless
-        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_none());
     }
 
     /// The `FLX1` layout, which the current writer no longer produces.

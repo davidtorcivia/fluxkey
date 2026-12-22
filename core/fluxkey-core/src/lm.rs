@@ -1,15 +1,10 @@
 //! Hybrid Semantic Language Model:
-//! - Tier 1 (always on, < 0.05 ms): Binary `FLN1` conversational bigram/trigram table
-//!   + high-precision semantic homophone & contraction disambiguator.
-//! - Tier 2 (optional, ~3-6 ms): Pure-Rust KV-cached quantized Llama Transformer (`GgufTransformerLm`).
+//! binary `FLN1` conversational bigram/trigram table + high-precision semantic homophone & contraction
+//! disambiguator. The optional neural model works in the background, see `model_worker.rs`.
 
 use std::collections::HashMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::Arc;
 
-use crate::gguf_lm::GgufTransformerLm;
 use crate::mmap::MappedBytes;
 use crate::types::fnv1a_lower;
 
@@ -668,25 +663,15 @@ impl NgramLm {
     }
 }
 
-/// Hybrid LM blending always-on Tier-1 Ngram/Semantic scorer with optional Tier-2 GGUF Transformer.
-/// The GGUF Transformer lives behind its own `Arc<Mutex<...>>` so background KV-cache prewarming
-/// NEVER blocks `push_tap` / `pop_tap` / `clear_word` on the UI thread!
+/// N-grams and hand-written rules for homophones.
 #[derive(Debug)]
 pub struct HybridLanguageModel {
     pub ngram: NgramLm,
-    pub neural: Arc<Mutex<Option<GgufTransformerLm>>>,
-    pub neural_loaded: Arc<AtomicBool>,
-    pub neural_weight: f32,
 }
 
 impl Default for HybridLanguageModel {
     fn default() -> Self {
-        Self {
-            ngram: NgramLm::built_in_conversational(),
-            neural: Arc::new(Mutex::new(None)),
-            neural_loaded: Arc::new(AtomicBool::new(false)),
-            neural_weight: 0.78,
-        }
+        Self { ngram: NgramLm::built_in_conversational() }
     }
 }
 
@@ -696,149 +681,7 @@ impl HybridLanguageModel {
         Ok(())
     }
 
-    pub fn load_gguf_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
-        let model = GgufTransformerLm::load_file(path)?;
-        self.set_neural_model(Some(model));
-        Ok(())
-    }
-
-    pub fn load_gguf_bytes(&mut self, data: Vec<u8>) -> Result<(), String> {
-        let model = GgufTransformerLm::from_bytes(data)?;
-        self.set_neural_model(Some(model));
-        Ok(())
-    }
-
-    pub fn set_neural_model(&mut self, model: Option<GgufTransformerLm>) -> usize {
-        Self::install_neural_into(&self.neural, &self.neural_loaded, model)
-    }
-
-    /// Swap the neural model directly on its detached mutex (safe to call off the main engine lock!).
-    pub fn install_neural_into(
-        slot: &Arc<Mutex<Option<GgufTransformerLm>>>,
-        loaded_flag: &Arc<AtomicBool>,
-        model: Option<GgufTransformerLm>,
-    ) -> usize {
-        let vocab = model.as_ref().map(|m| m.vocab_size()).unwrap_or(0);
-        let is_some = model.is_some();
-        let mut guard = slot
-            .lock()
-            .unwrap_or_else(|e| Self::recover_poisoned(slot, loaded_flag, e));
-        let old = std::mem::replace(&mut *guard, model);
-        loaded_flag.store(is_some, Ordering::Release);
-        drop(guard);
-        drop(old);
-        vocab
-    }
-
-    /// A thread died while holding the neural mutex. The model it was mutating cannot be trusted
-    /// (KV cache and hidden state may disagree), so unload it and make the mutex usable again.
-    fn recover_poisoned<'a>(
-        slot: &'a Mutex<Option<GgufTransformerLm>>,
-        loaded_flag: &AtomicBool,
-        err: PoisonError<MutexGuard<'a, Option<GgufTransformerLm>>>,
-    ) -> MutexGuard<'a, Option<GgufTransformerLm>> {
-        let mut guard = err.into_inner();
-        *guard = None;
-        loaded_flag.store(false, Ordering::Release);
-        slot.clear_poison();
-        guard
-    }
-
-    /// Run `f` on the loaded model, or return `None` when there is none (or, with `block` false, when
-    /// another thread is using it). If inference panics the model is unloaded and `None` is returned,
-    /// so callers fall back to the n-gram tier instead of losing the word being committed.
-    pub(crate) fn with_neural<R>(
-        slot: &Mutex<Option<GgufTransformerLm>>,
-        loaded_flag: &AtomicBool,
-        block: bool,
-        f: impl FnOnce(&mut GgufTransformerLm) -> R,
-    ) -> Option<R> {
-        let mut guard = match slot.try_lock() {
-            Ok(g) => g,
-            Err(TryLockError::WouldBlock) if !block => return None,
-            Err(TryLockError::WouldBlock) => slot
-                .lock()
-                .unwrap_or_else(|e| Self::recover_poisoned(slot, loaded_flag, e)),
-            Err(TryLockError::Poisoned(e)) => Self::recover_poisoned(slot, loaded_flag, e),
-        };
-        let nn = guard.as_mut()?;
-        match catch_unwind(AssertUnwindSafe(|| f(nn))) {
-            Ok(r) => Some(r),
-            Err(_) => {
-                let broken = guard.take();
-                loaded_flag.store(false, Ordering::Release);
-                drop(guard);
-                drop(broken);
-                None
-            }
-        }
-    }
-
-    #[inline]
-    pub fn has_neural(&self) -> bool {
-        self.neural_loaded.load(Ordering::Acquire)
-    }
-
-    /// Detached handles so FFI can prewarm or swap GGUF off the main `FluxKeyEngine` mutex.
-    pub fn neural_handles(&self) -> (Arc<Mutex<Option<GgufTransformerLm>>>, Arc<AtomicBool>) {
-        (Arc::clone(&self.neural), Arc::clone(&self.neural_loaded))
-    }
-
-    /// Speculatively advance the neural KV-cache AND optionally compute a high-confidence next-word
-    /// completion using ONLY the detached neural mutex (0 µs UI-thread contention!).
-    pub fn prewarm_and_predict_detached(
-        neural: &Arc<Mutex<Option<GgufTransformerLm>>>,
-        loaded_flag: &Arc<AtomicBool>,
-        context_words: &[String],
-        compute_prediction: bool,
-    ) -> Option<(String, f32)> {
-        let neural_pred = Self::with_neural(neural, loaded_flag, true, |nn| {
-            // Pass full `context_words` (already bounded to 24..32 words by `decoder.rs`)
-            // so KV-cache + cached_tid_logits match `rerank_with_neural` 100% past 16 words!
-            let ctx = context_words.join(" ");
-            nn.sync_context(&ctx);
-            if compute_prediction && !context_words.is_empty() {
-                nn.predict_next_word_from_cached()
-            } else {
-                nn.warm_logit_cache();
-                None
-            }
-        })
-        .flatten();
-        if neural_pred.is_some() {
-            neural_pred
-        } else if compute_prediction {
-            fast_phrase_next_word(context_words)
-        } else {
-            None
-        }
-    }
-
-    /// Speculatively advance the neural KV-cache AND optionally compute a high-confidence next-word completion!
-    pub fn prewarm_and_predict(
-        &mut self,
-        context_words: &[String],
-        compute_prediction: bool,
-    ) -> Option<(String, f32)> {
-        Self::prewarm_and_predict_detached(
-            &self.neural,
-            &self.neural_loaded,
-            context_words,
-            compute_prediction,
-        )
-    }
-
-    /// Speculatively advance the neural KV-cache on background/commit while user starts next word.
-    pub fn prewarm_context(&mut self, context_words: &[String]) {
-        if !self.has_neural() {
-            return;
-        }
-        Self::with_neural(&self.neural, &self.neural_loaded, true, |nn| {
-            nn.sync_context(&context_words.join(" "));
-        });
-    }
-
-    /// Score a single candidate using Tier-1 Ngram/Semantic context (always `< 0.01 ms`).
+    /// Score a single candidate using Ngram/Semantic context (always `< 0.01 ms`).
     #[inline]
     pub fn score_fast(
         &self,
@@ -851,78 +694,6 @@ impl HybridLanguageModel {
         let semantic_adj = semantic_homophone_adjustment(prev2, prev1, cand);
         unigram_lp + ctx_bonus + semantic_adj
     }
-
-    /// Batch-rerank candidate list adding Tier-2 neural Transformer log-probs when loaded.
-    /// When `block_if_busy` is false, uses `try_lock()` so Space never stalls on an in-flight prewarm!
-    /// `None` means "rank without the neural tier".
-    pub fn rerank_with_neural(
-        &self,
-        context_words: &[String],
-        candidates: &[String],
-        block_if_busy: bool,
-    ) -> Option<Vec<f32>> {
-        if !self.has_neural() {
-            return None;
-        }
-        let scores = Self::with_neural(&self.neural, &self.neural_loaded, block_if_busy, |nn| {
-            nn.score_candidates(&context_words.join(" "), candidates)
-        })?;
-        // `total_cmp` ranks NaN above every real score, so one would win the commit outright.
-        if scores.iter().any(|s| !s.is_finite()) {
-            return None;
-        }
-        Some(scores.into_iter().map(|s| s * self.neural_weight).collect())
-    }
-}
-
-/// High-precision conversational phrase completions when GGUF is not loaded or inconclusive.
-fn fast_phrase_next_word(context_words: &[String]) -> Option<(String, f32)> {
-    let n = context_words.len();
-    if n == 0 {
-        return None;
-    }
-    let w1 = context_words[n - 1].to_ascii_lowercase();
-    if n >= 2 {
-        let w2 = context_words[n - 2].to_ascii_lowercase();
-        let tri: Option<&str> = match (w2.as_str(), w1.as_str()) {
-            ("on", "my") => Some("way"),
-            ("let", "me") => Some("know"),
-            ("by", "the") => Some("way"),
-            ("can't", "wait") | ("cant", "wait") => Some("to"),
-            ("i", "don't") | ("i", "dont") => Some("know"),
-            ("thank", "you") => Some("so"),
-            ("no", "worries") | ("no", "problem") => Some("at"),
-            ("at", "the") => Some("moment"),
-            ("see", "you") => Some("soon"),
-            ("how", "are") => Some("you"),
-            ("what", "are") => Some("you"),
-            ("nice", "to") => Some("meet"),
-            ("to", "meet") => Some("you"),
-            ("happy", "birthday") => Some("to"),
-            ("a", "lot") => Some("of"),
-            ("one", "of") => Some("the"),
-            ("out", "of") => Some("the"),
-            ("sounds", "like") => Some("a"),
-            ("talk", "to") => Some("you"),
-            ("get", "back") => Some("to"),
-            ("looking", "forward") => Some("to"),
-            _ => None,
-        };
-        if let Some(pred) = tri {
-            return Some((pred.to_string(), 0.86));
-        }
-    }
-    let bi: Option<&str> = match w1.as_str() {
-        "sounds" => Some("good"),
-        "thank" => Some("you"),
-        "happy" => Some("birthday"),
-        "good" => Some("morning"),
-        "of" => Some("course"),
-        "can't" => Some("wait"),
-        "you're" => Some("welcome"),
-        _ => None,
-    };
-    bi.map(|s| (s.to_string(), 0.80))
 }
 
 /// Fast syntactic/semantic priors for English homophone & contraction pairs

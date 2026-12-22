@@ -7,6 +7,7 @@ use crate::brain::{alpha_key, differs_in_first_case_only, has_inner_capital, Per
 use crate::gguf_lm::CharMix;
 use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
 use crate::lm::HybridLanguageModel;
+use crate::model_worker::ModelScores;
 use crate::spatial::{SpatialModel, EVIDENCE_TEMPERATURE};
 use crate::tap_lm::Capitals;
 use crate::types::{letter_idx, AppCategory, Candidate, CommitAction, LetterCase, RetroactiveEdit, TapPoint};
@@ -49,6 +50,8 @@ const PENALTY_SPLIT_KNOWN_WORD: f32 = -4.0;
 const PENALTY_CLIP_ABOVE_EDGE: f32 = -4.0;
 /// A missed space on top of missed keys is less likely than either alone.
 const SPLIT_SLIP_FACTOR: f32 = 1.5;
+/// A candidate this far behind the best is not worth a question to the language model.
+const HOPELESS: f32 = 10.0;
 const RETROACTIVE_MARGIN: f32 = 3.10;
 /// For `was ill` and `has its`, which only the next word tells from `was I'll` and `has it's`.
 const RETROACTIVE_MARGIN_AFTER_VERB: f32 = 1.3;
@@ -125,6 +128,23 @@ enum WordCase {
     Mixed,
 }
 
+/// What `WordDecoder::weigh` found.
+struct Weighed {
+    /// Best first.
+    candidates: Vec<Candidate>,
+    /// Letters of the literal reading in lower case.
+    raw_alpha: String,
+    has_explicit_apos: bool,
+    raw_spatial: f32,
+    /// 1 if every tap is close to the middle of its key, 0 if they are all over the place.
+    tap_cleanliness: f32,
+    raw_is_known: bool,
+    /// The literal reading was only learned from use.
+    picked_up: bool,
+    /// The literal reading is a regular form of a known word.
+    is_derived: bool,
+}
+
 /// Core incremental decoder + 3-word Viterbi lattice.
 #[derive(Debug, Clone)]
 pub struct WordDecoder {
@@ -138,13 +158,14 @@ pub struct WordDecoder {
     /// Letter-index positions where user explicitly typed `'` mid-word (e.g., `don't` -> `[3]`).
     apostrophe_positions: Vec<usize>,
     beam: Vec<BeamState>,
+    /// Changes whenever the word being typed does.
+    pub(crate) revision: u64,
     /// Sliding history of the last 12 committed word slots for merges, retroactive fixes,
     /// and preserving Swipe-Down/Swipe-Up autocorrect options when deleting/going back!
     pub lattice: Vec<LatticeSlot>,
     /// The user took back a correction of the word being typed and typed the same keys again.
     pub(crate) insisted: bool,
-    /// Full monotonic current-sentence word history (up to 32 words) so GGUF Transformer KV-cache
-    /// achieves 100% prefix reuse (1-token incremental advance instead of full window recompute!).
+    /// The words of the current sentence, up to 32.
     pub sentence_words: Vec<String>,
     /// True immediately after sentence-ending punctuation (`.`, `!`, `?`): suppresses cross-sentence
     /// LM prev1/prev2, merges, and retroactive edits while keeping `lattice` intact for undo/backtrack!
@@ -175,6 +196,7 @@ impl WordDecoder {
                 cog_subs: 0,
                 pending_transpose: None,
             }],
+            revision: 0,
             lattice: Vec::with_capacity(LATTICE_HISTORY),
             insisted: false,
             sentence_words: Vec::with_capacity(32),
@@ -192,6 +214,7 @@ impl WordDecoder {
     }
 
     pub fn clear_current_word(&mut self) {
+        self.revision += u64::from(!self.is_empty());
         self.taps.clear();
         self.key_certainty.clear();
         self.letter_cases.clear();
@@ -237,6 +260,7 @@ impl WordDecoder {
             && self.apostrophe_positions.last() != Some(&pos)
         {
             self.apostrophe_positions.push(pos);
+            self.revision += 1;
         }
     }
 
@@ -378,11 +402,13 @@ impl WordDecoder {
     pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
         if self.apostrophe_positions.last() == Some(&self.taps.len()) {
             self.apostrophe_positions.pop();
+            self.revision += 1;
             return;
         }
         if self.taps.pop().is_none() {
             return;
         }
+        self.revision += 1;
         let new_len = self.taps.len();
         self.apostrophe_positions.retain(|&p| p <= new_len);
         self.letter_cases.truncate(new_len);
@@ -449,6 +475,7 @@ impl WordDecoder {
         }
         let prev_tap = self.taps.last().copied();
         self.taps.push(tap);
+        self.revision += 1;
 
         // Precompute co-articulation-aware spatial log-likelihoods for all 26 letters once for this tap.
         let mut key_lp = [0.0_f32; 26];
@@ -677,73 +704,24 @@ impl WordDecoder {
         (clean + LITERAL_DOUBT_WEIGHT * certainty).max(LITERAL_LP_FLOOR)
     }
 
-    /// Commit the current word using full Bayesian fusion, word-splitting, accidental-space merging,
-    /// and 3-word Viterbi retroactive lookahead correction!
-    #[allow(clippy::too_many_arguments)]
-    pub fn commit_word(
-        &mut self,
+    /// Collects all candidates for the word being typed and scores them: everything that is decided from
+    /// the taps, the lexicon, the n-grams and the user's habits. Changes nothing, so it can also be asked
+    /// while the user is still typing. There must be taps.
+    fn weigh(
+        &self,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        lm: &mut HybridLanguageModel,
+        lm: &HybridLanguageModel,
         brain: &PersonalBrain,
         app: AppCategory,
         now_ms: u64,
-    ) -> CommitAction {
-        let taps = self.taps.clone();
-        let typed = self.raw_literal(spatial);
-        let raw_literal = typed.to_ascii_lowercase();
-        let word_case = self.word_case();
-
-        if taps.is_empty() {
-            return CommitAction {
-                committed: String::new(),
-                merged_prev_word: false,
-                merged_old_prev: String::new(),
-                retroactive: None,
-                candidates: Vec::new(),
-                raw_literal: typed,
-                was_autocorrected: false,
-                emoji_hint: None,
-                expanded_snippet: false,
-            };
-        }
-
-        // 0. Check zero-UI personal snippet expansions first.
-        if let Some(exp) = brain.expand_snippet(&raw_literal).map(|s| s.to_string()) {
-            self.clear_current_word();
-            return CommitAction {
-                committed: exp.clone(),
-                merged_prev_word: false,
-                merged_old_prev: String::new(),
-                retroactive: None,
-                candidates: vec![Candidate {
-                    word: exp,
-                    score: 100.0,
-                    spatial_score: 0.0,
-                    lm_score: 0.0,
-                    personal_score: 100.0,
-                    is_split: false,
-                    is_learned: true,
-                }],
-                raw_literal: typed,
-                was_autocorrected: true,
-                emoji_hint: None,
-                expanded_snippet: true,
-            };
-        }
-
+    ) -> Weighed {
+        let taps = &self.taps[..];
+        let raw_literal = self.raw_literal(spatial).to_ascii_lowercase();
         let (prev1, prev2) = self.preceding_words(0);
         // A comma or anything else in between starts a new clause, which says little about habits either.
         let (clause_prev1, clause_prev2) =
             if self.after_symbol { (None, None) } else { (prev1.as_deref(), prev2.as_deref()) };
-        let context_words: Vec<String> = if self.sentence_boundary {
-            Vec::new()
-        } else if !self.sentence_words.is_empty() {
-            self.sentence_words.clone()
-        } else {
-            self.lattice.iter().map(|s| s.committed.clone()).collect()
-        };
-
         // 1. Gather single-word candidates from the already-computed incremental beam!
         // Map `word -> (spatial_score, unigram_lp, is_split, is_learned)`.
         let mut pool: HashMap<String, (f32, f32, bool, bool)> = HashMap::with_capacity(48);
@@ -809,7 +787,7 @@ impl WordDecoder {
                 let (sp_override, lp_override) = if is_contraction_only {
                     // Use real spatial tap likelihood & real lexicon log-prior so sloppy adjacent
                     // taps (`sit in` -> `sit I'm`, `ice` -> `I've`) never get hijacked!
-                    let sp = score_word_spatial(&taps, corr, spatial);
+                    let sp = score_word_spatial(taps, corr, spatial);
                     let lp = lexicon
                         .lookup_alpha(&raw_alpha)
                         .map(|x| x.2)
@@ -829,9 +807,9 @@ impl WordDecoder {
             let (sp, lp) = if dist == 0 && lw.is_certain() {
                 (0.25, -4.0)
             } else if dist == 0 {
-                (score_word_spatial(&taps, lk, spatial), PICKED_UP_LITERAL_LP.max(self.literal_log_prob()))
+                (score_word_spatial(taps, lk, spatial), PICKED_UP_LITERAL_LP.max(self.literal_log_prob()))
             } else if lk.len() == taps.len() {
-                (score_word_spatial(&taps, lk, spatial), TAUGHT_WORD_LP)
+                (score_word_spatial(taps, lk, spatial), TAUGHT_WORD_LP)
             } else if dist == 1 && lk.len() >= 3 {
                 (-2.1, TAUGHT_WORD_LP)
             } else {
@@ -844,7 +822,7 @@ impl WordDecoder {
 
         // Everyday words that the asset file lacks or underrates.
         for e in lexicon.everyday_of_len(taps.len()) {
-            let sp = score_word_spatial(&taps, &e.alpha, spatial);
+            let sp = score_word_spatial(taps, &e.alpha, spatial);
             if sp > -2.5 * taps.len() as f32 {
                 insert_best(&mut pool, e.word.to_string(), sp, e.lp, false, false);
             }
@@ -856,7 +834,7 @@ impl WordDecoder {
         // - Productive English morphology (`autocorrected`, `uninstalled`, `retyping`, `swiped`,
         //   `smoothly`, etc.) promotes valid inflections/derivations of known lexicon/learned stems
         //   so ordinary English words outside the 55k list are NEVER mangled to a shorter root!
-        let raw_spatial = score_word_spatial(&taps, &raw_literal, spatial);
+        let raw_spatial = score_word_spatial(taps, &raw_literal, spatial);
         let explicit_apos_valid =
             has_explicit_apos && is_valid_possessive_or_contraction(&raw_literal, lexicon, brain);
         if explicit_apos_valid {
@@ -905,7 +883,7 @@ impl WordDecoder {
         // 5. Automatic Word Splitting (`inthe` -> `in the`, `inbthe` -> `in the`, `dontknow` -> `don't know`).
         if !has_explicit_apos && taps.len() >= 4 && taps.len() <= 16 {
             let split_cands = generate_split_candidates(
-                &taps,
+                taps,
                 spatial,
                 lexicon,
                 lm,
@@ -998,28 +976,112 @@ impl WordDecoder {
             .collect();
 
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-        candidates.truncate(12);
-
-        // 7. Confidence-Gated Tier-2 Neural Transformer reranking on top-12 candidates!
-        // Max possible GGUF relative swing is `W_LM * neural_weight * 4.2 ≈ 2.36` pts.
-        // Skipping synchronous Transformer rerank when Top-1 already leads Top-2 by `>= 2.85`
-        // keeps 100% identical Top-1 accuracy while making ~80% of Space commits ~80x faster (< 0.06 ms)!
-        if lm.has_neural() && candidates.len() > 1 {
-            let top_margin = candidates[0].score - candidates[1].score;
-            if top_margin < 2.85 {
-                let block_if_busy = top_margin < 1.35;
-                let words_for_nn: Vec<String> = candidates.iter().map(|c| c.word.clone()).collect();
-                if let Some(nn_scores) =
-                    lm.rerank_with_neural(&context_words, &words_for_nn, block_if_busy)
-                {
-                    for (c, nn_s) in candidates.iter_mut().zip(nn_scores.into_iter()) {
-                        c.lm_score += nn_s;
-                        c.score += W_LM * nn_s;
-                    }
-                    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-                }
-            }
+        Weighed {
+            candidates,
+            raw_alpha,
+            has_explicit_apos,
+            raw_spatial,
+            tap_cleanliness,
+            raw_is_known,
+            picked_up,
+            is_derived: morph_lp.is_some(),
         }
+    }
+
+    /// The words the engine would choose from if the user pressed Space now, best first: at most `most` of
+    /// them and what was typed literally. None if nothing can change the word.
+    pub fn candidate_words(
+        &self,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        lm: &HybridLanguageModel,
+        brain: &PersonalBrain,
+        app: AppCategory,
+        most: usize,
+    ) -> Vec<String> {
+        let Some(last) = self.taps.last().filter(|_| self.word_case() != WordCase::Mixed) else {
+            return Vec::new();
+        };
+        let all = self.weigh(spatial, lexicon, lm, brain, app, last.timestamp_ms).candidates;
+        let floor = all.first().map_or(0.0, |c| c.score) - HOPELESS;
+        let literal = self.raw_literal(spatial);
+        let is_literal = |c: &&Candidate| c.word.eq_ignore_ascii_case(&literal);
+        let near = all.iter().take(most).take_while(|c| c.score >= floor);
+        let typed = if near.clone().any(|c| is_literal(&c)) { None } else { all.iter().find(is_literal) };
+        near.chain(typed).map(|c| c.word.clone()).collect()
+    }
+
+    /// Commit the current word using full Bayesian fusion, word-splitting, accidental-space merging,
+    /// and 3-word Viterbi retroactive lookahead correction!
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_word(
+        &mut self,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        lm: &HybridLanguageModel,
+        brain: &PersonalBrain,
+        app: AppCategory,
+        now_ms: u64,
+        scores: Option<&ModelScores>,
+    ) -> CommitAction {
+        let taps = self.taps.clone();
+        let typed = self.raw_literal(spatial);
+        let raw_literal = typed.to_ascii_lowercase();
+        let word_case = self.word_case();
+
+        if taps.is_empty() {
+            return CommitAction {
+                committed: String::new(),
+                merged_prev_word: false,
+                merged_old_prev: String::new(),
+                retroactive: None,
+                candidates: Vec::new(),
+                raw_literal: typed,
+                was_autocorrected: false,
+                emoji_hint: None,
+                expanded_snippet: false,
+            };
+        }
+
+        // 0. Check zero-UI personal snippet expansions first.
+        if let Some(exp) = brain.expand_snippet(&raw_literal).map(|s| s.to_string()) {
+            self.clear_current_word();
+            return CommitAction {
+                committed: exp.clone(),
+                merged_prev_word: false,
+                merged_old_prev: String::new(),
+                retroactive: None,
+                candidates: vec![Candidate {
+                    word: exp,
+                    score: 100.0,
+                    spatial_score: 0.0,
+                    lm_score: 0.0,
+                    personal_score: 100.0,
+                    is_split: false,
+                    is_learned: true,
+                }],
+                raw_literal: typed,
+                was_autocorrected: true,
+                emoji_hint: None,
+                expanded_snippet: true,
+            };
+        }
+
+        let (_, prev2) = self.preceding_words(0);
+        let Weighed {
+            mut candidates,
+            raw_alpha,
+            has_explicit_apos,
+            raw_spatial,
+            tap_cleanliness,
+            raw_is_known,
+            picked_up,
+            is_derived,
+        } = self.weigh(spatial, lexicon, lm, brain, app, now_ms);
+        self.insisted = false;
+
+        // 7. The language model has its say, if its scores are there in time.
+        blend(&mut candidates, scores);
 
         candidates.truncate(6);
 
@@ -1029,7 +1091,7 @@ impl WordDecoder {
         // restoration like `dont`->`don't` or `its`->`it's`) with high posterior uncertainty or thin
         // margin, abstain and preserve the user's exact word (keeping the alt at #2 for Swipe Down)!
         // Derived forms do not get this: `adressed` is a regular form of a misspelling.
-        if raw_is_known && !picked_up && morph_lp.is_none() && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
+        if raw_is_known && !picked_up && !is_derived && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
             let top_changes_letters = !candidates[0].word.eq_ignore_ascii_case(&raw_literal)
                 && !same_alpha_ignoring_apos(&candidates[0].word, &raw_alpha);
             if top_changes_letters {
@@ -1267,13 +1329,6 @@ impl WordDecoder {
                                     0.0,
                                 );
 
-                        // Build a diverse fixed anchor set once (lazily) so neural log-softmax
-                        // estimates log Z(ctx) without `"the"`-bias, and evaluate `cur_ctx` ONCE
-                        // while it is already hot in the KV cache (0 forward passes!).
-                        let mut cur_nn_score: Option<f32> = None;
-                        let mut probe_cache: Option<Vec<String>> = None;
-                        let mut neural_alts_checked = 0usize;
-
                         let mut best_alt: Option<(String, f32)> = None;
                         for alt in prev_slot.candidates.iter().take(4) {
                             if alt.word.eq_ignore_ascii_case(&cur_prev_word)
@@ -1290,55 +1345,8 @@ impl WordDecoder {
                                 && twins.iter().any(|w| clause_after_verb(prev2_ref, w).is_some());
                             let margin =
                                 if only_next_word_tells { RETROACTIVE_MARGIN_AFTER_VERB } else { RETROACTIVE_MARGIN };
-                            let mut alt_joint = alt.score
+                            let alt_joint = alt.score
                                 + W_LM * lm.score_fast(prev2_ref, Some(&alt.word), &winner, 0.0);
-
-                            // Only invoke neural lookahead when `alt` is within neural swing range
-                            // (`W_LM * neural_weight * 4.2 ≈ 2.36`) so >95% of Space taps do 0 extra passes!
-                            if lm.has_neural()
-                                && neural_alts_checked < 2
-                                && alt.spatial_score >= cur_pc.spatial_score - 2.0
-                                && alt_joint + 2.4 > cur_joint + margin
-                            {
-                                let probe = probe_cache.get_or_insert_with(|| {
-                                    const ANCHORS: &[&str] = &[
-                                        "the", "a", "to", "in", "and", "of", "is",
-                                        "for", "that", "it", "on", "with", "you", "not",
-                                    ];
-                                    let mut p = Vec::with_capacity(ANCHORS.len() + 1);
-                                    p.push(winner.clone());
-                                    for &a in ANCHORS {
-                                        if !a.eq_ignore_ascii_case(&winner) {
-                                            p.push(a.to_string());
-                                        }
-                                    }
-                                    p
-                                });
-
-                                if cur_nn_score.is_none() {
-                                    // `self.sentence_words` already ends with `cur_prev_word` and is
-                                    // hot in the KV cache (non-blocking `try_lock` so Space never stalls).
-                                    cur_nn_score = lm
-                                        .rerank_with_neural(&self.sentence_words, probe, false)
-                                        .and_then(|v| v.first().copied());
-                                }
-                                if let Some(c_nn) = cur_nn_score {
-                                    let mut alt_ctx: Vec<String> = self
-                                        .sentence_words
-                                        .iter()
-                                        .take(self.sentence_words.len().saturating_sub(1))
-                                        .cloned()
-                                        .collect();
-                                    alt_ctx.push(alt.word.clone());
-                                    neural_alts_checked += 1;
-                                    if let Some(a_nn) = lm
-                                        .rerank_with_neural(&alt_ctx, probe, false)
-                                        .and_then(|v| v.first().copied())
-                                    {
-                                        alt_joint += W_LM * (a_nn - c_nn);
-                                    }
-                                }
-                            }
 
                             if alt_joint > cur_joint + margin {
                                 if best_alt.as_ref().map(|b| alt_joint > b.1).unwrap_or(true) {
@@ -1374,7 +1382,6 @@ impl WordDecoder {
             typed.clone()
         };
 
-        // Update sliding 3-word lattice & monotonic sentence context for KV-cache prefix reuse.
         if merged_prev_word {
             self.lattice.pop();
             self.sentence_words.pop();
@@ -1401,8 +1408,6 @@ impl WordDecoder {
             self.sentence_words.drain(0..excess);
         }
 
-        // Note: neural KV-cache prewarming is triggered via `engine.prewarm_neural()` on a
-        // background thread right after commit returns, keeping Space-commit latency < 0.5 ms!
         self.sentence_boundary = false;
         self.after_symbol = false;
         self.clear_current_word();
@@ -1419,6 +1424,13 @@ impl WordDecoder {
             expanded_snippet: false,
         }
     }
+}
+
+/// Where the language model takes part in the decision. `candidates` are sorted, best first, and must be when
+/// this returns; the words are spelled as `WordDecoder::candidate_words` gave them to the model.
+fn blend(candidates: &mut [Candidate], scores: Option<&ModelScores>) {
+    // No formula yet: the engine decides alone.
+    let _ = (candidates, scores);
 }
 
 /// Generate high-probability 2-word split candidates for missed spaces (`inthe` -> `in the`,

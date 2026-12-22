@@ -25,6 +25,7 @@
 //! Lines containing anything else are skipped (and counted).
 //!
 //!   fluxkey-bench eval corpus.txt [--lexicon F] [--ngram F] [--gguf F] [--noise 1.0] [--seeds 3]
+//!       [--rounds 0|1|2] [--late TAPS]    (how much of the model's work is done when Space comes)
 //!       [--thumb right|left|hands|all] [--misses N]
 //!       [--half 1|2] [--warmup NOISE]
 //!       [--min-top1 PCT] [--min-strict PCT] [--max-broken PCT] [--max-learning-loss PCT]
@@ -36,7 +37,10 @@
 
 use std::time::Instant;
 
+use fluxkey_core::gguf_lm::GgufTransformerLm;
+use fluxkey_core::model_worker::{Inline, When};
 use fluxkey_core::spatial::default_qwerty_layout;
+use fluxkey_core::tap_lm::TapDecoder;
 use fluxkey_core::types::{letter_idx, TapPoint};
 use fluxkey_core::{CommitAction, FluxKeyEngine};
 
@@ -49,6 +53,9 @@ pub struct Opts {
     lexicon: String,
     ngram: String,
     gguf: Option<String>,
+    /// See `Inline`.
+    rounds: usize,
+    late: usize,
     pub noise: f32,
     pub seeds: u64,
     thumbs: Vec<Thumb>,
@@ -251,7 +258,6 @@ impl Hand<'_> {
         let t0 = Instant::now();
         let act = engine.commit_word(self.clock);
         let us = t0.elapsed().as_secs_f64() * 1e6;
-        engine.prewarm_neural(false);
         self.clock += WORD_GAP_MS;
         (act, us)
     }
@@ -622,7 +628,11 @@ pub fn engine(o: &Opts, learning: bool) -> FluxKeyEngine {
     e.load_lexicon_file(&o.lexicon).expect("load lexicon");
     e.load_ngram_file(&o.ngram).expect("load ngram");
     if let Some(g) = &o.gguf {
-        e.load_gguf_file(g).expect("load gguf");
+        let lm = GgufTransformerLm::load_file(g).expect("load gguf");
+        let opts = Inline { when: When::AtCommit, in_private: true, ..Inline::default() };
+        let opts = Inline { rounds: o.rounds, late: o.late, ..opts };
+        let opts = if o.late > 0 { Inline { when: When::EachTap, ..opts } } else { opts };
+        e.use_model_in_place(TapDecoder::new(lm).expect("a model for taps"), opts);
     }
     e.set_incognito(!learning);
     e
@@ -634,6 +644,8 @@ pub fn main(args: &[String]) {
         lexicon: format!("{assets}/lexicon.flx"),
         ngram: format!("{assets}/ngram.fln"),
         gguf: None,
+        rounds: 2,
+        late: 0,
         noise: 1.0,
         seeds: 3,
         thumbs: vec![THUMBS[0].1],
@@ -659,6 +671,8 @@ pub fn main(args: &[String]) {
             "--lexicon" => o.lexicon = val(),
             "--ngram" => o.ngram = val(),
             "--gguf" => o.gguf = Some(val()),
+            "--rounds" => o.rounds = val().parse().expect("--rounds"),
+            "--late" => o.late = val().parse().expect("--late"),
             "--noise" => {
                 o.noise = val().parse().expect("--noise");
                 pairs_noise = o.noise;

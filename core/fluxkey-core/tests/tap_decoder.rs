@@ -6,7 +6,7 @@ mod common;
 use common::{build, pieces, Rng, Spec};
 use fluxkey_core::gguf_lm::{CharMix, GgufTransformerLm, Slot};
 use fluxkey_core::spatial::{default_qwerty_layout, SpatialModel};
-use fluxkey_core::tap_lm::{context_window, Capitals, Halt, ScoreOptions, TapDecoder, TapGeometry};
+use fluxkey_core::tap_lm::{context_window, Capitals, Halt, ScoreOptions, TapDecoder, TapGeometry, WordScore};
 use fluxkey_core::types::{letter_idx, LetterCase, TapPoint};
 use fluxkey_core::FluxKeyEngine;
 use std::cell::Cell;
@@ -106,6 +106,40 @@ fn tokenizer_problems_only_disable_tap_decoding() {
         assert_eq!(texts, ["the\u{2581}", "hello\u{2581}"]);
         let s = lm.score_candidates("the", &["hello".into(), "keyboard".into(), "in the".into()]);
         assert!(s.len() == 3 && s.iter().all(|v| v.is_finite()), "{s:?}");
+    }
+}
+
+/// One pass gives what two separate first rounds would, whatever was there before.
+#[test]
+fn prepare_runs_both_kinds_of_scores_together() {
+    let first = ScoreOptions { max_rounds: 1, ..Default::default() };
+    let (mut d, mut rng) = (decoder(5), Rng(9));
+    for round in 0..40 {
+        let context = ["", "hello in", "hello", "I don't"][round % 4];
+        d.record_context(context);
+        let mixes: Vec<CharMix> = (0..1 + rng.below(6)).map(|_| random_mix(&mut rng)).collect();
+        d.record_taps(&mixes);
+        let words = &WORDS[rng.below(3)..5 + rng.below(6)];
+        let next = &words[..1 + rng.below(words.len())];
+        let (passes, steps) = (d.model().pass_count(), d.model().forward_count());
+        d.prepare(next, words, &first, GO).unwrap();
+        let steps = d.model().forward_count() - steps;
+        assert_eq!(d.model().pass_count() - passes, steps.div_ceil(32));
+        let passes = d.model().forward_count();
+        let got_next = d.score_next(next, &first, GO).unwrap();
+        let got_taps = d.score_detailed(words, &first, GO).unwrap();
+        assert_eq!(d.model().forward_count(), passes, "nothing was left to do");
+
+        let mut fresh = decoder(5);
+        fresh.record_context(context);
+        fresh.record_taps(&mixes);
+        let all = ScoreOptions::default();
+        let close = |a: Vec<_>, b: Vec<_>| {
+            a.iter().zip(&b).all(|(a, b): (&WordScore, &WordScore)| (a.logp - b.logp).abs() < 1e-3 || a.logp == b.logp)
+        };
+        assert_eq!((got_next.len(), got_taps.len()), (next.len(), words.len()));
+        assert!(close(d.score_next(next, &all, GO).unwrap(), fresh.score_next(next, &all, GO).unwrap()));
+        assert!(close(d.score_detailed(words, &all, GO).unwrap(), fresh.score_detailed(words, &all, GO).unwrap()));
     }
 }
 
