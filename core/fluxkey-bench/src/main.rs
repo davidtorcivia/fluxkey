@@ -3,6 +3,9 @@
 //! Usage:
 //!   fluxkey-bench compile-assets <freq_file> <bigram_file_or_dash> <out_dir>
 //!   fluxkey-bench bench [lexicon.flx] [ngram.fln]
+//!   fluxkey-bench eval <corpus.txt> [options]     (held-out accuracy; see `eval.rs`)
+
+mod eval;
 
 use std::collections::HashMap;
 use std::env;
@@ -28,6 +31,7 @@ fn main() {
             }
             compile_assets(&args[2], &args[3], &args[4]);
         }
+        Some("eval") => eval::main(&args[2..]),
         Some("bench") | None => {
             let lex_path = args.get(2).map(|s| s.as_str());
             let ngram_path = args.get(3).map(|s| s.as_str());
