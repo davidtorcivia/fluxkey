@@ -15,6 +15,62 @@ enum class FieldKind {
     EMAIL,
 }
 
+/** How far the keyboard may change what is typed. */
+internal enum class TypingMode {
+    /** Correction, learning and smart punctuation. */
+    CORRECTED,
+
+    /** Exactly as typed, because the app asked for it. The user can overrule this. */
+    LITERAL,
+
+    /** Exactly as typed, whatever the user prefers. */
+    RAW,
+}
+
+/**
+ * Decides from the field's `inputType` whether typing is corrected.
+ *
+ * `TYPE_TEXT_FLAG_NO_SUGGESTIONS` alone does not say that much: browsers set it for every web field with
+ * `autocomplete="off"`, SearchView sets it when it shows its own suggestions, and some chat apps set it
+ * on the message box. So it only counts in a single-line native field with no other sign of ordinary
+ * text. Apps use exactly that for usernames and codes.
+ *
+ * @param sendsMessage the field's action key is Send.
+ */
+internal fun typingModeFor(inputType: Int, isTerminal: Boolean, sendsMessage: Boolean = false): TypingMode {
+    if (isTerminal || inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return TypingMode.RAW
+    val variation = inputType and InputType.TYPE_MASK_VARIATION
+    return when {
+        variation in RAW_VARIATIONS -> TypingMode.RAW
+        inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS == 0 -> TypingMode.CORRECTED
+        inputType and PROSE_FLAGS != 0 -> TypingMode.CORRECTED
+        variation in PROSE_VARIATIONS || sendsMessage -> TypingMode.CORRECTED
+        else -> TypingMode.LITERAL
+    }
+}
+
+private val RAW_VARIATIONS = setOf(
+    InputType.TYPE_TEXT_VARIATION_PASSWORD,
+    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+    InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+    InputType.TYPE_TEXT_VARIATION_URI,
+    InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+    InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+    InputType.TYPE_TEXT_VARIATION_FILTER,
+)
+
+private val PROSE_VARIATIONS = setOf(
+    InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
+    InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
+    InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE,
+    InputType.TYPE_TEXT_VARIATION_EMAIL_SUBJECT,
+)
+
+private const val PROSE_FLAGS = InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
+    InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE or
+    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+
 /** Single-IPC snapshot of text surrounding the cursor (before, after, selection flag). */
 data class SurroundingSnapshot(
     val before: String,
@@ -31,20 +87,24 @@ class InputConnectionBridge {
         private set
     /**
      * Text goes in exactly as typed: no composing, correction, learning, smart spaces or double-space
-     * period. True for passwords, URLs, emails, terminals, non-text fields and [isLiteralField].
+     * period. True for [TypingMode.RAW] fields and [isLiteralField].
      */
     var isRawField: Boolean = false
         private set
     /**
-     * Raw only because the app asked for no suggestions (usernames, codes, code editors). Unlike the
-     * other raw fields it still follows the app's `TYPE_TEXT_FLAG_CAP_*` flags.
+     * Raw only because the app asked for no suggestions (usernames, codes). Unlike most other raw
+     * fields it still follows the app's `TYPE_TEXT_FLAG_CAP_*` flags.
      */
     var isLiteralField: Boolean = false
         private set
     /** The `InputType.TYPE_TEXT_FLAG_CAP_*` flags to apply; 0 turns auto-capitalization off. */
     var capFlags: Int = 0
         private set
+    /** Holds a password, hidden or shown: nothing typed may be learned or repeated on the HUD. */
     var isPasswordField: Boolean = false
+        private set
+    /** The app shows dots instead of the text. False while a password is revealed. */
+    var isTextMasked: Boolean = false
         private set
     var isIncognitoField: Boolean = false
         private set
@@ -73,12 +133,13 @@ class InputConnectionBridge {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val flags = inputType and InputType.TYPE_MASK_FLAGS
 
-        isPasswordField = (cls == InputType.TYPE_CLASS_TEXT && (
+        isTextMasked = (cls == InputType.TYPE_CLASS_TEXT && (
             variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
             )) || (cls == InputType.TYPE_CLASS_NUMBER &&
             variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        isPasswordField = isTextMasked ||
+            (cls == InputType.TYPE_CLASS_TEXT && variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
 
         val noPersonalized = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
         isIncognitoField = isPasswordField || noPersonalized
@@ -101,14 +162,12 @@ class InputConnectionBridge {
         val pkgLower = currentPackage.lowercase()
         val isTerminal = pkgLower.contains("termux") || pkgLower.contains("ssh") || pkgLower.contains("connectbot")
         isEditableText = cls == InputType.TYPE_CLASS_TEXT && !isTerminal
-        val noSuggestions = cls == InputType.TYPE_CLASS_TEXT &&
-            (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
 
+        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        val typing = typingModeFor(inputType, isTerminal, sendsMessage = action == EditorInfo.IME_ACTION_SEND)
+        isLiteralField = typing == TypingMode.LITERAL && !correctEverywhere
+        isRawField = typing == TypingMode.RAW || isLiteralField
         val neverCaps = isPasswordField || isUrlOrEmail || isTerminal || cls != InputType.TYPE_CLASS_TEXT
-        val alwaysRaw = neverCaps || (noSuggestions && variation == InputType.TYPE_TEXT_VARIATION_FILTER)
-        isLiteralField = noSuggestions && !alwaysRaw && !correctEverywhere
-        isRawField = alwaysRaw || isLiteralField
-
         val requestedCaps = flags and CAP_FLAGS
         capFlags = when {
             neverCaps -> 0
@@ -118,7 +177,6 @@ class InputConnectionBridge {
             else -> InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
         }
 
-        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
         val noEnterAction = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
         imeActionId = if (noEnterAction) EditorInfo.IME_ACTION_NONE else action
         actionLabel = when (imeActionId) {

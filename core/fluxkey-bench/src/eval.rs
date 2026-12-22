@@ -7,18 +7,28 @@
 //!     also moves the literal reading, so the share of right literals is printed next to it.
 //!   - `off` vs `on`: personal learning disabled vs enabled. `on` must never be worse than `off`.
 //!   - `clean`: dead-centre taps, where every change is by definition a false correction
-//!   - `fixer`: the simulated user deletes every wrong word and puts the right one in its place, so
+//!   - `fixer`: the simulated user deletes every wrong word and types it again with more care, so
 //!     later words see the right context and learning gets the right evidence
+//!   - `strict`: like `top1`, but apostrophes count (`its` is not `it's`). The simulated user never types
+//!     them, so this is also where a contraction that was not restored shows.
 //!
 //! `--personal` replaces the corpus with a built-in user whose names, jargon and favourite rare words
 //! recur in fresh sentences. There learning has to pay off, not just do no harm.
+//!
+//! `--repeat` is a user whose names and jargon, and also misspellings, keep coming back in the same few
+//! phrases. See `repeat.rs`.
+//!
+//! `--warmup NOISE` lets the engine first learn from the other half of the corpus, typed with that much
+//! noise: a user who types carefully at a desk and then sloppily on the move.
 //!
 //! Corpus format: one sentence per line, words of ASCII letters/apostrophes, space separated.
 //! Lines containing anything else are skipped (and counted).
 //!
 //!   fluxkey-bench eval corpus.txt [--lexicon F] [--ngram F] [--gguf F] [--noise 1.0] [--seeds 3]
 //!       [--thumb right|left|hands|all] [--misses N]
-//!       [--min-top1 PCT] [--max-broken PCT] [--max-learning-loss PCT]
+//!       [--half 1|2] [--warmup NOISE]
+//!       [--min-top1 PCT] [--min-strict PCT] [--max-broken PCT] [--max-learning-loss PCT]
+//!   fluxkey-bench eval --repeat [--half 1|2] [--min-new-words PCT] [--max-learning-loss PCT] [--noise ..] ..
 //!   fluxkey-bench eval --personal [--min-personal-gain PCT] [--noise ..] [--seeds ..] [--thumb ..]
 //!   fluxkey-bench eval --pairs FILE [--misses N] [--noise 0]    (lines of `typed wanted [weight]`: single words
 //!       without context, dead-centre taps by default; `typed` equal to `wanted` means it must be left alone, and
@@ -35,18 +45,22 @@ use crate::Rng;
 const TAP_MS: u64 = 65;
 const WORD_GAP_MS: u64 = 120;
 
-struct Opts {
+pub struct Opts {
     lexicon: String,
     ngram: String,
     gguf: Option<String>,
-    noise: f32,
-    seeds: u64,
+    pub noise: f32,
+    pub seeds: u64,
     thumbs: Vec<Thumb>,
-    misses: usize,
+    pub misses: usize,
+    /// Use only the first or second half of the text (or word lists), to tune on one and confirm on the other.
+    pub half: Option<usize>,
     min_personal_gain: Option<f64>,
     min_top1: Option<f64>,
+    min_strict: Option<f64>,
     max_broken: Option<f64>,
-    max_learning_loss: Option<f64>,
+    pub min_new_words: Option<f64>,
+    pub max_learning_loss: Option<f64>,
 }
 
 /// Where this simulated user's taps land relative to the key centre, for the left and right half of
@@ -67,17 +81,22 @@ const THUMBS: [(&str, Thumb); 3] = [
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fix {
     Nothing,
-    /// Delete it and put the right word there.
-    Replace,
+    /// Delete it and type it again, this share of the time.
+    Retype(f32),
     /// Swipe Up when the literal keys were right, Swipe Down when the word is among the
-    /// alternatives, otherwise delete and replace.
+    /// alternatives, otherwise delete and retype.
     Gestures,
 }
+
+/// How much smaller the scatter gets when the user types a word again, and how often they try.
+const RETYPE_CARE: f32 = 0.6;
+const RETYPES: usize = 3;
 
 #[derive(Default, Clone)]
 pub struct Tally {
     words: usize,
     top1: usize,
+    strict: usize,
     top3: usize,
     raw_right: usize,
     broken: usize,
@@ -91,6 +110,7 @@ impl Tally {
     fn add(&mut self, o: Tally) {
         self.words += o.words;
         self.top1 += o.top1;
+        self.strict += o.strict;
         self.top3 += o.top3;
         self.raw_right += o.raw_right;
         self.broken += o.broken;
@@ -101,6 +121,9 @@ impl Tally {
     }
     fn top1_pct(&self) -> f64 {
         pct(self.top1, self.words)
+    }
+    fn strict_pct(&self) -> f64 {
+        pct(self.strict, self.words)
     }
     /// Share of ALL words that were typed right and then broken by autocorrect.
     fn broken_pct(&self) -> f64 {
@@ -114,9 +137,10 @@ impl Tally {
             .copied()
             .unwrap_or(0.0);
         println!(
-            "{label:<14} words={:<6} top1={:5.2}% top3={:5.2}% | literal right={:5.2}% | typos fixed={:5.1}% ({}/{}) | broken={:4.2}% ({}) | in-vocab top1={:5.2}% (OOV {:.1}%) | commit p99={:.0}us",
+            "{label:<14} words={:<6} top1={:5.2}% strict={:5.2}% top3={:5.2}% | literal right={:5.2}% | typos fixed={:5.1}% ({}/{}) | broken={:4.2}% ({}) | in-vocab top1={:5.2}% (OOV {:.1}%) | commit p99={:.0}us",
             self.words,
             self.top1_pct(),
+            self.strict_pct(),
             pct(self.top3, self.words),
             pct(self.raw_right, self.words),
             pct(self.fixed, self.words - self.raw_right),
@@ -131,11 +155,11 @@ impl Tally {
     }
 }
 
-fn pct(a: usize, b: usize) -> f64 {
+pub fn pct(a: usize, b: usize) -> f64 {
     100.0 * a as f64 / b.max(1) as f64
 }
 
-fn alpha(s: &str) -> String {
+pub fn alpha(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_lowercase())
@@ -143,8 +167,18 @@ fn alpha(s: &str) -> String {
 }
 
 /// Same letters, ignoring case and apostrophes, and not split into two words.
-fn same_word(want: &str, got: &str) -> bool {
+pub fn same_word(want: &str, got: &str) -> bool {
     !got.contains(' ') && alpha(want) == alpha(got)
+}
+
+/// Apostrophes included, unless the author left one out that belongs there (`dont`).
+fn spelled_right(engine: &FluxKeyEngine, want: &str, got: &str) -> bool {
+    want.eq_ignore_ascii_case(got)
+        || !want.contains('\'')
+            && engine
+                .lexicon
+                .lookup_alpha(&alpha(want))
+                .is_some_and(|(_, known, _)| known.contains('\'') && known.eq_ignore_ascii_case(got))
 }
 
 pub fn load_corpus(path: &str) -> (Vec<String>, usize) {
@@ -169,11 +203,15 @@ pub fn load_corpus(path: &str) -> (Vec<String>, usize) {
     (out, skipped)
 }
 
-struct Slot {
-    want: String,
+struct Slot<'a> {
+    keys: String,
+    want: &'a str,
+    /// What the text says now, and what it said before the user repaired it.
+    now: String,
     got: String,
     raw: String,
     in_top3: bool,
+    repaired: bool,
 }
 
 pub struct Typist {
@@ -188,94 +226,106 @@ pub struct Typist {
     pub misses: usize,
 }
 
-/// Type every sentence once. `on_word(want, hit)` sees each word as it was committed or
-/// retroactively changed, before the simulated user repairs anything.
-pub fn run(
+struct Hand<'a> {
+    who: &'a Typist,
+    rng: Rng,
+    clock: u64,
+}
+
+impl Hand<'_> {
+    fn type_word(&mut self, engine: &mut FluxKeyEngine, keys: &str, care: f32) -> (CommitAction, f64) {
+        let noise = self.who.noise * care;
+        let layout = default_qwerty_layout();
+        for ch in keys.chars() {
+            let g = layout[letter_idx(ch).expect("ascii letter")];
+            let (off_x, off_y) = match noise > 0.0 {
+                true if g.x < 0.5 => self.who.thumb.left,
+                true => self.who.thumb.right,
+                false => (0.0, 0.0),
+            };
+            let x = (g.x + off_x + self.rng.normal() * g.w * 0.28 * noise).clamp(0.0, 1.0);
+            let y = (g.y + off_y + self.rng.normal() * g.h * 0.26 * noise).clamp(0.0, 1.0);
+            self.clock += TAP_MS;
+            engine.push_tap(TapPoint::simple(x, y, self.clock));
+        }
+        let t0 = Instant::now();
+        let act = engine.commit_word(self.clock);
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        engine.prewarm_neural(false);
+        self.clock += WORD_GAP_MS;
+        (act, us)
+    }
+}
+
+/// Bring the slots before the one just typed up to date with what the commit did to them.
+fn apply_to_previous(act: &CommitAction, prev: Option<&mut Slot>) {
+    let Some(prev) = prev else { return };
+    if act.merged_prev_word {
+        // Two typed words became one: both are wrong, whatever the merged text says.
+        prev.now = String::new();
+        prev.in_top3 &= prev.repaired;
+    } else if let Some(retro) = &act.retroactive {
+        prev.now = retro.new_word.clone();
+    }
+    if !prev.repaired {
+        prev.got = prev.now.clone();
+    }
+}
+
+/// Type every sentence once. A word `keys>want` is typed as `keys`, which is not how `want` is spelled.
+/// `on_word(token, hit)` sees each word as it was committed or retroactively changed, before the
+/// simulated user repairs anything.
+pub fn run<'a>(
     engine: &mut FluxKeyEngine,
-    sentences: &[String],
+    sentences: impl IntoIterator<Item = &'a String>,
     who: &Typist,
     mut on_word: impl FnMut(&str, bool),
 ) -> Tally {
-    let layout = default_qwerty_layout();
-    let mut rng = Rng(who.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED_F10C);
+    let mut hand = Hand { who, rng: Rng(who.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED_F10C), clock: 10_000 };
     let mut tally = Tally::default();
-    let mut clock = 10_000u64;
     let mut shown = 0usize;
 
     for sentence in sentences {
         engine.reset_sentence();
-        clock += who.pause_ms;
+        hand.clock += who.pause_ms;
         let mut slots: Vec<Slot> = Vec::new();
-        for word in sentence.split(' ') {
-            for ch in alpha(word).chars() {
-                let g = layout[letter_idx(ch).expect("ascii letter")];
-                let (off_x, off_y) = match who.noise > 0.0 {
-                    true if g.x < 0.5 => who.thumb.left,
-                    true => who.thumb.right,
-                    false => (0.0, 0.0),
-                };
-                let x = (g.x + off_x + rng.normal() * g.w * 0.28 * who.noise).clamp(0.0, 1.0);
-                let y = (g.y + off_y + rng.normal() * g.h * 0.26 * who.noise).clamp(0.0, 1.0);
-                clock += TAP_MS;
-                engine.push_tap(TapPoint::simple(x, y, clock));
-            }
-            let t0 = Instant::now();
-            let act = engine.commit_word(false, false, clock);
-            tally.commit_us.push(t0.elapsed().as_secs_f64() * 1e6);
-            engine.prewarm_neural(false);
-            clock += WORD_GAP_MS;
-
-            let mut prev_changed = false;
-            if act.merged_prev_word {
-                // Two typed words became one: both are wrong, whatever the merged text says.
-                if let Some(prev) = slots.last_mut() {
-                    prev.got = format!("<merged {}>", act.committed);
-                    prev.in_top3 = false;
-                }
-            } else if let (Some(retro), Some(prev)) = (&act.retroactive, slots.last_mut()) {
-                prev.got = retro.new_word.clone();
-                prev_changed = true;
-            }
+        for token in sentence.split(' ') {
+            let (keys, want) = token.split_once('>').unwrap_or((token, token));
+            let keys = alpha(keys);
+            let (act, us) = hand.type_word(engine, &keys, 1.0);
+            tally.commit_us.push(us);
+            apply_to_previous(&act, slots.last_mut());
             slots.push(Slot {
-                want: word.to_string(),
                 in_top3: !act.merged_prev_word
-                    && act.candidates.iter().take(3).any(|c| same_word(word, &c.word)),
-                got: if act.merged_prev_word {
-                    format!("<merged {}>", act.committed)
-                } else {
-                    act.committed.clone()
-                },
+                    && act.candidates.iter().take(3).any(|c| same_word(want, &c.word)),
+                got: act.committed.clone(),
+                now: act.committed.clone(),
                 raw: act.raw_literal.clone(),
+                keys,
+                want,
+                repaired: false,
             });
-            if who.fix != Fix::Nothing {
-                let n = slots.len();
-                let prev_broken = prev_changed && !same_word(&slots[n - 2].want, &slots[n - 2].got);
-                if act.merged_prev_word || prev_broken {
-                    if !act.merged_prev_word {
-                        engine.on_word_deleted();
-                    }
-                    engine.on_word_deleted();
-                    engine.on_word_restored(&slots[n - 2].want);
-                    engine.on_word_restored(word);
-                } else if !same_word(word, &act.committed) {
-                    repair(engine, word, &act, who.fix);
-                }
+            if act.merged_prev_word {
+                slots.last_mut().unwrap().got = format!("<merged {}>", act.committed);
             }
+            repair(engine, &mut hand, &mut slots, &act);
         }
         for s in slots {
-            let hit = same_word(&s.want, &s.got);
-            let raw_hit = same_word(&s.want, &s.raw);
-            let known = engine.lexicon.lookup_alpha(&alpha(&s.want)).is_some();
-            on_word(&s.want, hit);
+            let hit = same_word(s.want, &s.got);
+            let raw_hit = same_word(s.want, &s.raw);
+            let known = engine.lexicon.lookup_alpha(&alpha(s.want)).is_some();
+            on_word(s.want, hit);
             tally.words += 1;
             tally.top1 += hit as usize;
+            let strict = spelled_right(engine, s.want, &s.got);
+            tally.strict += strict as usize;
             tally.top3 += (hit || s.in_top3) as usize;
             tally.raw_right += raw_hit as usize;
             tally.broken += (raw_hit && !hit) as usize;
             tally.fixed += (!raw_hit && hit) as usize;
             tally.in_vocab += known as usize;
             tally.in_vocab_top1 += (known && hit) as usize;
-            if !hit && shown < who.misses {
+            if !strict && shown < who.misses {
                 shown += 1;
                 println!(
                     "  {} -> {}  (keys {}{})  | {sentence}",
@@ -290,24 +340,64 @@ pub fn run(
     tally
 }
 
-/// The last committed word is wrong: the user makes it `want`.
-fn repair(engine: &mut FluxKeyEngine, want: &str, act: &CommitAction, fix: Fix) {
-    if fix == Fix::Gestures {
-        if same_word(want, &act.raw_literal) && engine.revert_and_learn_last().is_some() {
-            return;
-        }
-        if act.candidates.iter().any(|c| same_word(want, &c.word)) {
-            for _ in 0..act.candidates.len() {
-                match engine.cycle_next_candidate() {
-                    Some((_, now)) if same_word(want, &now) => return,
-                    Some(_) => {}
-                    None => break,
+/// Make the last words say what the user wants, the way the app lets them: with a gesture, or by deleting
+/// back to the first wrong word and typing on from there. Someone who misspells a word does not see that
+/// their own spelling was left alone.
+fn repair(engine: &mut FluxKeyEngine, hand: &mut Hand, slots: &mut [Slot], act: &CommitAction) {
+    let share = match hand.who.fix {
+        Fix::Nothing => return,
+        Fix::Retype(share) => share,
+        Fix::Gestures => 1.0,
+    };
+    let wrong = |s: &Slot| !same_word(s.want, &s.now) && !same_word(&s.keys, &s.now);
+    let recent = slots.len().saturating_sub(2);
+    for attempt in 0..RETYPES {
+        let Some(first) = slots[recent..].iter().position(wrong).map(|i| i + recent) else { return };
+        if attempt == 0 {
+            if share < 1.0 && hand.rng.f32() >= share {
+                return;
+            }
+            let last = slots.last_mut().unwrap();
+            if hand.who.fix == Fix::Gestures && !act.merged_prev_word && wrong(last) {
+                if let Some(now) = swipe_right_word(engine, last.want, act) {
+                    last.now = now;
+                    last.repaired = true;
+                    continue;
                 }
             }
         }
+        // Swipe Left deletes one word of the text at a time; a merged pair is a single one.
+        let text: Vec<String> = slots[first..].iter().map(|s| s.now.clone()).collect();
+        for word in text.iter().flat_map(|t| t.split(' ')).rev().filter(|w| !w.is_empty()) {
+            engine.on_word_deleted_matching(word);
+        }
+        for i in first..slots.len() {
+            slots[i].repaired = true;
+            let keys = slots[i].keys.clone();
+            let (act, _) = hand.type_word(engine, &keys, RETYPE_CARE);
+            let (before, this) = slots.split_at_mut(i);
+            apply_to_previous(&act, before.last_mut());
+            this[0].now = act.committed;
+        }
     }
-    engine.on_word_deleted();
-    engine.on_word_restored(want);
+}
+
+/// Swipe Up or Swipe Down until the text is right; `None` if neither gets there.
+fn swipe_right_word(engine: &mut FluxKeyEngine, want: &str, act: &CommitAction) -> Option<String> {
+    if same_word(want, &act.raw_literal) {
+        if let Some((_, now, _)) = engine.revert_and_learn_last() {
+            return Some(now);
+        }
+    }
+    if act.candidates.iter().any(|c| same_word(want, &c.word)) {
+        for _ in 0..act.candidates.len() {
+            let (_, now) = engine.cycle_next_candidate()?;
+            if same_word(want, &now) {
+                return Some(now);
+            }
+        }
+    }
+    None
 }
 
 /// Names and jargon this user types that are not in the shipped lexicon, and lexicon words that are
@@ -505,7 +595,17 @@ fn run_personal(o: &Opts, learning: bool, seed: u64) -> (Tally, [Exposure; 2]) {
 }
 
 impl Opts {
-    fn typist(&self, seed: u64) -> Typist {
+    /// The items `--half` selects.
+    pub fn pick<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        let (first, second) = items.split_at(items.len() / 2);
+        match self.half {
+            Some(1) => first,
+            Some(_) => second,
+            None => items,
+        }
+    }
+
+    pub fn typist(&self, seed: u64) -> Typist {
         Typist {
             noise: self.noise,
             thumb: self.thumbs[seed as usize % self.thumbs.len()],
@@ -517,7 +617,7 @@ impl Opts {
     }
 }
 
-fn engine(o: &Opts, learning: bool) -> FluxKeyEngine {
+pub fn engine(o: &Opts, learning: bool) -> FluxKeyEngine {
     let mut e = FluxKeyEngine::new();
     e.load_lexicon_file(&o.lexicon).expect("load lexicon");
     e.load_ngram_file(&o.ngram).expect("load ngram");
@@ -538,13 +638,18 @@ pub fn main(args: &[String]) {
         seeds: 3,
         thumbs: vec![THUMBS[0].1],
         misses: 0,
+        half: None,
         min_personal_gain: None,
         min_top1: None,
+        min_strict: None,
+        min_new_words: None,
         max_broken: None,
         max_learning_loss: None,
     };
     let mut corpus = None;
     let mut personal = false;
+    let mut repeat = false;
+    let mut warmup = None;
     let mut pairs = None;
     let mut pairs_noise = 0.0;
     let mut it = args.iter();
@@ -569,12 +674,17 @@ pub fn main(args: &[String]) {
                 assert!(!o.thumbs.is_empty(), "unknown thumb {name}");
             }
             "--personal" => personal = true,
+            "--repeat" => repeat = true,
+            "--warmup" => warmup = Some(val().parse().expect("--warmup")),
+            "--half" => o.half = Some(val().parse().expect("--half")),
             "--pairs" => pairs = Some(val()),
             "--min-personal-gain" => {
                 o.min_personal_gain = Some(val().parse().expect("--min-personal-gain"))
             }
             "--misses" => o.misses = val().parse().expect("--misses"),
             "--min-top1" => o.min_top1 = Some(val().parse().expect("--min-top1")),
+            "--min-strict" => o.min_strict = Some(val().parse().expect("--min-strict")),
+            "--min-new-words" => o.min_new_words = Some(val().parse().expect("--min-new-words")),
             "--max-broken" => o.max_broken = Some(val().parse().expect("--max-broken")),
             "--max-learning-loss" => {
                 o.max_learning_loss = Some(val().parse().expect("--max-learning-loss"))
@@ -586,27 +696,45 @@ pub fn main(args: &[String]) {
     if personal {
         return personal_main(&o);
     }
+    if repeat {
+        return crate::repeat::main(&o);
+    }
     if let Some(file) = pairs {
         o.noise = pairs_noise;
         return pairs_main(&o, &file);
     }
-    let corpus = corpus.expect("usage: fluxkey-bench eval <corpus.txt>|--personal [options]");
-    let (sentences, skipped) = load_corpus(&corpus);
+    let corpus = corpus.expect("usage: fluxkey-bench eval <corpus.txt>|--personal|--repeat [options]");
+    let (all, skipped) = load_corpus(&corpus);
+    let (sentences, others) = match (o.half, warmup) {
+        (Some(1), _) => (o.pick(&all), &all[all.len() / 2..]),
+        (Some(_), _) => (o.pick(&all), &all[..all.len() / 2]),
+        (None, Some(_)) => (&all[all.len() / 2..], &all[..all.len() / 2]),
+        (None, None) => (&all[..], &[][..]),
+    };
     println!(
-        "{} sentences ({skipped} lines skipped), noise x{}, {} seeds",
+        "{} sentences ({skipped} lines skipped), noise x{}, {} seeds{}",
         sentences.len(),
         o.noise,
-        o.seeds
+        o.seeds,
+        warmup.map_or(String::new(), |n: f32| format!(", after {} sentences at noise x{n}", others.len()))
     );
 
     // Each arm/seed owns its engine, so they can run in parallel.
     let o = &o;
-    let sentences = &sentences;
+    // Type the warm-up text, if any, then the scored one.
+    let life = |learning: bool, who: Typist| {
+        let mut e = engine(o, learning);
+        if let Some(noise) = warmup {
+            run(&mut e, others, &Typist { noise, seed: who.seed + 1000, misses: 0, ..who }, |_, _| {});
+        }
+        run(&mut e, sentences, &who, |_, _| {})
+    };
+    let life = &life;
     let [mut clean_off, mut clean_on, mut off, mut on, mut fix_off, mut fix_on] =
         std::thread::scope(|s| {
             let clean = |learning: bool| {
                 let who = Typist { noise: 0.0, ..o.typist(1) };
-                vec![s.spawn(move || run(&mut engine(o, learning), sentences, &who, |_, _| {}))]
+                vec![s.spawn(move || life(learning, who))]
             };
             let arm = |learning: bool, fix: Fix| {
                 (1..=o.seeds)
@@ -617,7 +745,7 @@ pub fn main(args: &[String]) {
                             misses: if show { o.misses } else { 0 },
                             ..o.typist(seed)
                         };
-                        s.spawn(move || run(&mut engine(o, learning), sentences, &who, |_, _| {}))
+                        s.spawn(move || life(learning, who))
                     })
                     .collect::<Vec<_>>()
             };
@@ -626,8 +754,8 @@ pub fn main(args: &[String]) {
                 clean(true),
                 arm(false, Fix::Nothing),
                 arm(true, Fix::Nothing),
-                arm(false, Fix::Replace),
-                arm(true, Fix::Replace),
+                arm(false, Fix::Retype(1.0)),
+                arm(true, Fix::Retype(1.0)),
             ];
             arms.map(|handles| {
                 let mut t = Tally::default();
@@ -647,6 +775,12 @@ pub fn main(args: &[String]) {
     let mut gates = Gates::default();
     if let Some(m) = o.min_top1 {
         gates.check("top1 with learning on", on.top1_pct(), on.top1_pct() >= m, m);
+    }
+    if let Some(m) = o.min_strict {
+        for (name, t) in [("off", &clean_off), ("on", &clean_on)] {
+            let name = format!("clean taps with apostrophes, learning {name}");
+            gates.check(&name, t.strict_pct(), t.strict_pct() >= m, m);
+        }
     }
     if let Some(m) = o.max_broken {
         for (name, t) in [("off", &clean_off), ("on", &clean_on)] {
@@ -681,7 +815,7 @@ fn pairs_main(o: &Opts, file: &str) {
             let y = g.y + rng.normal() * g.h * 0.26 * o.noise;
             e.push_tap(TapPoint::simple(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0), at));
         }
-        let act = e.commit_word(false, false, 1_000 * n as u64 + 900);
+        let act = e.commit_word(1_000 * n as u64 + 900);
         let hit = match want.split_once('_') {
             Some((a, b)) => act.committed.split_once(' ').is_some_and(|(x, y)| same_word(a, x) && same_word(b, y)),
             None => same_word(want, &act.committed),
@@ -744,16 +878,16 @@ fn personal_main(o: &Opts) {
 }
 
 #[derive(Default)]
-struct Gates {
+pub struct Gates {
     failed: bool,
 }
 
 impl Gates {
-    fn check(&mut self, name: &str, value: f64, ok: bool, limit: f64) {
+    pub fn check(&mut self, name: &str, value: f64, ok: bool, limit: f64) {
         println!("{} {name}: {value:.2} (limit {limit:.2})", if ok { "PASS" } else { "FAIL" });
         self.failed |= !ok;
     }
-    fn finish(self) {
+    pub fn finish(self) {
         if self.failed {
             std::process::exit(1);
         }

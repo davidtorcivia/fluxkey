@@ -1,10 +1,14 @@
 package dev.fluxkey.ime
 
 import android.app.Application
+import android.content.Context
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
+import android.widget.FrameLayout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -130,6 +134,10 @@ class FluxKeyImeServiceTest {
             ' ' -> { later(120); ime.onSpaceTap(SystemClock.uptimeMillis()) }
             '\n' -> ime.onEnterTap()
             in 'a'..'z' -> letter(c)
+            in 'A'..'Z' -> {
+                if (kv.shiftMode == ShiftMode.LOWER) ime.onShiftTap()
+                letter(c.lowercaseChar())
+            }
             else -> ime.onSymbolTap(c.toString())
         }
     }
@@ -140,6 +148,11 @@ class FluxKeyImeServiceTest {
         edit()
         later(delay)
         ime.onUpdateSelection(s, e, ed.selStart, ed.selEnd, ed.composingStart, ed.composingEnd)
+    }
+
+    /** Everything the HUD pill shows right now. */
+    private fun hud(): String = listOf("primary", "alt").joinToString(" | ") { name ->
+        GhostHud::class.java.getDeclaredField(name).apply { isAccessible = true }.get(kv.hud) as String
     }
 
     // --- Normal typing
@@ -159,6 +172,319 @@ class FluxKeyImeServiceTest {
         type(". ")
         assertEquals("at 10. |", ed.toString())
         assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+    }
+
+    // --- Capitals inside words
+
+    private fun learnedWords(): List<String> {
+        ime.onFinishInputView(true); settle()
+        return engine.brainInspector().learned.map { it.word }
+    }
+
+    @Test fun `shift inside a word capitalizes one letter and turns off`() {
+        open(text = "my ")
+        type("i")
+        ime.onShiftTap()
+        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        type("p")
+        assertEquals("my iP|", ed.toString())
+        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        type("hone ")
+        assertEquals("my iPhone |", ed.toString())
+        type("and McDonald sent two PDFs from eBay on macOS,thanks O'Brien ")
+        assertEquals("my iPhone and McDonald sent two PDFs from eBay on macOS, thanks O'Brien |", ed.toString())
+    }
+
+    @Test fun `caps lock inside a word lasts until it is turned off`() {
+        open(text = "a ")
+        type("ab")
+        ime.onShiftTap(); ime.onShiftDoubleTap()
+        type("cd")
+        assertEquals(ShiftMode.CAPS_LOCK, kv.shiftMode)
+        assertEquals("a abCD|", ed.toString())
+        ime.onShiftTap()
+        type("ef ")
+        assertEquals("a abCDef |", ed.toString())
+        ime.onShiftTap(); ime.onShiftDoubleTap()
+        type("teh wrold dont ")
+        assertEquals("a abCDef THE WORLD DON'T |", ed.toString())
+    }
+
+    @Test fun `a word with inner capitals comes back in lower case typing`() {
+        open(text = "at ")
+        type("McDonald ")
+        assertEquals("a use counts once the word survived", emptyList<String>(), engine.brainInspector().learned)
+        type("and PDFs ")
+        assertEquals(setOf("McDonald", "PDFs"), learnedWords().toSet())
+        open(text = "at ")
+        type("mcdonald and pdfs ")
+        assertEquals("at McDonald and PDFs |", ed.toString())
+        type("MCDONALD ")
+        assertEquals("at McDonald and PDFs MCDONALD |", ed.toString())
+    }
+
+    @Test fun `automatic capital does not spoil a known word`() {
+        open()
+        type("iPhone ")
+        assertEquals("iPhone |", ed.toString())
+        open()
+        type("iphone ")
+        assertEquals("iPhone |", ed.toString())
+        open()
+        type("McDonald ")
+        assertEquals("McDonald |", ed.toString())
+        // Shift pressed by hand stays.
+        open(text = "my ")
+        type("IPhone ")
+        assertEquals("my IPhone |", ed.toString())
+    }
+
+    @Test fun `backspace over a capital forgets it`() {
+        open(text = "my ")
+        type("iP")
+        ime.onBackspaceTap()
+        assertEquals("my i|", ed.toString())
+        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        type("p")
+        assertEquals("my ip|", ed.toString())
+        repeat(2) { ime.onBackspaceTap() }
+        type("PDFx")
+        ime.onBackspaceTap()
+        type("s ")
+        assertEquals("my PDFs |", ed.toString())
+        // The word is no longer composing now.
+        repeat(3) { ime.onBackspaceTap() }
+        assertEquals("my PD|", ed.toString())
+        type("Fs ")
+        assertEquals("my PDFs |", ed.toString())
+    }
+
+    @Test fun `going back into a word keeps its capitals`() {
+        open()
+        report { ed.set("my McDon| x") }
+        later(1000)
+        type("ald")
+        assertEquals("my McDonald| x", ed.toString())
+        type(",")
+        assertEquals("my McDonald, |x", ed.toString())
+
+        open()
+        report { ed.set("two PDF|") }
+        later(1000)
+        type("s ")
+        assertEquals("two PDFs |", ed.toString())
+
+        // Letters put inside a word take the case of the shift key too.
+        open()
+        report { ed.set("my i|hone") }
+        later(1000)
+        type("P")
+        assertEquals("my iP|hone", ed.toString())
+        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+
+        open()
+        report { type("mcd") }
+        later(1000)
+        report(400) { ed.ic.setSelection(2, 2) }
+        type("X")
+        type("y")
+        assertEquals("McXy|d", ed.toString())
+    }
+
+    @Test fun `digits and apostrophes do not shift the capitals`() {
+        open(text = "a ")
+        type("iPhone15Pro ")
+        assertEquals("a iPhone15Pro |", ed.toString())
+        type("rock'N'Roll ")
+        assertEquals("a iPhone15Pro rock'N'Roll |", ed.toString())
+        type("wi-Fi ")
+        assertEquals("a iPhone15Pro rock'N'Roll wi-Fi |", ed.toString())
+    }
+
+    @Test fun `swipes with inner capitals`() {
+        open(text = "the ")
+        type("wOrlf ")
+        assertEquals("the wOrlf |", ed.toString())
+        ime.onSwipeDownCycle()
+        val cycled = ed.toString()
+        assertTrue(cycled, cycled != "the wOrlf |" && cycled.startsWith("the w"))
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("the wOrlf |", ed.toString())
+        assertEquals("Learned \"wOrlf\" | saved to brain", hud())
+
+        open(text = "the ")
+        type("eBay ")
+        ime.onSwipeLeftDeleteWord()
+        assertEquals("the |", ed.toString())
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("the eBay |", ed.toString())
+        type("gR")
+        ime.onSwipeLeftDeleteWord()
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("the eBay gR|", ed.toString())
+        type("u")
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("the eBay gRu |", ed.toString())
+        assertTrue("gRu" in learnedWords())
+    }
+
+    @Test fun `undoing a correction restores the typed case`() {
+        for ((typed, corrected) in listOf("Qork" to "Work", "QORK" to "WORK", "qork" to "work")) {
+            open(text = "my ")
+            type("$typed ")
+            assertEquals("my $corrected |", ed.toString())
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("my $typed |", ed.toString())
+            engine.forgetWord(typed)
+            engine.removeAntiCorrection(typed, corrected)
+        }
+    }
+
+    @Test fun `private and literal fields take capitals but learn nothing`() {
+        for (type in listOf(
+            TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            TEXT or NO_SUGGESTIONS,
+        )) {
+            open(type)
+            repeat(2) { type("pAss4wOrD zOrbLe ") }
+            assertEquals("pAss4wOrD zOrbLe pAss4wOrD zOrbLe |", ed.toString())
+            ime.onShiftDoubleTap()
+            type("ab")
+            ime.onShiftTap()
+            type("c")
+            assertEquals("pAss4wOrD zOrbLe pAss4wOrD zOrbLe ABc|", ed.toString())
+        }
+        ed = FakeEditor(app, "")
+        val info = field(TEXT, options = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+        ime.onCreateInputMethodInterface().startInput(ed.ic, info)
+        ime.onStartInputView(info, false)
+        settle(); later(1000)
+        repeat(3) { type("my zOrbLe ") }
+        assertEquals("My zOrbLe my zOrbLe my zOrbLe |", ed.toString())
+        type("gRuu")
+        ime.onSwipeUpUndoOrLearn(null)
+        open()
+        assertEquals(emptyList<String>(), learnedWords())
+    }
+
+    // --- What is learned from use
+
+    private fun uses(word: String): Int {
+        ime.onFinishInputView(true); settle()
+        return engine.brainInspector().learned.firstOrNull { it.word == word }?.count ?: 0
+    }
+
+    private fun typeIn(text: String, keys: String, type: Int = TEXT): String {
+        open(type, text)
+        type(keys)
+        return ed.toString()
+    }
+
+    @Test fun `capitals from the field or a sentence start are not learned`() {
+        repeat(2) { assertEquals("MEET TADHG NOW |", typeIn("", "meet tadhg now ", TEXT or CAP_CHARACTERS)) }
+        repeat(2) { assertEquals("The Kubectl Output |", typeIn("", "the kubectl output ", TEXT or CAP_WORDS)) }
+        repeat(2) { assertEquals("Ok. Grafana is down |", typeIn("Ok. ", "grafana is down ", TEXT or CAP_SENTENCES)) }
+        assertEquals(setOf("tadhg", "kubectl", "grafana"), learnedWords().toSet())
+        assertEquals("ask Tadhg now |", typeIn("ask ", "Tadhg now "))
+        assertEquals("the grafana is up |", typeIn("the ", "grafana is up "))
+        assertEquals("run kubectl now |", typeIn("run ", "kubectl now "))
+        // Shift turned off by hand in a field of capitals.
+        open(TEXT or CAP_CHARACTERS, "THE ")
+        type("ansib")
+        ime.onShiftTap()
+        type("le is ")
+        assertTrue(ed.toString(), ed.toString().startsWith("THE ANSIBle "))
+        assertFalse("ANSIBle" in learnedWords())
+    }
+
+    @Test fun `caps lock turned off late can be corrected`() {
+        open(text = "the ")
+        ime.onShiftTap(); ime.onShiftDoubleTap()
+        type("kube")
+        ime.onShiftTap()
+        type("rnetes is ")
+        assertEquals("the KUBErnetes is |", ed.toString())
+        repeat(2) { assertEquals("the Kubernetes is |", typeIn("the ", "Kubernetes is ")) }
+        assertEquals("the Kubernetes is |", typeIn("the ", "kubernetes is "))
+
+        repeat(2) { typeIn("not ", "suRe now ") }
+        assertEquals("not suRe |", typeIn("not ", "sure "))
+        ime.onSwipeLeftDeleteWord()
+        type("sure now ")
+        assertEquals("not sure now |", ed.toString())
+        assertEquals("not sure now |", typeIn("not ", "sure now "))
+    }
+
+    @Test fun `a name is not doubted while it stays in the text`() {
+        repeat(3) { typeIn("ask ", "Tadhg now ") }
+        val before = uses("Tadhg")
+        repeat(3) {
+            open()
+            type("tadhg ")
+            ime.onBackspaceTap()
+            type(",are you there ")
+            assertEquals("Tadhg, are you there |", ed.toString())
+        }
+        assertEquals(before + 3, uses("Tadhg"))
+        repeat(3) {
+            open()
+            type("tadhg 12")
+            ime.onSwipeLeftDeleteWord()
+            type("called me ")
+            assertEquals("Tadhg called me |", ed.toString())
+        }
+        assertEquals(before + 6, uses("Tadhg"))
+        repeat(3) {
+            open()
+            type("tadhg cakl")
+            ime.onSwipeLeftDeleteWord()
+            type("called ")
+            assertEquals("Tadhg called |", ed.toString())
+        }
+        assertEquals(before + 9, uses("Tadhg"))
+        repeat(3) {
+            open(text = "|\nsee you soon")
+            type("tadhg ")
+            later(1000)
+            report(400) { ed.ic.setSelection(ed.buffer.length, ed.buffer.length) }
+            type(" maybe later ")
+        }
+        assertEquals(before + 9, uses("Tadhg"))
+        // Really replaced.
+        open()
+        type("tadhg ")
+        ime.onSwipeLeftDeleteWord()
+        type("maybe ")
+        assertEquals((before + 9) / 2, uses("Tadhg"))
+    }
+
+    @Test fun `contractions start a clause after a verb and after a comma`() {
+        for ((typed, shown) in listOf(
+            "if he was id know " to "so if he was I'd know |",
+            "if you have ill be happy " to "so if you have I'll be happy |",
+            "whatever it was,ill deal with it " to "so whatever it was, I'll deal with it |",
+            "if he was,id know " to "so if he was, I'd know |",
+            "yes we were,its fine " to "so yes we were, it's fine |",
+            "yes we have,its fine " to "so yes we have, it's fine |",
+            "she was ill last week " to "so she was ill last week |",
+            "the dog has its own bed " to "so the dog has its own bed |",
+        )) {
+            assertEquals(shown, typeIn("so ", typed))
+        }
+        // The comma is only in the text, or comes and goes.
+        assertEquals("he was, I'll |", typeIn("he was, ", "ill "))
+        open(text = "he ")
+        type("was,")
+        repeat(2) { ime.onBackspaceTap() }
+        type(" ill ")
+        assertEquals("he was ill |", ed.toString())
+        open(text = "he ")
+        type("was,")
+        ime.onSwipeLeftDeleteWord()
+        ime.onSwipeUpUndoOrLearn(null)
+        type("ill ")
+        assertEquals("he was, I'll |", ed.toString())
     }
 
     // --- Literal mode
@@ -200,7 +526,7 @@ class FluxKeyImeServiceTest {
     }
 
     @Test fun `caps flags in literal fields`() {
-        open(TEXT or NO_SUGGESTIONS or CAP_SENTENCES)
+        open(TEXT or NO_SUGGESTIONS or CAP_WORDS)
         type("ab. cd")
         assertEquals("Ab. Cd|", ed.toString())
         open(TEXT or NO_SUGGESTIONS or CAP_CHARACTERS)
@@ -210,6 +536,31 @@ class FluxKeyImeServiceTest {
         ime.onShiftTap()
         type("de")
         assertEquals("AB Cde|", ed.toString())
+    }
+
+    @Test fun `message boxes without suggestions are corrected`() {
+        for (type in listOf(
+            TEXT or NO_SUGGESTIONS or CAP_SENTENCES,
+            TEXT or NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+            TEXT or NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
+        )) {
+            open(type)
+            type("teh wolrd ")
+            assertEquals("The world |", ed.toString())
+        }
+    }
+
+    @Test fun `web fields and search boxes without suggestions are corrected`() {
+        val web = TEXT or NO_SUGGESTIONS or InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+        for (type in listOf(
+            web,
+            web or InputType.TYPE_TEXT_FLAG_MULTI_LINE or CAP_SENTENCES,
+            TEXT or NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE,
+        )) {
+            open(type)
+            type("teh wolrd dont work  see you tomorow ")
+            assertEquals("The world don't work. See you tomorrow |", ed.toString())
+        }
     }
 
     @Test fun `caps flags in corrected fields`() {
@@ -232,6 +583,65 @@ class FluxKeyImeServiceTest {
         open(TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
         type("@@ ")
         assertEquals("me@example.com |", ed.toString())
+    }
+
+    @Test fun `the HUD never shows what is typed in a password field`() {
+        for (type in listOf(
+            TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        )) {
+            open(type)
+            kv.clearGhostHud()
+            fun check(expected: String, gesture: () -> Unit) {
+                gesture()
+                assertEquals(expected, hud())
+                kv.clearGhostHud()
+            }
+            check(" | ") { type("hunter zyxxy ") }
+            check(" | ") { ime.onSwipeDownCycle() }
+            check("Deleted | Up undo") { ime.onSwipeLeftDeleteWord() }
+            check("Deleted | Up undo (2)") { ime.onSwipeLeftDeleteWord() }
+            check("Restored | 1 left") { ime.onSwipeUpUndoOrLearn(null) }
+            check("Restored | ") { ime.onSwipeUpUndoOrLearn(null) }
+            check(" | ") { ime.onSwipeUpUndoOrLearn(null) }
+            assertEquals("hunter zyxxy |", ed.toString())
+            check(" | ") { type("ab.") }
+            check(" | ") { ime.onSwipeDownCycle() }
+            assertEquals("hunter zyxxy ab.|", ed.toString())
+            check(" | ") { ime.onBackspaceTap() }
+            check(" | ") { type("teh  \n") }
+        }
+        open()
+        type("hunter ")
+        ime.onSwipeLeftDeleteWord()
+        assertTrue(hud(), hud().startsWith("Deleted \"Hunter\""))
+    }
+
+    @Test fun `only masked fields hide the key names`() {
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        assertTrue(kv.isPasswordField)
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        assertFalse(kv.isPasswordField)
+        ime.onStartInput(field(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD), false)
+        assertTrue(kv.isPasswordField)
+    }
+
+    @Test fun `screen readers hear what an autocorrection replaced`() {
+        val spoken = ArrayList<String>()
+        val manager = app.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        shadowOf(manager).setEnabled(true)
+        object : FrameLayout(app) {
+            override fun requestSendAccessibilityEvent(child: View, event: AccessibilityEvent): Boolean {
+                if (event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT) spoken += event.text.joinToString("")
+                return true
+            }
+        }.addView(kv)
+        open()
+        type("hello teh ")
+        // This correction has alternatives, so the pill has no room for the typed word.
+        assertTrue(hud(), hud().startsWith("the | Down "))
+        assertEquals(listOf("Autocorrected teh to the"), spoken)
     }
 
     // --- Cursor reports
@@ -380,5 +790,20 @@ class FluxKeyImeServiceTest {
         assertEquals(listOf("Flibber"), words)
         assertEquals(BrainImport.NOT_A_BRAIN, BrainStore.get(app).importFrom(backup.copyOf(backup.size - 9).inputStream()))
         assertTrue(brainFile.exists())
+    }
+
+    @Test fun `imported snippets work in a running keyboard`() {
+        open()
+        type("hello ")
+        val backup = NativeEngine().use { it.setSnippet("@@", "me@example.com"); it.setSnippet("omw", "on my way"); it.saveBrain() }
+        FluxPrefs(app).putSnippet("OMW", "mine")
+        assertEquals(BrainImport.IMPORTED, BrainStore.get(app).importFrom(backup.inputStream()))
+        settle()
+        open()
+        type("@@ omw ")
+        assertEquals("me@example.com mine |", ed.toString())
+        ime.onFinishInputView(true); settle()
+        val saved = NativeEngine().use { it.loadBrain(brainFile.readBytes()); it.snippets() }
+        assertEquals(mapOf("@@" to "me@example.com", "omw" to "mine"), saved)
     }
 }

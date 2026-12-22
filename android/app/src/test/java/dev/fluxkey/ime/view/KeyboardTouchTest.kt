@@ -58,6 +58,20 @@ class KeyboardTouchTest {
     }
 
     @Test
+    fun shiftBeforeEveryLetterIsNotCapsLock() {
+        val rig = KeyboardRig()
+        fun shift() = rig.tap(rig.x(0.06f), rig.row(2))
+        repeat(2) {
+            shift()
+            rig.tap(rig.x(0.45f), rig.row(0))
+        }
+        assertEquals(listOf("shift", "letter t", "shift", "letter t"), rig.listener.edits)
+        rig.listener.events.clear()
+        repeat(2) { shift() }
+        assertEquals(listOf("shift", "caps"), rig.listener.edits)
+    }
+
+    @Test
     fun longPressInsertsTheHintAndNothingElse() {
         val rig = KeyboardRig()
         rig.down(rig.x(0.05f), rig.row(0))

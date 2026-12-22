@@ -10,6 +10,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - **Swipe Right / Space:** Commit word + space; **Double Space / Double Swipe Right** inserts `. ` atomically.
   - **Swipe Down:** Cycle autocorrect alternatives or trailing punctuation in-place.
   - **Swipe Up:** Revert autocorrect & learn word permanently, restore deleted words, or quick-flick digits on `Q..P`.
+  - **Shift Inside a Word:** Capitalizes the next letter (`iPhone`, `McDonald`, `PDFs`). Such words are kept exactly as typed and learned with their capitals.
   - **Hold Space / 2-Finger Drag:** Smooth cursor scrubbing; **Hold `.` + Slide:** Floating punctuation fan.
   - **Incognito Lockout:** Zero brain/spatial/emoji persistence and Spacebar padlock indicator in password and `IME_FLAG_NO_PERSONALIZED_LEARNING` fields.
 - **Rust Typing Brain (`fluxkey-core`):**

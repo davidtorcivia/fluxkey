@@ -63,8 +63,17 @@ data class BrainInspectorData(
     val anti: List<AntiCorrectionEntry>,
 )
 
+/** How shift stood when a letter was typed. The native side relies on the order. */
+enum class LetterCase {
+    LOWER,
+
+    /** Capitalized by the keyboard at a sentence start or because of the field, not by the user. */
+    AUTO,
+    SHIFT,
+}
+
 /**
- * Thread-safe Kotlin wrapper around `libfluxkey.so` (42 verified JNI methods).
+ * Thread-safe Kotlin wrapper around `libfluxkey.so` (43 verified JNI methods).
  * Uses ReentrantReadWriteLock so `close()` can never free native memory during an active call.
  */
 class NativeEngine : BrainCodec, AutoCloseable {
@@ -89,6 +98,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeSetOneHandedMode(handle: Long, mode: Int)
         @JvmStatic private external fun nativeSetAppPackage(handle: Long, pkg: String)
         @JvmStatic private external fun nativeSetContextText(handle: Long, text: String)
+        @JvmStatic private external fun nativeOnCharDeleted(handle: Long, text: String)
+        @JvmStatic private external fun nativeNoteTextBefore(handle: Long, text: String)
         @JvmStatic private external fun nativePushTap(
             handle: Long,
             x: Float,
@@ -97,6 +108,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
             touchMajor: Float,
             touchMinor: Float,
             orientation: Float,
+            letterCase: Int,
         ): String
         @JvmStatic private external fun nativePopTap(handle: Long): String
         @JvmStatic private external fun nativePushApostrophe(handle: Long): String
@@ -105,8 +117,6 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeResetSentence(handle: Long)
         @JvmStatic private external fun nativeCommitWord(
             handle: Long,
-            autoCap: Boolean,
-            forceUpper: Boolean,
             nowMs: Long,
         ): String
         @JvmStatic private external fun nativeCycleNext(handle: Long): String
@@ -116,6 +126,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeRemoveAntiCorrection(handle: Long, raw: String, rejected: String): Boolean
         @JvmStatic private external fun nativeSetSnippet(handle: Long, trigger: String, expansion: String)
         @JvmStatic private external fun nativeClearSnippets(handle: Long)
+        @JvmStatic private external fun nativeSnippetsJson(handle: Long): String
         @JvmStatic private external fun nativeExpandSnippet(handle: Long, trigger: String): String
         @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String)
         @JvmStatic private external fun nativeSeedPrefix(
@@ -167,6 +178,13 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun setAppPackage(pkg: String) = withHandle(Unit) { nativeSetAppPackage(it, pkg) }
     fun setContextText(text: String) = withHandle(Unit) { nativeSetContextText(it, text) }
 
+    /** A character before the cursor was deleted and [text] is left there. Also sets the context. */
+    fun onCharDeleted(text: String) = withHandle(Unit) { nativeOnCharDeleted(it, text) }
+
+    /** [text], which is not a word the engine committed, now stands right before the cursor. */
+    fun noteTextBefore(text: String) = withHandle(Unit) { nativeNoteTextBefore(it, text) }
+
+    /** Returns the word so far, in the case it was typed in, and the correction it would get. */
     fun pushTap(
         x: Float,
         y: Float,
@@ -174,8 +192,9 @@ class NativeEngine : BrainCodec, AutoCloseable {
         touchMajor: Float,
         touchMinor: Float,
         orientation: Float,
+        letterCase: LetterCase,
     ): Pair<String, String> = withHandle("" to "") {
-        val raw = nativePushTap(it, x, y, timestampMs, touchMajor, touchMinor, orientation)
+        val raw = nativePushTap(it, x, y, timestampMs, touchMajor, touchMinor, orientation, letterCase.ordinal)
         val tab = raw.indexOf('\t')
         if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
     }
@@ -222,9 +241,9 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun clearWord() = withHandle(Unit) { nativeClearWord(it) }
     fun resetSentence() = withHandle(Unit) { nativeResetSentence(it) }
 
-    fun commitWord(autoCap: Boolean, forceUpper: Boolean, nowMs: Long): CommitResult {
+    fun commitWord(nowMs: Long): CommitResult {
         val empty = CommitResult("", "", false, false, "", false, null, null, null, emptyList())
-        val wire = withHandle("") { nativeCommitWord(it, autoCap, forceUpper, nowMs) }
+        val wire = withHandle("") { nativeCommitWord(it, nowMs) }
         if (wire.isEmpty()) return empty
         return runCatching {
             val recEnd = wire.indexOf('\u001E').let { if (it < 0) wire.length else it }
@@ -316,6 +335,11 @@ class NativeEngine : BrainCodec, AutoCloseable {
         withHandle(false) { nativeRemoveAntiCorrection(it, raw, rejected) }
     fun setSnippet(trigger: String, expansion: String) = withHandle(Unit) { nativeSetSnippet(it, trigger, expansion) }
     fun clearSnippets() = withHandle(Unit) { nativeClearSnippets(it) }
+    /** Trigger to expansion. The engine keeps triggers made of letters only in lower case. */
+    fun snippets(): Map<String, String> {
+        val o = JSONObject(withHandle("{}") { nativeSnippetsJson(it) })
+        return o.keys().asSequence().associateWith { o.getString(it) }
+    }
     fun expandSnippet(trigger: String): String? = withHandle(null) {
         val res = nativeExpandSnippet(it, trigger)
         res.ifEmpty { null }

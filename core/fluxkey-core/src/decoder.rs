@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 
-use crate::brain::{alpha_key, PersonalBrain};
+use crate::brain::{alpha_key, differs_in_first_case_only, has_inner_capital, PersonalBrain};
 use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
 use crate::lm::HybridLanguageModel;
-use crate::spatial::SpatialModel;
-use crate::types::{letter_idx, AppCategory, Candidate, CommitAction, RetroactiveEdit, TapPoint};
+use crate::spatial::{SpatialModel, EVIDENCE_TEMPERATURE};
+use crate::types::{letter_idx, AppCategory, Candidate, CommitAction, LetterCase, RetroactiveEdit, TapPoint};
 
 // A* heuristic beam pruning keeps top high-frequency long words alive at width 72 (~25% leaner than 96!).
 const BEAM_WIDTH: usize = 72;
@@ -21,6 +21,12 @@ const W_PERSONAL: f32 = 0.90;
 
 /// Lowest prior for a word the user taught: once in about 3000 words, until their use says otherwise.
 const TAUGHT_WORD_LP: f32 = -8.0;
+
+/// Lowest prior for typing a word literally that was learned from use alone. It has to give way to a much
+/// likelier word close by, because the user may only have overlooked their mistake.
+const PICKED_UP_LITERAL_LP: f32 = -12.0;
+/// For an unknown word that the user types again after deleting its correction.
+const INSISTED_LITERAL_BONUS: f32 = 6.0;
 
 const PENALTY_DELETION: f32 = -3.05;
 const PENALTY_INSERTION_CLOSE: f32 = -2.55; // Genuine fat-finger double-tap (<0.55w & <=115ms).
@@ -42,6 +48,8 @@ const PENALTY_CLIP_ABOVE_EDGE: f32 = -4.0;
 /// A missed space on top of missed keys is less likely than either alone.
 const SPLIT_SLIP_FACTOR: f32 = 1.5;
 const RETROACTIVE_MARGIN: f32 = 3.10;
+/// For `was ill` and `has its`, which only the next word tells from `was I'll` and `has it's`.
+const RETROACTIVE_MARGIN_AFTER_VERB: f32 = 1.3;
 
 /// Prior (log-prob) that a string outside the lexicon was typed on purpose, by its number of letters,
 /// given taps that leave no doubt about the keys. Short strings are mostly abbreviations and names,
@@ -56,10 +64,11 @@ const LITERAL_LP_FLOOR: f32 = -20.5;
 const LITERAL_DOUBT_WEIGHT: f32 = 3.0;
 /// Derived forms of rare stems can be this improbable. Many rare stems are misspellings themselves.
 const MORPH_LP_FLOOR: f32 = -16.5;
-/// Language model correction for `on it's`, `of we're`.
+/// Language model corrections for `on it's`, `of we're`, for `was I'll` and `has it's`, and for `your I'd`, `he let's`.
 const CLAUSE_AFTER_PREPOSITION: f32 = -2.0;
-/// `SpatialModel::key_log_prob` is flattened by this power; the odds of having hit the wrong key are not.
-const EVIDENCE_TEMPERATURE: f32 = 2.56;
+const I_LL_AFTER_BE: f32 = -5.5;
+const IT_S_AFTER_HAVE: f32 = -2.0;
+const CLAUSE_INSIDE_PHRASE: f32 = -6.0;
 
 /// One active hypothesis inside the incremental per-tap beam.
 #[derive(Debug, Clone)]
@@ -89,24 +98,57 @@ pub struct LatticeSlot {
     pub user_locked: bool,
 }
 
+impl LatticeSlot {
+    /// A word of the surrounding text whose taps are not known.
+    pub fn typed_text(word: &str) -> Self {
+        Self {
+            committed: word.to_string(),
+            raw_literal: word.to_string(),
+            taps: Vec::new(),
+            candidates: Vec::new(),
+            user_locked: true,
+        }
+    }
+}
+
+/// The casing of a whole word as it was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordCase {
+    Lower,
+    /// Only the first letter is a capital.
+    Title,
+    Upper,
+    /// Capitals inside the word (`iPhone`, `McDonald`, `PDFs`). Nobody types those by accident, so the
+    /// word stays exactly as it is.
+    Mixed,
+}
+
 /// Core incremental decoder + 3-word Viterbi lattice.
 #[derive(Debug, Clone)]
 pub struct WordDecoder {
     taps: Vec<TapPoint>,
     /// Per tap: log-probability that the key it hit is the one it aimed for.
     key_certainty: Vec<f32>,
+    /// Per tap: the case the letter was typed in.
+    letter_cases: Vec<LetterCase>,
+    /// How many of the first letters were already in the text when the word was picked up again.
+    seeded: usize,
     /// Letter-index positions where user explicitly typed `'` mid-word (e.g., `don't` -> `[3]`).
     apostrophe_positions: Vec<usize>,
     beam: Vec<BeamState>,
     /// Sliding history of the last 12 committed word slots for merges, retroactive fixes,
     /// and preserving Swipe-Down/Swipe-Up autocorrect options when deleting/going back!
     pub lattice: Vec<LatticeSlot>,
+    /// The user took back a correction of the word being typed and typed the same keys again.
+    pub(crate) insisted: bool,
     /// Full monotonic current-sentence word history (up to 32 words) so GGUF Transformer KV-cache
     /// achieves 100% prefix reuse (1-token incremental advance instead of full window recompute!).
     pub sentence_words: Vec<String>,
     /// True immediately after sentence-ending punctuation (`.`, `!`, `?`): suppresses cross-sentence
     /// LM prev1/prev2, merges, and retroactive edits while keeping `lattice` intact for undo/backtrack!
     pub sentence_boundary: bool,
+    /// Something other than a space (a comma, a number, an emoji) stands between the last word and the next.
+    pub after_symbol: bool,
 }
 
 impl Default for WordDecoder {
@@ -120,6 +162,8 @@ impl WordDecoder {
         Self {
             taps: Vec::with_capacity(24),
             key_certainty: Vec::with_capacity(24),
+            letter_cases: Vec::with_capacity(24),
+            seeded: 0,
             apostrophe_positions: Vec::with_capacity(2),
             beam: vec![BeamState {
                 node: 0,
@@ -130,8 +174,10 @@ impl WordDecoder {
                 pending_transpose: None,
             }],
             lattice: Vec::with_capacity(LATTICE_HISTORY),
+            insisted: false,
             sentence_words: Vec::with_capacity(32),
             sentence_boundary: false,
+            after_symbol: false,
         }
     }
 
@@ -146,6 +192,8 @@ impl WordDecoder {
     pub fn clear_current_word(&mut self) {
         self.taps.clear();
         self.key_certainty.clear();
+        self.letter_cases.clear();
+        self.seeded = 0;
         self.apostrophe_positions.clear();
         self.beam.clear();
         self.beam.push(BeamState {
@@ -162,6 +210,7 @@ impl WordDecoder {
         self.clear_current_word();
         self.sentence_words.clear();
         self.sentence_boundary = true;
+        self.after_symbol = false;
     }
 
     /// `(previous word, the one before it)` within the current sentence, ignoring its last `skip` words.
@@ -189,7 +238,66 @@ impl WordDecoder {
         }
     }
 
-    /// Raw nearest-key literal string for the currently typed taps, preserving explicit apostrophes.
+    fn letter_case(&self, i: usize) -> LetterCase {
+        self.letter_cases.get(i).copied().unwrap_or_default()
+    }
+
+    fn word_case(&self) -> WordCase {
+        let upper = |i: &usize| self.letter_case(*i).is_upper();
+        let n = self.taps.len();
+        match (0..n).filter(upper).count() {
+            0 => WordCase::Lower,
+            1 if upper(&0) => WordCase::Title,
+            count if count == n => WordCase::Upper,
+            _ => WordCase::Mixed,
+        }
+    }
+
+    /// Whether the word has capitals inside that were typed just now, not only found in the text.
+    pub(crate) fn has_typed_inner_capital(&self) -> bool {
+        self.word_case() == WordCase::Mixed
+            && (self.seeded.max(1)..self.taps.len()).any(|i| self.letter_case(i) == LetterCase::Shift)
+    }
+
+    /// Whether the user made the first letter, and only that, a capital.
+    pub(crate) fn has_typed_title_case(&self) -> bool {
+        self.word_case() == WordCase::Title && self.letter_case(0) == LetterCase::Shift
+    }
+
+    fn starts_with_auto_capital(&self) -> bool {
+        self.letter_case(0) == LetterCase::Auto
+    }
+
+    pub(crate) fn has_auto_capital(&self) -> bool {
+        (0..self.taps.len()).any(|i| self.letter_case(i) == LetterCase::Auto)
+    }
+
+    /// The word as it was typed, without the capitals that the keyboard added.
+    pub(crate) fn typed_by_hand(&self, spatial: &SpatialModel) -> String {
+        let mut letter = 0;
+        let by_hand = |c: char| {
+            let auto = c != '\'' && {
+                letter += 1;
+                self.letter_case(letter - 1) == LetterCase::Auto
+            };
+            if auto { c.to_ascii_lowercase() } else { c }
+        };
+        self.raw_literal(spatial).chars().map(by_hand).collect()
+    }
+
+    /// What a word with capitals inside is committed as: exactly `typed`, unless only the automatic
+    /// capital at a sentence start sets it apart from its known spelling (`IPhone`).
+    fn mixed_case_spelling(&self, typed: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> String {
+        let alpha = alpha_key(typed);
+        let known = brain.canonical_override(typed).or_else(|| lexicon.lookup_alpha(&alpha).map(|found| found.1));
+        match known {
+            Some(word) if self.starts_with_auto_capital() && differs_in_first_case_only(word, typed) => word.to_string(),
+            _ => typed.to_string(),
+        }
+    }
+
+    /// Nearest-key literal string for the currently typed taps, in the case they were typed in,
+    /// preserving explicit apostrophes.
     pub fn raw_literal(&self, spatial: &SpatialModel) -> String {
         let mut out = String::with_capacity(self.taps.len() + self.apostrophe_positions.len());
         let mut apos_idx = 0usize;
@@ -200,7 +308,8 @@ impl WordDecoder {
                 out.push('\'');
                 apos_idx += 1;
             }
-            out.push(spatial.nearest_char(t));
+            let ch = spatial.nearest_char(t);
+            out.push(if self.letter_case(i).is_upper() { ch.to_ascii_uppercase() } else { ch });
         }
         while apos_idx < self.apostrophe_positions.len()
             && self.apostrophe_positions[apos_idx] == self.taps.len()
@@ -228,18 +337,20 @@ impl WordDecoder {
             } else if let Some(idx) = letter_idx(ch) {
                 let g = spatial.layout[idx];
                 let (dx, dy) = spatial.drift_for_key(idx);
-                self.push_tap(
+                self.push_letter(
                     TapPoint::simple(
                         g.x + dx,
                         g.y + dy,
                         now_ms.saturating_sub((prefix.len().saturating_sub(i) as u64) * 50),
                     ),
+                    if ch.is_ascii_uppercase() { LetterCase::Shift } else { LetterCase::Lower },
                     spatial,
                     lexicon,
                     brain,
                 );
             }
         }
+        self.seeded = self.taps.len();
     }
 
     /// Pop the last character (apostrophe or tap) mid-word and rebuild incremental beam cleanly.
@@ -253,13 +364,23 @@ impl WordDecoder {
         }
         let new_len = self.taps.len();
         self.apostrophe_positions.retain(|&p| p <= new_len);
-        let saved_taps = std::mem::take(&mut self.taps);
-        let saved_apos = std::mem::take(&mut self.apostrophe_positions);
+        self.letter_cases.truncate(new_len);
+        self.replay_taps(spatial, lexicon, brain);
+    }
+
+    /// Rebuild the beam from the taps of the current word.
+    fn replay_taps(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+        let taps = std::mem::take(&mut self.taps);
+        let apostrophes = std::mem::take(&mut self.apostrophe_positions);
+        let cases = std::mem::take(&mut self.letter_cases);
+        let seeded = self.seeded.min(taps.len());
         self.clear_current_word();
-        for tap in saved_taps {
+        for tap in taps {
             self.push_tap(tap, spatial, lexicon, brain);
         }
-        self.apostrophe_positions = saved_apos;
+        self.apostrophe_positions = apostrophes;
+        self.letter_cases = cases;
+        self.seeded = seeded;
     }
 
     /// Rebuild the active mid-word beam against a newly installed `Lexicon` (e.g., when background
@@ -274,17 +395,27 @@ impl WordDecoder {
             self.clear_current_word();
             return;
         }
-        let saved_taps = std::mem::take(&mut self.taps);
-        let saved_apos = std::mem::take(&mut self.apostrophe_positions);
-        self.clear_current_word();
-        for tap in saved_taps {
-            self.push_tap(tap, spatial, lexicon, brain);
+        self.replay_taps(spatial, lexicon, brain);
+    }
+
+    /// Add a letter and the case it was typed in.
+    pub fn push_letter(
+        &mut self,
+        tap: TapPoint,
+        case: LetterCase,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        brain: &PersonalBrain,
+    ) {
+        self.push_tap(tap, spatial, lexicon, brain);
+        // An overlong word does not take any more taps.
+        if self.taps.len() > self.letter_cases.len() {
+            self.letter_cases.push(case);
         }
-        self.apostrophe_positions = saved_apos;
     }
 
     /// Advance the A* heuristic spatial + cognitive + personal-confusion beam by 1 tap (`< 0.15 ms`).
-    pub fn push_tap(
+    fn push_tap(
         &mut self,
         tap: TapPoint,
         spatial: &SpatialModel,
@@ -308,6 +439,7 @@ impl WordDecoder {
         }
         ranked_keys.sort_by(|a, b| b.1.total_cmp(&a.1));
         let nearest_k = ranked_keys[0].0;
+        // The key scores are flattened; the odds of having hit the wrong key are not.
         let others: f32 = ranked_keys[1..]
             .iter()
             .map(|&(_, lp)| ((lp - ranked_keys[0].1) * EVIDENCE_TEMPERATURE).exp())
@@ -493,7 +625,7 @@ impl WordDecoder {
         if self.taps.is_empty() {
             return String::new();
         }
-        let raw = self.raw_literal(spatial);
+        let raw = self.raw_literal(spatial).to_ascii_lowercase();
         let known = lexicon.everyday_of_len(self.taps.len()).iter().find(|e| e.alpha == raw);
         let (literal, literal_lp) = match known {
             Some(e) => (e.word, e.lp),
@@ -534,12 +666,12 @@ impl WordDecoder {
         lm: &mut HybridLanguageModel,
         brain: &PersonalBrain,
         app: AppCategory,
-        auto_cap: bool,
-        force_upper: bool,
         now_ms: u64,
     ) -> CommitAction {
         let taps = self.taps.clone();
-        let raw_literal = self.raw_literal(spatial);
+        let typed = self.raw_literal(spatial);
+        let raw_literal = typed.to_ascii_lowercase();
+        let word_case = self.word_case();
 
         if taps.is_empty() {
             return CommitAction {
@@ -548,7 +680,7 @@ impl WordDecoder {
                 merged_old_prev: String::new(),
                 retroactive: None,
                 candidates: Vec::new(),
-                raw_literal,
+                raw_literal: typed,
                 was_autocorrected: false,
                 emoji_hint: None,
                 expanded_snippet: false,
@@ -572,7 +704,7 @@ impl WordDecoder {
                     is_split: false,
                     is_learned: true,
                 }],
-                raw_literal,
+                raw_literal: typed,
                 was_autocorrected: true,
                 emoji_hint: None,
                 expanded_snippet: true,
@@ -580,6 +712,9 @@ impl WordDecoder {
         }
 
         let (prev1, prev2) = self.preceding_words(0);
+        // A comma or anything else in between starts a new clause, which says little about habits either.
+        let (clause_prev1, clause_prev2) =
+            if self.after_symbol { (None, None) } else { (prev1.as_deref(), prev2.as_deref()) };
         let context_words: Vec<String> = if self.sentence_boundary {
             Vec::new()
         } else if !self.sentence_words.is_empty() {
@@ -670,8 +805,10 @@ impl WordDecoder {
         //    not in the trie, so the beam cannot find them; their taps are scored here instead.
         for (lk, lw) in &brain.learned_words {
             let dist = quick_edit_dist(&raw_alpha, lk);
-            let (sp, lp) = if dist == 0 {
+            let (sp, lp) = if dist == 0 && lw.is_certain() {
                 (0.25, -4.0)
+            } else if dist == 0 {
+                (score_word_spatial(&taps, lk, spatial), PICKED_UP_LITERAL_LP.max(self.literal_log_prob()))
             } else if lk.len() == taps.len() {
                 (score_word_spatial(&taps, lk, spatial), TAUGHT_WORD_LP)
             } else if dist == 1 && lk.len() >= 3 {
@@ -726,9 +863,15 @@ impl WordDecoder {
         }
 
         let is_run_on = in_pool_direct && !has_explicit_apos && is_run_on(&raw_alpha, lexicon, lm);
+        // A word learned from use alone may still be a misspelling, so typing it exactly earns no extras.
+        let picked_up = brain.learned_words.get(&raw_alpha).is_some_and(|lw| !lw.is_certain())
+            && lexicon.lookup_alpha(&raw_alpha).is_none();
         let raw_is_known = (in_pool_direct && !is_run_on) || in_pool_contraction || morph_lp.is_some();
         if !raw_is_known {
-            let lp = if has_explicit_apos { LITERAL_LP_FLOOR } else { self.literal_log_prob() };
+            let mut lp = if has_explicit_apos { LITERAL_LP_FLOOR } else { self.literal_log_prob() };
+            if self.insisted {
+                lp += INSISTED_LITERAL_BONUS;
+            }
             insert_best(&mut pool, raw_literal.clone(), raw_spatial, lp, false, false);
         }
 
@@ -760,7 +903,7 @@ impl WordDecoder {
         }
 
         // 6. Score all pooled candidates with Tier-1 LM + Personal Brain.
-        let usage_ctx = brain.usage_context(prev1.as_deref(), prev2.as_deref(), app, now_ms);
+        let usage_ctx = brain.usage_context(clause_prev1, clause_prev2, app, now_ms);
         let mut candidates: Vec<Candidate> = pool
             .into_iter()
             .map(|(word, (sp, uni_lp, is_split, is_learned))| {
@@ -790,8 +933,8 @@ impl WordDecoder {
                     };
                     let usage =
                         brain.usage_log_ratio(&usage_ctx, &display_word, base_lp, context_bonus);
-                    let misplaced = clause_after_preposition(prev2.as_deref(), prev1.as_deref(), &display_word);
-                    (uni_lp + context_bonus + if misplaced { CLAUSE_AFTER_PREPOSITION } else { 0.0 }, usage)
+                    let misplaced = misplaced_clause(clause_prev2, clause_prev1, &display_word);
+                    (uni_lp + context_bonus + misplaced, usage)
                 };
                 // The usage ratio corrects the language model, so it is weighted like the language model.
                 let pers = W_LM * usage
@@ -804,7 +947,7 @@ impl WordDecoder {
                 // - For known/morphological words, scales exact-letter protection smoothly with
                 //   `tap_cleanliness` (+0.55 sloppy -> +2.40 dead-center), granting the same bonus
                 //   to apostrophe pairs (`its` & `it's`, `dont` -> `don't`) so semantic LM stays 100% in charge!
-                let exact_bonus = if !raw_is_known || is_split {
+                let exact_bonus = if !raw_is_known || is_split || picked_up {
                     0.0
                 } else if explicit_apos_valid {
                     if display_word.eq_ignore_ascii_case(&raw_literal) {
@@ -865,7 +1008,7 @@ impl WordDecoder {
         // restoration like `dont`->`don't` or `its`->`it's`) with high posterior uncertainty or thin
         // margin, abstain and preserve the user's exact word (keeping the alt at #2 for Swipe Down)!
         // Derived forms do not get this: `adressed` is a regular form of a misspelling.
-        if raw_is_known && morph_lp.is_none() && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
+        if raw_is_known && !picked_up && morph_lp.is_none() && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
             let top_changes_letters = !candidates[0].word.eq_ignore_ascii_case(&raw_literal)
                 && !same_alpha_ignoring_apos(&candidates[0].word, &raw_alpha);
             if top_changes_letters {
@@ -911,10 +1054,38 @@ impl WordDecoder {
             .first()
             .map(|c| c.word.clone())
             .unwrap_or_else(|| raw_literal.clone());
-        winner = apply_casing(&winner, auto_cap, force_upper);
+        let force_upper = word_case == WordCase::Upper;
+        let capitalize = self.letter_case(0).is_upper();
+        winner = apply_casing(&winner, capitalize, force_upper);
+        // Shift overrules a casing that was only picked up from use.
+        let shift_wins = self.has_typed_title_case()
+            && winner.eq_ignore_ascii_case(&typed)
+            && picked_up_casing(&raw_alpha, lexicon, brain).is_some();
+        if shift_wins {
+            winner = typed.clone();
+        }
 
         for c in &mut candidates {
-            c.word = apply_casing(&c.word, auto_cap, force_upper);
+            c.word = apply_casing(&c.word, capitalize, force_upper);
+            if shift_wins && c.word.eq_ignore_ascii_case(&typed) {
+                c.word = typed.clone();
+            }
+        }
+        if word_case == WordCase::Mixed {
+            winner = self.mixed_case_spelling(&typed, lexicon, brain);
+            // The corrections it would have got otherwise stay within reach of Swipe Down.
+            let score = candidates.first().map_or(0.0, |c| c.score);
+            for word in [&typed, &winner] {
+                candidates.insert(0, Candidate {
+                    word: word.clone(),
+                    score,
+                    spatial_score: raw_spatial,
+                    lm_score: 0.0,
+                    personal_score: 0.0,
+                    is_split: false,
+                    is_learned: false,
+                });
+            }
         }
         // Deduplicate candidates after casing (prevents duplicate `["I'm", "I'm"]` at sentence start).
         let mut seen_cands: Vec<String> = Vec::with_capacity(candidates.len());
@@ -932,7 +1103,7 @@ impl WordDecoder {
         let mut merged_prev_word = false;
         let mut merged_old_prev = String::new();
         let mut unmerged_pair_literal = String::new();
-        if !self.sentence_boundary {
+        if !self.sentence_boundary && word_case != WordCase::Mixed {
             if let Some(prev_slot) = self.lattice.last() {
                 if !prev_slot.user_locked
                     && !prev_slot.committed.contains(' ')
@@ -1093,6 +1264,11 @@ impl WordDecoder {
                             if alt.spatial_score < cur_pc.spatial_score - 2.5 {
                                 continue;
                             }
+                            let twins = [&alt.word, &cur_prev_word];
+                            let only_next_word_tells = same_alpha_ignoring_apos(&alt.word, &alpha_key(&cur_prev_word))
+                                && twins.iter().any(|w| clause_after_verb(prev2_ref, w).is_some());
+                            let margin =
+                                if only_next_word_tells { RETROACTIVE_MARGIN_AFTER_VERB } else { RETROACTIVE_MARGIN };
                             let mut alt_joint = alt.score
                                 + W_LM * lm.score_fast(prev2_ref, Some(&alt.word), &winner, 0.0);
 
@@ -1101,7 +1277,7 @@ impl WordDecoder {
                             if lm.has_neural()
                                 && neural_alts_checked < 2
                                 && alt.spatial_score >= cur_pc.spatial_score - 2.0
-                                && alt_joint + 2.4 > cur_joint + RETROACTIVE_MARGIN
+                                && alt_joint + 2.4 > cur_joint + margin
                             {
                                 let probe = probe_cache.get_or_insert_with(|| {
                                     const ANCHORS: &[&str] = &[
@@ -1143,7 +1319,7 @@ impl WordDecoder {
                                 }
                             }
 
-                            if alt_joint > cur_joint + RETROACTIVE_MARGIN {
+                            if alt_joint > cur_joint + margin {
                                 if best_alt.as_ref().map(|b| alt_joint > b.1).unwrap_or(true) {
                                     best_alt = Some((alt.word.clone(), alt_joint));
                                 }
@@ -1174,7 +1350,7 @@ impl WordDecoder {
         let slot_raw = if merged_prev_word {
             unmerged_pair_literal
         } else {
-            raw_literal.clone()
+            typed.clone()
         };
 
         // Update sliding 3-word lattice & monotonic sentence context for KV-cache prefix reuse.
@@ -1191,7 +1367,7 @@ impl WordDecoder {
             raw_literal: slot_raw,
             taps,
             candidates: candidates.clone(),
-            user_locked: false,
+            user_locked: word_case == WordCase::Mixed,
         });
         if self.lattice.len() > LATTICE_HISTORY {
             self.lattice.remove(0);
@@ -1207,6 +1383,7 @@ impl WordDecoder {
         // Note: neural KV-cache prewarming is triggered via `engine.prewarm_neural()` on a
         // background thread right after commit returns, keeping Space-commit latency < 0.5 ms!
         self.sentence_boundary = false;
+        self.after_symbol = false;
         self.clear_current_word();
 
         CommitAction {
@@ -1215,7 +1392,7 @@ impl WordDecoder {
             merged_old_prev,
             retroactive,
             candidates,
-            raw_literal,
+            raw_literal: typed,
             was_autocorrected,
             emoji_hint,
             expanded_snippet: false,
@@ -1382,11 +1559,19 @@ fn insert_best(
     }
 }
 
+/// The casing of a word learned from use alone, if it is not simply the one in the lexicon. It may be a slip.
+pub(crate) fn picked_up_casing<'a>(alpha: &str, lexicon: &Lexicon, brain: &'a PersonalBrain) -> Option<&'a str> {
+    let word = brain.learned_words.get(alpha).filter(|lw| !lw.pinned)?;
+    let listed = lexicon.lookup_alpha(alpha).is_some_and(|found| found.1 == word.canonical);
+    (!listed).then_some(word.canonical.as_str())
+}
+
+/// `iphone` at a sentence start becomes `iPhone`, not `IPhone`.
 fn apply_casing(word: &str, capitalize_first: bool, all_upper: bool) -> String {
     if all_upper {
         return word.to_ascii_uppercase();
     }
-    if !capitalize_first {
+    if !capitalize_first || word.split(' ').next().is_some_and(has_inner_capital) {
         return word.to_string();
     }
     let mut chars = word.chars();
@@ -1493,20 +1678,50 @@ fn splits_off_affix(w1: &str, w2: &str) -> bool {
     )
 }
 
+/// `he was ill` and `the dog has its bed` are more common than `if he was I'll go` and `if you have it's fine`.
+fn clause_after_verb(prev1: Option<&str>, cand: &str) -> Option<f32> {
+    let prev1 = prev1?.to_ascii_lowercase();
+    match prev1.as_str() {
+        "was" | "were" | "be" | "been" | "being" if cand.eq_ignore_ascii_case("i'll") => Some(I_LL_AFTER_BE),
+        "has" | "have" | "had" | "having" if cand.eq_ignore_ascii_case("it's") => Some(IT_S_AFTER_HAVE),
+        _ => None,
+    }
+}
+
 /// `it's`, `we'll`, `I'm` start a clause, so they do not follow a preposition (`on its`, `of its`)
-/// unless that belongs to the verb before it (`come on it's late`).
-fn clause_after_preposition(prev2: Option<&str>, prev1: Option<&str>, cand: &str) -> bool {
+/// unless that belongs to the verb before it (`come on it's late`), and even less a word that is still
+/// waiting for its noun or verb (`your id`, `the shell`, `I wed`).
+fn misplaced_clause(prev2: Option<&str>, prev1: Option<&str>, cand: &str) -> f32 {
     let is = |w: Option<&str>, list: &[&str]| w.is_some_and(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)));
-    let pronoun = cand.split_once('\'').map(|(p, _)| p);
-    is(pronoun, &["i", "you", "he", "she", "it", "we", "they"])
-        && is(
-            prev1,
-            &[
-                "of", "on", "in", "at", "by", "with", "from", "into", "onto", "to", "under", "through",
-                "against", "between", "without", "within", "behind", "around", "across",
-            ],
-        )
-        && !is(prev2, &["come", "hold", "hang", "go", "going", "carry", "keep", "move", "log", "back"])
+    let subject = cand.split_once('\'').map(|(p, _)| p);
+    if !is(subject, &["i", "you", "he", "she", "it", "we", "they", "let"]) {
+        return 0.0;
+    }
+    // Only for those that are a different word without the apostrophe. Not after `her` or `you`: `tell her
+    // I'd call`.
+    let twins = ["it's", "i'd", "i'll", "he'll", "she'll", "we'll", "we're", "we'd", "she'd", "let's"];
+    let unfinished = [
+        "the", "a", "an", "my", "your", "his", "our", "their", "every", "each", "i", "he", "she", "we", "they",
+        "very",
+    ];
+    if is(Some(cand), &twins) && is(prev1, &unfinished) {
+        return CLAUSE_INSIDE_PHRASE;
+    }
+    if let Some(penalty) = clause_after_verb(prev1, cand) {
+        return penalty;
+    }
+    let after_preposition = is(
+        prev1,
+        &[
+            "of", "on", "in", "at", "by", "with", "from", "into", "onto", "to", "under", "through",
+            "against", "between", "without", "within", "behind", "around", "across",
+        ],
+    ) && !is(prev2, &["come", "hold", "hang", "go", "going", "carry", "keep", "move", "log", "back"]);
+    if after_preposition {
+        CLAUSE_AFTER_PREPOSITION
+    } else {
+        0.0
+    }
 }
 
 fn is_ascii_vowel(b: u8) -> bool {

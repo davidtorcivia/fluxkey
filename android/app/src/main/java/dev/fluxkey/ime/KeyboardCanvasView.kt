@@ -130,7 +130,7 @@ class KeyboardCanvasView(
     }
 
     /**
-     * @param password the field hides what is typed: keys and messages must not be spoken aloud.
+     * @param password the field shows dots instead of the text: keys and messages must not be spoken aloud.
      * Assumed for any [incognito] field unless the caller knows better.
      */
     fun setFieldContext(kind: FieldKind, incognito: Boolean, password: Boolean = incognito) {

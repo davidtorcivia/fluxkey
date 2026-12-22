@@ -3,9 +3,10 @@
 //! Usage:
 //!   fluxkey-bench compile-assets <freq_file> <bigram_file_or_dash> <out_dir>
 //!   fluxkey-bench bench [lexicon.flx] [ngram.fln]
-//!   fluxkey-bench eval <corpus.txt> [options]     (held-out accuracy; see `eval.rs`)
+//!   fluxkey-bench eval <corpus.txt>|--personal|--repeat|--pairs FILE [options]     (accuracy; see `eval.rs`)
 
 mod eval;
+mod repeat;
 
 use std::collections::HashMap;
 use std::env;
@@ -325,7 +326,7 @@ fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>, gguf_path: Op
                 engine.push_tap(TapPoint::simple(g.x, g.y, (i as u64 + 1) * 65));
             }
         }
-        let act = engine.commit_word(false, false, 1000);
+        let act = engine.commit_word(1000);
         if act.committed.eq_ignore_ascii_case(expected) {
             hard_pass += 1;
         } else {
@@ -390,7 +391,7 @@ fn run_benchmark(lex_path: Option<&str>, ngram_path: Option<&str>, gguf_path: Op
                     }
                 }
                 let t0 = Instant::now();
-                let act = engine.commit_word(false, false, clock_ms);
+                let act = engine.commit_word(clock_ms);
                 commit_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
                 // Simulate async background KV-cache prewarm while user's thumbs move to next word.
                 engine.prewarm_neural(true);

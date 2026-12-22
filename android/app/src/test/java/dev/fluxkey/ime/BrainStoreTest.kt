@@ -233,6 +233,24 @@ class BrainStoreTest {
         assertEquals("<new>", words(current))
     }
 
+    @Test fun `import and export pass the brain on`() {
+        val calls = ArrayList<String>()
+        val store = BrainStore(
+            dir, ::isComplete,
+            onImported = { calls += "imported ${String(it)}, on disk ${words(current)}" },
+            forExport = { b -> b?.let { it + '!'.code.toByte() } ?: "none".toByteArray() },
+        )
+        assertEquals("none", String(store.export()!!))
+        store.attachLive(store.openSession(FakeEngine())) { calls += "keyboard reloads" }
+        store.importFrom("<cut off".byteInputStream())
+        assertEquals(emptyList<String>(), calls)
+        store.importFrom(brain("new").inputStream())
+        assertEquals(listOf("imported <new>, on disk <new>", "keyboard reloads"), calls)
+        assertEquals("<new>!", String(store.export()!!))
+        current.writeBytes("bad".toByteArray())
+        assertNull(store.export())
+    }
+
     @Test fun `import over a damaged file sets it aside and keeps the good previous version`() {
         current.writeBytes("bad".toByteArray())
         previous.writeBytes(brain("older"))

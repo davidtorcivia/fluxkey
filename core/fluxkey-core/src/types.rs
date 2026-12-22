@@ -155,6 +155,22 @@ pub struct RetroactiveEdit {
     pub new_word: String,
 }
 
+/// How the shift key stood when a letter was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LetterCase {
+    #[default]
+    Lower,
+    /// Capitalized by the keyboard at a sentence start or because of the field, not by the user.
+    Auto,
+    Shift,
+}
+
+impl LetterCase {
+    pub fn is_upper(self) -> bool {
+        self != LetterCase::Lower
+    }
+}
+
 /// Full decision emitted when a word is committed (Space / Swipe Right / Punctuation).
 #[derive(Debug, Clone)]
 pub struct CommitAction {
@@ -163,6 +179,7 @@ pub struct CommitAction {
     pub merged_old_prev: String,
     pub retroactive: Option<RetroactiveEdit>,
     pub candidates: Vec<Candidate>,
+    /// The keys that were hit, in the case they were typed in.
     pub raw_literal: String,
     pub was_autocorrected: bool,
     pub emoji_hint: Option<String>,

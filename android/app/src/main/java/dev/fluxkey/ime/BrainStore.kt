@@ -52,10 +52,14 @@ enum class BrainImport { IMPORTED, NOT_A_BRAIN, TOO_LARGE, SAVE_FAILED }
  * not seen.
  *
  * @param verify loads the bytes into a throwaway engine; true if they are a complete brain.
+ * @param onImported called with an imported brain before the keyboard loads it.
+ * @param forExport may change what is exported; gets null if there is no brain yet.
  */
 class BrainStore internal constructor(
     private val dir: File,
     private val verify: (ByteArray) -> Boolean,
+    private val onImported: (ByteArray) -> Unit = {},
+    private val forExport: (ByteArray?) -> ByteArray? = { it },
 ) {
     private val lock = Any()
     private val current = File(dir, FILE_NAME)
@@ -138,6 +142,7 @@ class BrainStore internal constructor(
             // The replaced brain becomes the .bak, so it should be up to date.
             flushLive(except = null)
             if (!write(bytes)) return BrainImport.SAVE_FAILED
+            onImported(bytes)
             onLiveStale?.invoke()
         }
         return BrainImport.IMPORTED
@@ -146,9 +151,10 @@ class BrainStore internal constructor(
     /** The newest complete brain, including what the keyboard learned since its last save. */
     fun export(): ByteArray? = synchronized(lock) {
         flushLive(except = null)
-        listOf(current, previous).firstNotNullOfOrNull { f ->
-            runCatching { f.takeIf { it.exists() }?.readBytes() }.getOrNull()?.takeIf(verify)
-        }
+        val files = listOf(current, previous).filter { it.exists() }
+        val newest = files.firstNotNullOfOrNull { f -> runCatching { f.readBytes() }.getOrNull()?.takeIf(verify) }
+        // With only damaged files there is nothing worth calling a backup.
+        if (newest == null && files.isNotEmpty()) null else forExport(newest)
     }
 
     /** Size of the current file in bytes, 0 if there is none. */
@@ -235,8 +241,15 @@ class BrainStore internal constructor(
         @Volatile private var instance: BrainStore? = null
 
         fun get(context: Context): BrainStore = instance ?: synchronized(this) {
-            instance ?: BrainStore(context.applicationContext.filesDir) { bytes ->
-                NativeEngine().use { it.loadBrain(bytes) }
+            instance ?: run {
+                val app = context.applicationContext
+                val snippets = BackupSnippets(FluxPrefs(app))
+                BrainStore(
+                    app.filesDir,
+                    verify = { bytes -> NativeEngine().use { it.loadBrain(bytes) } },
+                    onImported = snippets::restore,
+                    forExport = snippets::embed,
+                )
             }.also { instance = it }
         }
 

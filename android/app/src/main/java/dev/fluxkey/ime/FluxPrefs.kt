@@ -413,9 +413,21 @@ class FluxPrefs(context: Context) {
         return out
     }
 
-    fun putSnippet(trigger: String, expansion: String) {
-        val map = getSnippets().toMutableMap()
+    fun putSnippet(trigger: String, expansion: String) = editSnippets { map ->
         if (expansion.isEmpty()) map.remove(trigger) else map[trigger] = expansion
-        sp.edit().putString("snippets_json", JSONObject(map.toMap()).toString()).remove("snippets").apply()
+    }
+
+    /** Adds the snippets whose trigger is not in the list yet. */
+    fun addMissingSnippets(snippets: Map<String, String>) = editSnippets { map ->
+        for ((trigger, expansion) in snippets) map.putIfAbsent(trigger, expansion)
+    }
+
+    private inline fun editSnippets(change: (MutableMap<String, String>) -> Unit) {
+        // All FluxPrefs share one `sp`; an import on another thread must not undo an edit in the settings.
+        synchronized(sp) {
+            val map = getSnippets().toMutableMap()
+            change(map)
+            sp.edit().putString("snippets_json", JSONObject(map.toMap()).toString()).remove("snippets").apply()
+        }
     }
 }

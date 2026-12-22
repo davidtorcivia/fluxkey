@@ -1,4 +1,4 @@
-//! 4-Tier Private Living Personalization Brain (`FLB6` portable binary format):
+//! 4-Tier Private Living Personalization Brain (`FLB7` portable binary format):
 //! 1. Ephemeral session recency cache (decays over minutes/hours)
 //! 2. Permanent personal lexicon (Swipe Up learned words + exact casing) & anti-correction memory
 //! 3. App-scoped usage priors & zero-UI text expansion snippets
@@ -9,10 +9,8 @@ use std::collections::HashMap;
 use crate::spatial::{KeyGaussian, SpatialModel};
 use crate::types::{fnv1a_lower, AppCategory, Posture};
 
-/// Current on-disk format: the `FLB4` payload followed by a CRC-32 of everything before it.
-/// `FLB5` has the same layout but stores key spreads on an older scale. `FLB1`..`FLB4` files (no
-/// checksum) still load too.
-pub const FLB_MAGIC: &[u8; 4] = b"FLB6";
+/// On-disk format, ending in a CRC-32 of everything before it. Files with another tag are rejected.
+pub const FLB_MAGIC: &[u8; 4] = b"FLB7";
 
 /// Counters are incremented with plain `+= 1`, so values read from disk stay far below `u32::MAX`.
 const MAX_STORED_COUNT: u32 = 1 << 30;
@@ -32,11 +30,37 @@ const RECENCY_MINUTES: f32 = 30.0;
 /// close: a taught `Jon` must not swallow every sloppy `in` or `son`.
 const TAUGHT_LITERAL_BONUS: f32 = 7.2;
 
+/// An unknown word that survives this often exactly as typed becomes one of the user's words.
+const KEEPS_TO_LEARN: u32 = 2;
+/// Unknown words that are remembered; the half not seen for longest goes when it gets more.
+const MAX_UNKNOWN_WORDS: usize = 2048;
+const MAX_UNKNOWN_LEN: usize = 24;
+
 #[derive(Debug, Clone)]
 pub struct LearnedWord {
     pub canonical: String,
     pub count: u32,
     pub pinned: bool,
+}
+
+impl LearnedWord {
+    /// The user meant exactly these letters: they taught the word, or shifted inside it to type it.
+    pub fn is_certain(&self) -> bool {
+        self.pinned || has_inner_capital(&self.canonical)
+    }
+}
+
+/// A string on its way to becoming one of the user's words: one outside the lexicon, or a common word
+/// typed with capitals inside.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UnknownWord {
+    /// How often it survived exactly as typed, and how often a correction of it did.
+    pub kept: u32,
+    pub replaced: u32,
+    /// Its casing away from sentence starts, once seen there, or the capitals the user put inside.
+    pub cased: Option<String>,
+    /// `TypingStats::total_words` when it was last typed.
+    pub last_seen: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,6 +127,9 @@ pub struct PersonalBrain {
     /// Tier 2A: Permanent learned words (`alpha_lower -> LearnedWord`).
     pub learned_words: HashMap<String, LearnedWord>,
 
+    /// Unknown words seen lately (`alpha_lower -> UnknownWord`).
+    pub unknown_words: HashMap<String, UnknownWord>,
+
     /// Tier 2B: Personal bigrams `(h(w_{t-1}), h(w_t)) -> count`.
     pub bigrams: HashMap<(u64, u64), u32>,
 
@@ -123,7 +150,7 @@ pub struct PersonalBrain {
     pub snippets: HashMap<String, String>,
 
     /// Tier 3C: Personal mistype confusion profile `(typed_idx, intended_idx) -> surviving_count`.
-    /// Silently learns your exact recurring finger confusions from accepted autocorrects (`FLB4`).
+    /// Silently learns your exact recurring finger confusions from accepted autocorrects.
     pub char_confusions: HashMap<(u8, u8), u16>,
 
     /// Lifetime local typing analytics (WPM, autocorrect save rate, acceptance rate).
@@ -138,6 +165,7 @@ impl Default for PersonalBrain {
             session_cache: HashMap::new(),
             session_total: (0.0, 0),
             learned_words: HashMap::new(),
+            unknown_words: HashMap::new(),
             bigrams: HashMap::new(),
             trigrams: HashMap::new(),
             anti_corrections: HashMap::new(),
@@ -188,9 +216,150 @@ impl PersonalBrain {
         self.dirty = true;
     }
 
+    fn unknown_word(&mut self, key: String) -> &mut UnknownWord {
+        if self.unknown_words.len() >= MAX_UNKNOWN_WORDS && !self.unknown_words.contains_key(&key) {
+            let mut seen: Vec<u64> = self.unknown_words.values().map(|u| u.last_seen).collect();
+            let (_, &mut median, _) = seen.select_nth_unstable(MAX_UNKNOWN_WORDS / 2);
+            self.unknown_words.retain(|_, u| u.last_seen > median);
+        }
+        self.dirty = true;
+        let now = self.stats.total_words;
+        let entry = self.unknown_words.entry(key).or_default();
+        entry.last_seen = now;
+        entry
+    }
+
+    /// An unknown word survived exactly as typed. The second time, it becomes one of the user's words, or at
+    /// once if the user insisted on it. `own_casing` is false if its capitals may have nothing to do with the
+    /// word itself, as at a sentence start.
+    pub fn observe_unknown_kept(&mut self, word: &str, own_casing: bool, deliberate: bool) {
+        let word = word.strip_suffix("'s").unwrap_or(word);
+        let key = alpha_key(word);
+        if key.len() < 3 || key.len() != word.len() || key.len() > MAX_UNKNOWN_LEN {
+            return;
+        }
+        let entry = self.unknown_word(key.clone());
+        entry.kept += if deliberate { KEEPS_TO_LEARN } else { 1 };
+        let shouted = !word.contains(|c: char| c.is_ascii_lowercase());
+        if own_casing && !shouted {
+            // Typing the word both ways says nothing about its first capital.
+            entry.cased = match entry.cased.take() {
+                Some(earlier) if earlier != word => Some(key.clone()),
+                _ => Some(word.to_string()),
+            };
+        }
+        if entry.kept >= KEEPS_TO_LEARN {
+            let canonical = entry.cased.take().unwrap_or_else(|| key.clone());
+            self.unknown_words.remove(&key);
+            self.learned_words.insert(key, LearnedWord { canonical, count: 1, pinned: false });
+        }
+    }
+
+    /// A word survived whose inner capitals the user typed (`eBay`). It is learned with that casing, at once
+    /// unless it is `common` or has been learned with other capitals: `suRe` may be a joke, so there it has
+    /// to be typed that way twice in a row. `auto_first` means the first capital says nothing.
+    /// Returns false if the capitals are not part of the word itself (`PDF's`).
+    pub fn observe_cased(&mut self, word: &str, common: bool, auto_first: bool) -> bool {
+        let word = word.strip_suffix("'s").unwrap_or(word);
+        let key = alpha_key(word);
+        if key.len() > MAX_UNKNOWN_LEN || !has_inner_capital(word) {
+            return false;
+        }
+        let settled = match self.learned_words.get(&key) {
+            Some(lw) if lw.canonical == word => {
+                self.unknown_words.remove(&key);
+                return true;
+            }
+            Some(lw) if differs_in_first_case_only(&lw.canonical, word) => {
+                if auto_first {
+                    return true;
+                }
+                lw.pinned
+            }
+            Some(lw) => common || lw.is_certain(),
+            None => common,
+        };
+        self.count_casing(key, word, if settled { 1 } else { KEEPS_TO_LEARN });
+        true
+    }
+
+    /// The user typed a learned word with a capital at the front only. The second time in a row it replaces the
+    /// casing it was learned with.
+    pub fn observe_title_case(&mut self, word: &str) {
+        let key = alpha_key(word);
+        if self.learned_words.get(&key).is_some_and(|lw| lw.canonical == word) {
+            self.unknown_words.remove(&key);
+        } else {
+            self.count_casing(key, word, 1);
+        }
+    }
+
+    fn count_casing(&mut self, key: String, word: &str, uses: u32) {
+        let entry = self.unknown_word(key.clone());
+        if entry.cased.as_deref() != Some(word) {
+            entry.cased = Some(word.to_string());
+            entry.kept = 0;
+        }
+        entry.kept += uses;
+        if entry.kept >= KEEPS_TO_LEARN {
+            self.unknown_words.remove(&key);
+            self.learned_words
+                .entry(key)
+                .or_insert_with(|| LearnedWord { canonical: String::new(), count: 1, pinned: false })
+                .canonical = word.to_string();
+        }
+    }
+
+    /// Replace the casing of a learned word.
+    pub fn set_casing(&mut self, key: &str, word: &str) {
+        if let Some(lw) = self.learned_words.get_mut(key) {
+            lw.canonical = word.to_string();
+            self.unknown_words.remove(key);
+            self.dirty = true;
+        }
+    }
+
+    /// If `word` was typed without capitals inside, an earlier use with some was not a habit.
+    pub fn observe_plain(&mut self, word: &str) {
+        if has_inner_capital(word) {
+            return;
+        }
+        let key = alpha_key(word);
+        if self.unknown_words.get(&key).is_some_and(|u| u.cased.as_deref().is_some_and(has_inner_capital)) {
+            self.unknown_words.remove(&key);
+            self.dirty = true;
+        }
+    }
+
+    /// The user replaced one of their words by something else. If they rarely do anything else with it, it was
+    /// not a word but a slip they had overlooked before. Words taught with Swipe Up stay.
+    pub fn doubt_learned(&mut self, word: &str) {
+        let key = alpha_key(word);
+        if let Some(lw) = self.learned_words.get_mut(&key).filter(|lw| !lw.pinned) {
+            lw.count /= 2;
+            if lw.count == 0 {
+                self.learned_words.remove(&key);
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// An unknown word was replaced and the user left it at that. True if that is nothing new.
+    pub fn observe_unknown_replaced(&mut self, raw_literal: &str) -> bool {
+        let key = alpha_key(raw_literal);
+        if key.len() < 3 || key.len() > MAX_UNKNOWN_LEN {
+            return false;
+        }
+        let entry = self.unknown_word(key);
+        let seen_before = entry.kept + entry.replaced > 0;
+        entry.replaced += 1;
+        seen_before
+    }
+
     /// Forget a previously learned word.
     pub fn forget_word(&mut self, word: &str) -> bool {
         let key = alpha_key(word);
+        self.unknown_words.remove(&key);
         let removed = self.learned_words.remove(&key).is_some();
         if removed {
             self.dirty = true;
@@ -367,7 +536,7 @@ impl PersonalBrain {
         let mut score = 0.0_f32;
         if !self.learned_words.is_empty() {
             let ak = alpha_key(cand);
-            if ak == alpha_key(raw_literal) && self.learned_words.get(&ak).is_some_and(|lw| lw.pinned) {
+            if ak == alpha_key(raw_literal) && self.learned_words.get(&ak).is_some_and(LearnedWord::is_certain) {
                 score += TAUGHT_LITERAL_BONUS;
             }
         }
@@ -507,7 +676,7 @@ impl PersonalBrain {
         Some((-3.45 + (cnt as f32).ln() * 0.42).clamp(-3.15, -1.70))
     }
 
-    /// Serialize entire personal brain + relative biometric spatial heatmaps + lifetime stats + personal confusions (`FLB6`).
+    /// Serialize entire personal brain + relative biometric spatial heatmaps + lifetime stats + personal confusions.
     pub fn serialize(&self, spatial: &SpatialModel) -> Vec<u8> {
         let mut out = Vec::with_capacity(4096);
         out.extend_from_slice(FLB_MAGIC);
@@ -543,6 +712,16 @@ impl PersonalBrain {
             write_str(&mut out, &lw.canonical);
             out.extend_from_slice(&lw.count.to_le_bytes());
             out.push(if lw.pinned { 1 } else { 0 });
+        }
+
+        // Unknown words. Their length is limited, so they always fit.
+        out.extend_from_slice(&(self.unknown_words.len() as u32).to_le_bytes());
+        for (k, u) in &self.unknown_words {
+            write_str(&mut out, k);
+            write_str(&mut out, u.cased.as_deref().unwrap_or(""));
+            out.extend_from_slice(&u.kept.to_le_bytes());
+            out.extend_from_slice(&u.replaced.to_le_bytes());
+            out.extend_from_slice(&u.last_seen.to_le_bytes());
         }
 
         // 3. Top-25k Bigrams sorted by frequency.
@@ -610,14 +789,14 @@ impl PersonalBrain {
             write_str(&mut out, exp);
         }
 
-        // 8. Lifetime typing stats (FLB3+).
+        // 8. Lifetime typing stats.
         out.extend_from_slice(&self.stats.total_words.to_le_bytes());
         out.extend_from_slice(&self.stats.total_autocorrects.to_le_bytes());
         out.extend_from_slice(&self.stats.total_reverts.to_le_bytes());
         out.extend_from_slice(&self.stats.total_chars.to_le_bytes());
         out.extend_from_slice(&self.stats.total_typing_ms.to_le_bytes());
 
-        // 9. Personal mistype confusion matrix (FLB4, top 256 pairs).
+        // 9. Personal mistype confusion matrix (top 256 pairs).
         let mut conf_vec: Vec<((u8, u8), u16)> =
             self.char_confusions.iter().map(|(&k, &v)| (k, v)).collect();
         conf_vec.sort_by(|a, b| b.1.cmp(&a.1));
@@ -634,7 +813,7 @@ impl PersonalBrain {
         out
     }
 
-    /// Restore brain + biometric spatial heatmaps from `FLB1`..`FLB6` bytes.
+    /// Restore brain + biometric spatial heatmaps from `serialize` output.
     /// All-or-nothing: on `Err` neither `self` nor `spatial` has been touched.
     pub fn deserialize(&mut self, data: &[u8], spatial: &mut SpatialModel) -> Result<(), &'static str> {
         let snapshot = BrainSnapshot::parse(data)?;
@@ -655,23 +834,10 @@ impl PersonalBrain {
                 };
                 let base = spatial.layout[k];
                 let ref_geom = canonical_layout[k];
-                let (mx, my) = if snapshot.version >= 2 {
-                    (base.x + g.mean_x, base.y + g.mean_y)
-                } else {
-                    (g.mean_x, g.mean_y)
-                };
-                // Before `FLB6` the spread was a blend of measured scatter and a prior about 1.6 times
-                // too wide, so it is relearned; the means are fine.
-                let (var_x, var_y, cov_xy) = if snapshot.version >= 6 {
-                    (g.var_x, g.var_y, g.cov_xy)
-                } else {
-                    spatial.reset_gaussian(p, k);
-                    let fresh = spatial.gaussians[p][k];
-                    (fresh.var_x, fresh.var_y, fresh.cov_xy)
-                };
+                let (mx, my) = (base.x + g.mean_x, base.y + g.mean_y);
                 let ((min_vx, max_vx), (min_vy, max_vy)) = KeyGaussian::variance_limits(ref_geom);
-                let vx = var_x.clamp(min_vx, max_vx);
-                let vy = var_y.clamp(min_vy, max_vy);
+                let vx = g.var_x.clamp(min_vx, max_vx);
+                let vy = g.var_y.clamp(min_vy, max_vy);
                 let max_cov = 0.55 * (vx * vy).sqrt();
                 // `max().min()` instead of `clamp()`: the live layout is caller-supplied, and `clamp`
                 // panics on an inverted range.
@@ -680,7 +846,7 @@ impl PersonalBrain {
                     mean_y: my.max(base.y - base.h * 0.38).min(base.y + base.h * 0.38),
                     var_x: vx,
                     var_y: vy,
-                    cov_xy: cov_xy.clamp(-max_cov, max_cov),
+                    cov_xy: g.cov_xy.clamp(-max_cov, max_cov),
                     samples: g.samples,
                 };
             }
@@ -723,36 +889,21 @@ fn faded((weight, at_ms): (f32, u64), now_ms: u64) -> f32 {
 #[derive(Debug, Clone)]
 pub struct BrainSnapshot {
     brain: PersonalBrain,
-    /// Means as stored; `None` for uncalibrated keys.
+    /// Means relative to the key centre; `None` for uncalibrated keys.
     gaussians: [[Option<KeyGaussian>; 26]; Posture::COUNT],
-    /// `FLB2`+ store means relative to the key centre, `FLB1` stored absolute coordinates.
-    /// `FLB6` stores the measured spread of the taps, older files something wider.
-    version: u8,
 }
 
 impl BrainSnapshot {
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
-        let version = match data.get(..4) {
-            Some(b"FLB1") => 1u8,
-            Some(b"FLB2") => 2,
-            Some(b"FLB3") => 3,
-            Some(b"FLB4") => 4,
-            Some(b"FLB5") => 5,
-            Some(b"FLB6") => 6,
-            _ => return Err("invalid FLB header"),
+        let Some((body, stored)) = data.split_last_chunk::<4>().filter(|(body, _)| body.starts_with(FLB_MAGIC))
+        else {
+            return Err("invalid FLB header");
         };
-        let body_end = if version >= 5 {
-            let end = data.len() - 4;
-            let stored = u32::from_le_bytes(data[end..].try_into().unwrap());
-            if end < 4 || crc32(&data[..end]) != stored {
-                return Err("FLB checksum mismatch");
-            }
-            end
-        } else {
-            data.len()
-        };
+        if crc32(body) != u32::from_le_bytes(*stored) {
+            return Err("FLB checksum mismatch");
+        }
         let mut r = Reader {
-            data: &data[4..body_end],
+            data: &body[FLB_MAGIC.len()..],
         };
         let mut brain = PersonalBrain::default();
 
@@ -767,8 +918,7 @@ impl BrainSnapshot {
                 cov_xy: r.f32()?,
                 samples: r.u32()?,
             };
-            // Older builds could learn a NaN from a bad touch event, so one non-finite key falls back
-            // to its default instead of rejecting an otherwise good file.
+            // One non-finite key falls back to its default instead of rejecting an otherwise good file.
             if g.samples > 0
                 && [g.mean_x, g.mean_y, g.var_x, g.var_y, g.cov_xy]
                     .iter()
@@ -796,6 +946,17 @@ impl BrainSnapshot {
                     },
                 );
             }
+        }
+
+        for _ in 0..r.count(20)? {
+            let (key, cased) = (r.str()?, r.str()?);
+            let word = UnknownWord {
+                kept: r.u32()?.min(MAX_STORED_COUNT),
+                replaced: r.u32()?.min(MAX_STORED_COUNT),
+                cased: Some(cased).filter(|c| !c.is_empty()),
+                last_seen: r.u64()?,
+            };
+            brain.unknown_words.insert(key, word);
         }
 
         // 3. Bigrams.
@@ -839,38 +1000,31 @@ impl BrainSnapshot {
             brain.snippets.insert(trig, r.str()?);
         }
 
-        // 8. Lifetime typing stats (FLB3+). Older files leave them at zero.
-        if version >= 3 {
-            brain.stats = TypingStats {
-                total_words: r.u64()?,
-                total_autocorrects: r.u64()?,
-                total_reverts: r.u64()?,
-                total_chars: r.u64()?,
-                total_typing_ms: r.u64()?,
-                last_commit_ms: 0,
-            };
-        }
+        // 8. Lifetime typing stats.
+        brain.stats = TypingStats {
+            total_words: r.u64()?,
+            total_autocorrects: r.u64()?,
+            total_reverts: r.u64()?,
+            total_chars: r.u64()?,
+            total_typing_ms: r.u64()?,
+            last_commit_ms: 0,
+        };
 
-        // 9. Personal mistype confusion profile (FLB4+).
-        if version >= 4 {
-            for _ in 0..r.u16()? {
-                let (t, g) = (r.u8()?, r.u8()?);
-                let cnt = r.u16()?;
-                if t < 26 && g < 26 && t != g && cnt > 0 {
-                    brain.char_confusions.insert((t, g), cnt);
-                }
+        // 9. Personal mistype confusion profile.
+        for _ in 0..r.u16()? {
+            let (t, g) = (r.u8()?, r.u8()?);
+            let cnt = r.u16()?;
+            if t < 26 && g < 26 && t != g && cnt > 0 {
+                brain.char_confusions.insert((t, g), cnt);
             }
         }
 
-        // Left-over bytes mean a corrupt count, or a damaged version digit (`FLB5` and `FLB1` differ
-        // by a single bit) that would silently skip the checksum.
         if !r.data.is_empty() {
             return Err("trailing bytes in FLB file");
         }
         Ok(Self {
             brain,
             gaussians,
-            version,
         })
     }
 }
@@ -881,6 +1035,15 @@ pub fn alpha_key(s: &str) -> String {
         .filter(|c| c.is_ascii_alphabetic())
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+/// `iPhone`, `McDonald`, `PDFs`, but not `Hello` or `NASA`.
+pub fn has_inner_capital(word: &str) -> bool {
+    word.chars().skip(1).any(|c| c.is_ascii_uppercase()) && word.chars().any(|c| c.is_ascii_lowercase())
+}
+
+pub fn differs_in_first_case_only(a: &str, b: &str) -> bool {
+    a != b && a.eq_ignore_ascii_case(b) && a.get(1..) == b.get(1..)
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {

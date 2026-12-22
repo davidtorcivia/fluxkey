@@ -11,7 +11,7 @@ pub mod spatial;
 pub mod types;
 
 pub use engine::FluxKeyEngine;
-pub use types::{AppCategory, Candidate, CommitAction, KeyGaussianDebug, KeyGeom, Posture, TapPoint};
+pub use types::{AppCategory, Candidate, CommitAction, KeyGaussianDebug, KeyGeom, LetterCase, Posture, TapPoint};
 
 #[cfg(test)]
 mod tests {
@@ -25,11 +25,9 @@ mod tests {
         for (i, ch) in word.chars().enumerate() {
             if let Some(idx) = letter_idx(ch) {
                 let g = layout[idx];
-                engine.push_tap(TapPoint::simple(
-                    g.x + jitter_x,
-                    g.y + jitter_y,
-                    (i as u64 + 1) * 70,
-                ));
+                let case = if ch.is_uppercase() { LetterCase::Shift } else { LetterCase::Lower };
+                let tap = TapPoint::simple(g.x + jitter_x, g.y + jitter_y, (i as u64 + 1) * 70);
+                engine.push_letter(tap, case);
             }
         }
     }
@@ -38,15 +36,15 @@ mod tests {
     fn fixes_missing_letter_priod_to_period() {
         let mut engine = FluxKeyEngine::new();
         tap_word(&mut engine, "double", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 500);
+        let _ = engine.commit_word(500);
         tap_word(&mut engine, "space", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 1000);
+        let _ = engine.commit_word(1000);
         tap_word(&mut engine, "for", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 1500);
+        let _ = engine.commit_word(1500);
         tap_word(&mut engine, "a", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 2000);
+        let _ = engine.commit_word(2000);
         tap_word(&mut engine, "priod", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 2500);
+        let act = engine.commit_word(2500);
         assert_eq!(act.committed, "period", "candidates: {:?}", act.candidates);
     }
 
@@ -54,7 +52,7 @@ mod tests {
     fn fixes_cognitive_misspelling_definately() {
         let mut engine = FluxKeyEngine::new();
         tap_word(&mut engine, "definately", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 1000);
+        let act = engine.commit_word(1000);
         assert_eq!(act.committed, "definitely");
     }
 
@@ -62,29 +60,29 @@ mod tests {
     fn fixes_transposition_teh_and_fat_finger_spatial_miss() {
         let mut engine = FluxKeyEngine::new();
         tap_word(&mut engine, "teh", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 1000);
+        let act = engine.commit_word(1000);
         assert_eq!(act.committed, "the");
 
         // General non-hardcoded transpositions: `sned`->`send`, `wrod`->`word`, `tiem`->`time`!
         for (typo, expected) in [("sned", "send"), ("wrod", "word"), ("tiem", "time")] {
             engine.reset_sentence();
             tap_word(&mut engine, typo, 0.0, 0.0);
-            let a = engine.commit_word(false, false, 1500);
+            let a = engine.commit_word(1500);
             assert_eq!(a.committed, expected, "transposition {typo} failed: {:?}", a.candidates);
         }
 
         // Sloppy right-shifted taps near "hello" (shifted right by +0.032)
         engine.reset_sentence();
         tap_word(&mut engine, "hello", 0.032, 0.01);
-        let act2 = engine.commit_word(false, false, 2000);
+        let act2 = engine.commit_word(2000);
         assert_eq!(act2.committed, "hello");
     }
 
     #[test]
     fn preserves_all_caps_on_swipe_up_and_supports_symbol_snippets() {
         let mut engine = FluxKeyEngine::new();
-        tap_word(&mut engine, "qork", 0.0, 0.0);
-        let first = engine.commit_word(false, true, 1000);
+        tap_word(&mut engine, "QORK", 0.0, 0.0);
+        let first = engine.commit_word(1000);
         assert_eq!(first.committed, "WORK");
         let rev = engine.revert_and_learn_last().expect("revert all-caps");
         assert_eq!(rev.1, "QORK");
@@ -105,14 +103,14 @@ mod tests {
         for (typo, expected) in [("wrld", "world"), ("keybaord", "keyboard"), ("perid", "period")] {
             engine.reset_sentence();
             tap_word(&mut engine, typo, 0.0, 0.0);
-            let act = engine.commit_word(false, false, 1000);
+            let act = engine.commit_word(1000);
             assert_eq!(act.committed, expected, "OOV typo '{typo}' failed: {:?}", act.candidates);
         }
 
         // Deferred brain learning: deleted/rewritten words must NEVER be saved into session_cache!
         engine.reset_sentence();
         tap_word(&mut engine, "hell", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 2000);
+        let _ = engine.commit_word(2000);
         // User deletes or backspaces into "hell" to rewrite "hello":
         engine.on_word_deleted();
         assert!(
@@ -122,9 +120,9 @@ mod tests {
 
         // Prefix re-attachment: backspacing into "hel|" and typing "lo" produces unified "hello"
         // and syncs preceding context so stale "hell" is NEVER saved as `prev1`!
-        engine.seed_prefix("hel", &[], 3000);
+        engine.seed_prefix("hel", "", 3000);
         tap_word(&mut engine, "lo", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 3200);
+        let act = engine.commit_word(3200);
         assert_eq!(act.committed, "hello");
         engine.flush_pending_observation();
         assert!(
@@ -134,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn supervised_calibration_next_word_and_flb3_stats_roundtrip() {
+    fn supervised_calibration_next_word_and_stats_roundtrip() {
         let mut engine = FluxKeyEngine::new();
         let layout = default_qwerty_layout();
         // Simulate right-shifted supervised calibration on "hello".
@@ -170,18 +168,18 @@ mod tests {
         oh_engine.calibrate_word("hello", &oh_taps);
         let oh_blob = oh_engine.save_brain_bytes();
         let mut inspector_eng = FluxKeyEngine::new();
-        inspector_eng.load_brain_bytes(&oh_blob).expect("load one-handed FLB3");
+        inspector_eng.load_brain_bytes(&oh_blob).expect("load one-handed");
         let (_, _, _, _, cal_keys, best_posture) = inspector_eng.inspector_snapshot();
         assert!(cal_keys >= 4);
         assert_eq!(best_posture, Posture::OneHandedLeft);
 
-        // FLB3 lifetime stats & anti-correction removal roundtrip.
+        // Lifetime stats & anti-correction removal roundtrip.
         engine.brain.stats.record_commit(5, true, 1000);
         engine.brain.stats.record_commit(4, false, 1800);
         engine.brain.record_anti_correction("qork", "work", None);
         let blob = engine.save_brain_bytes();
         let mut engine2 = FluxKeyEngine::new();
-        engine2.load_brain_bytes(&blob).expect("load FLB3");
+        engine2.load_brain_bytes(&blob).unwrap();
         assert_eq!(engine2.brain.stats.total_words, 2);
         assert_eq!(engine2.brain.stats.total_autocorrects, 1);
         assert_eq!(engine2.brain.stats.total_chars, 5); // only the timed 2nd word (4 + 1) counts toward WPM!
@@ -193,11 +191,11 @@ mod tests {
     fn splits_missed_space_and_bottom_row_clip() {
         let mut engine = FluxKeyEngine::new();
         tap_word(&mut engine, "inthe", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 1000);
+        let act = engine.commit_word(1000);
         assert_eq!(act.committed, "in the", "candidates: {:?}", act.candidates);
 
         tap_word(&mut engine, "inbthe", 0.0, 0.0);
-        let act2 = engine.commit_word(false, false, 2000);
+        let act2 = engine.commit_word(2000);
         assert_eq!(act2.committed, "in the", "candidates: {:?}", act2.candidates);
     }
 
@@ -206,24 +204,24 @@ mod tests {
         let mut engine = FluxKeyEngine::new();
         // "we'll see" vs "as well"
         tap_word(&mut engine, "as", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 500);
+        let _ = engine.commit_word(500);
         tap_word(&mut engine, "well", 0.0, 0.0);
-        let a1 = engine.commit_word(false, false, 1000);
+        let a1 = engine.commit_word(1000);
         assert_eq!(a1.committed, "well");
 
         // Retroactive 1-word lookahead: "I want too" -> "go" fixes "too" -> "to"!
         engine.reset_sentence();
-        tap_word(&mut engine, "i", 0.0, 0.0);
-        let _ = engine.commit_word(true, false, 100);
+        tap_word(&mut engine, "I", 0.0, 0.0);
+        let _ = engine.commit_word(100);
         tap_word(&mut engine, "want", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 400);
+        let _ = engine.commit_word(400);
         // Tap slightly closer to "too" (between t-o-o) so "too" initially wins with "to" as candidate #2.
         tap_word(&mut engine, "too", 0.0, 0.0);
-        let a_too = engine.commit_word(false, false, 700);
+        let a_too = engine.commit_word(700);
         assert!(a_too.committed == "to" || a_too.committed == "too");
         if a_too.committed == "too" {
             tap_word(&mut engine, "go", 0.0, 0.0);
-            let a_go = engine.commit_word(false, false, 1000);
+            let a_go = engine.commit_word(1000);
             assert_eq!(a_go.committed, "go");
             assert!(
                 a_go.retroactive.as_ref().map(|r| r.new_word.as_str()) == Some("to"),
@@ -238,7 +236,7 @@ mod tests {
         let mut engine = FluxKeyEngine::new();
         // Type a brand-new personal slang/name "qork" (adjacent to "work", so it initially autocorrects).
         tap_word(&mut engine, "qork", 0.0, 0.0);
-        let first = engine.commit_word(false, false, 1000);
+        let first = engine.commit_word(1000);
         assert_eq!(first.committed, "work", "expected initial autocorrect qork->work");
 
         // Swipe Up: revert & learn "qork" forever!
@@ -247,7 +245,7 @@ mod tests {
 
         // Type "qork" again — must now commit "qork" with zero friction!
         tap_word(&mut engine, "qork", 0.0, 0.0);
-        let second = engine.commit_word(false, false, 2000);
+        let second = engine.commit_word(2000);
         assert_eq!(second.committed, "qork", "candidates: {:?}", second.candidates);
 
         // Brain roundtrip serialization preserves learned word & Gaussians.
@@ -255,7 +253,7 @@ mod tests {
         let mut engine2 = FluxKeyEngine::new();
         engine2.load_brain_bytes(&blob).expect("brain deserialize");
         tap_word(&mut engine2, "qork", 0.0, 0.0);
-        let third = engine2.commit_word(false, false, 3000);
+        let third = engine2.commit_word(3000);
         assert_eq!(third.committed, "qork");
     }
 
@@ -263,7 +261,7 @@ mod tests {
     fn swipe_down_cycles_candidates_in_place() {
         let mut engine = FluxKeyEngine::new();
         tap_word(&mut engine, "teh", 0.0, 0.0);
-        let act = engine.commit_word(false, false, 1000);
+        let act = engine.commit_word(1000);
         assert_eq!(act.committed, "the");
         let swapped = engine.cycle_next_candidate();
         assert!(swapped.is_some());
@@ -370,11 +368,11 @@ mod tests {
         let mut engine = FluxKeyEngine::new();
         // 1. Unpunctuated contractions (`dont` -> `don't`, `im` -> `I'm`).
         tap_word(&mut engine, "dont", 0.0, 0.0);
-        let a1 = engine.commit_word(false, false, 1000);
+        let a1 = engine.commit_word(1000);
         assert_eq!(a1.committed, "don't", "dont must autocorrect to don't");
 
         tap_word(&mut engine, "im", 0.0, 0.0);
-        let a2 = engine.commit_word(false, false, 1500);
+        let a2 = engine.commit_word(1500);
         assert_eq!(a2.committed, "I'm", "im must autocorrect to I'm");
 
         // 2. Explicit mid-word apostrophe (`don` + `'` + `t` -> `don't`, `david` + `'` + `s` -> `David's`).
@@ -382,13 +380,13 @@ mod tests {
         let (r_ap, _) = engine.push_apostrophe();
         assert_eq!(r_ap, "don'");
         tap_word(&mut engine, "t", 0.0, 0.0);
-        let a3 = engine.commit_word(false, false, 2000);
+        let a3 = engine.commit_word(2000);
         assert_eq!(a3.committed, "don't");
 
-        tap_word(&mut engine, "david", 0.0, 0.0);
+        tap_word(&mut engine, "David", 0.0, 0.0);
         engine.push_apostrophe();
         tap_word(&mut engine, "s", 0.0, 0.0);
-        let a4 = engine.commit_word(true, false, 2500);
+        let a4 = engine.commit_word(2500);
         assert_eq!(a4.committed, "David's");
 
         // Backspace over apostrophe pops only the apostrophe, keeping prefix intact.
@@ -401,12 +399,12 @@ mod tests {
         // 3. Keep typing ahead, then delete / go back -> saved autocorrect options stay intact!
         engine.reset_sentence();
         tap_word(&mut engine, "teh", 0.0, 0.0);
-        let w1 = engine.commit_word(false, false, 3000);
+        let w1 = engine.commit_word(3000);
         assert_eq!(w1.committed, "the");
         tap_word(&mut engine, "time", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 3400);
+        let _ = engine.commit_word(3400);
         tap_word(&mut engine, "now", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 3800);
+        let _ = engine.commit_word(3800);
 
         // Delete "now" and "time" -> "the" is back on top with its saved candidates!
         engine.on_word_deleted();
@@ -422,9 +420,9 @@ mod tests {
         // when `clean_tail` has words preceding `old_lattice[0]` (e.g. second sentence)!
         engine.reset_sentence();
         tap_word(&mut engine, "teh", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 4000);
+        let _ = engine.commit_word(4000);
         tap_word(&mut engine, "car", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 4400);
+        let _ = engine.commit_word(4400);
         // Deleting a non-matching digit token ("123") must NOT pop "car" from lattice!
         engine.on_word_deleted_matching("123");
         assert_eq!(engine.decoder.lattice.last().map(|s| s.committed.as_str()), Some("car"));
@@ -436,25 +434,25 @@ mod tests {
         tap_word(&mut engine, "i", 0.0, 0.0);
         engine.push_apostrophe();
         tap_word(&mut engine, "m", 0.0, 0.0);
-        let im_mid = engine.commit_word(false, false, 5000);
+        let im_mid = engine.commit_word(5000);
         assert_eq!(im_mid.committed, "I'm", "explicit i'm mid-sentence must keep canonical I'm");
 
         tap_word(&mut engine, "your", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 5200);
+        let _ = engine.commit_word(5200);
         tap_word(&mut engine, "friend", 0.0, 0.0);
         engine.push_apostrophe();
         tap_word(&mut engine, "s", 0.0, 0.0);
-        let fr = engine.commit_word(false, false, 5400);
+        let fr = engine.commit_word(5400);
         assert_eq!(fr.committed, "friend's", "explicit possessive must never lose apostrophe");
 
         tap_word(&mut engine, "dogs", 0.0, 0.0);
         engine.push_apostrophe();
-        let dg = engine.commit_word(false, false, 5600);
+        let dg = engine.commit_word(5600);
         assert_eq!(dg.committed, "dogs'", "explicit trailing apostrophe must be preserved");
 
         // `reset_sentence()` after `.` must keep `revert_and_learn_last()` working!
         tap_word(&mut engine, "qork", 0.0, 0.0);
-        let qk = engine.commit_word(false, false, 6000);
+        let qk = engine.commit_word(6000);
         assert_eq!(qk.committed, "work");
         engine.reset_sentence();
         let rev = engine.revert_and_learn_last().expect("Swipe Up after period must revert & learn");
@@ -489,7 +487,7 @@ mod tests {
         for word in ["autocorrected", "autocorrecting", "swiped", "swiping", "uninstalled", "retyping"] {
             engine.reset_sentence();
             tap_word(&mut engine, word, 0.0, 0.0);
-            let act = engine.commit_word(false, false, 1000);
+            let act = engine.commit_word(1000);
             assert_eq!(
                 act.committed, word,
                 "morphological word '{word}' was falsely altered: {:?}",
@@ -502,7 +500,7 @@ mod tests {
             engine.reset_sentence();
             engine.set_context_words(&ctx);
             tap_word(&mut engine, "etc", 0.0, 0.0);
-            let act = engine.commit_word(false, false, 2000);
+            let act = engine.commit_word(2000);
             assert_eq!(
                 act.committed, "etc",
                 "short word 'etc' in ctx {:?} was falsely altered: {:?}",
@@ -521,7 +519,7 @@ mod tests {
         for (typo, expected) in [("runing", "running"), ("stoped", "stopped"), ("thes", "the"), ("donts", "don't")] {
             engine.reset_sentence();
             tap_word(&mut engine, typo, 0.0, 0.0);
-            let act = engine.commit_word(false, false, 3000);
+            let act = engine.commit_word(3000);
             assert_eq!(
                 act.committed, expected,
                 "typo '{typo}' failed: {:?}",
@@ -631,7 +629,7 @@ mod tests {
         let mut inc_eng = FluxKeyEngine::new();
         inc_eng.set_incognito(true);
         tap_word(&mut inc_eng, "zork", 0.0, 0.0);
-        let _ = inc_eng.commit_word(false, false, 100);
+        let _ = inc_eng.commit_word(100);
         inc_eng.learn_word_explicit("secretpass");
         inc_eng.set_incognito(false);
         assert_eq!(inc_eng.brain.stats.total_words, 0);
@@ -676,9 +674,9 @@ mod tests {
         engine.set_lexicon(lexicon::Lexicon::build_from_entries(entries.drain(..)));
 
         tap_word(&mut engine, "week", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 100);
+        let _ = engine.commit_word(100);
         tap_word(&mut engine, "end", 0.0, 0.0);
-        let merged = engine.commit_word(false, false, 300);
+        let merged = engine.commit_word(300);
         assert!(merged.merged_prev_word && merged.committed == "weekend", "expected merge week+end->weekend, got {:?}", merged);
 
         // Swipe Up undo on merged compound must record anti-correction and prevent re-merging!
@@ -686,17 +684,17 @@ mod tests {
         assert_eq!(rev.1, "week end");
         engine.reset_sentence();
         tap_word(&mut engine, "week", 0.0, 0.0);
-        let _ = engine.commit_word(false, false, 400);
+        let _ = engine.commit_word(400);
         tap_word(&mut engine, "end", 0.0, 0.0);
-        let suppressed = engine.commit_word(false, false, 500);
+        let suppressed = engine.commit_word(500);
         assert!(!suppressed.merged_prev_word && suppressed.committed == "end", "anti-corrected merge must NOT repeat!");
 
         for (w1, w2) in [("is", "land"), ("just", "ice"), ("sea", "son"), ("hand", "some")] {
             engine.reset_sentence();
             tap_word(&mut engine, w1, 0.0, 0.0);
-            let _ = engine.commit_word(false, false, 600);
+            let _ = engine.commit_word(600);
             tap_word(&mut engine, w2, 0.0, 0.0);
-            let nm = engine.commit_word(false, false, 700);
+            let nm = engine.commit_word(700);
             assert!(!nm.merged_prev_word && nm.committed == w2, "everyday pair '{w1} {w2}' must NOT merge, got {:?}", nm);
         }
 
@@ -705,10 +703,10 @@ mod tests {
         tap_word(&mut engine, "wor", 0.0, 0.0);
         engine.set_lexicon(lexicon::Lexicon::built_in_minimal());
         tap_word(&mut engine, "k", 0.0, 0.0);
-        let rebuilt = engine.commit_word(false, false, 900);
+        let rebuilt = engine.commit_word(900);
         assert_eq!(rebuilt.committed, "work");
 
-        // 3. Personal mistype confusion profile learns clean substitutions, ignores transpositions, & roundtrips in FLB4!
+        // 3. Personal mistype confusion profile learns clean substitutions, ignores transpositions, & roundtrips!
         for _ in 0..4 {
             engine.brain.observe_accepted_correction("zork", "work");
             engine.brain.observe_accepted_correction("teh", "the");
@@ -727,9 +725,8 @@ mod tests {
             "adjacent transpositions (teh->the) must NOT pollute char_confusions!"
         );
         let blob = engine.save_brain_bytes();
-        assert_eq!(&blob[0..4], b"FLB6");
         let mut engine2 = FluxKeyEngine::new();
-        engine2.load_brain_bytes(&blob).expect("load FLB4");
+        engine2.load_brain_bytes(&blob).unwrap();
         assert!(engine2.brain.personal_sub_log_prob(z_idx, w_idx).is_some());
 
         // 4. ARM64 sdot 4-row blocked Q8_0 matvec numerical verification against exact scalar reference!
@@ -890,7 +887,7 @@ mod reliability_tests {
         let mut e = FluxKeyEngine::new();
         for (i, w) in ["the", "world", "is", "good", "the", "world"].iter().enumerate() {
             type_word(&mut e, w);
-            e.commit_word(false, false, 1000 * (i as u64 + 1));
+            e.commit_word(1000 * (i as u64 + 1));
         }
         e.flush_pending_observation();
         e.learn_word_explicit("McFluxy");
@@ -899,18 +896,13 @@ mod reliability_tests {
         for _ in 0..4 {
             e.brain.observe_accepted_correction("zork", "work");
         }
+        e.brain.observe_unknown_kept("Kaia", true, false);
+        e.brain.observe_unknown_replaced("kaua");
         e
     }
 
     /// Everything a brain load may change, in a comparable order-independent form.
     fn state(e: &FluxKeyEngine) -> String {
-        format!("{} {:?}", state_without_spread(e), e.spatial.gaussians.iter().flatten().map(|g| {
-            format!("{:.6} {:.6} {:.6}", g.var_x, g.var_y, g.cov_xy)
-        }).collect::<Vec<_>>())
-    }
-
-    /// `state` minus the key variances, which files older than `FLB6` stored on a different scale.
-    fn state_without_spread(e: &FluxKeyEngine) -> String {
         fn sorted<T: std::fmt::Debug>(items: impl Iterator<Item = T>) -> Vec<String> {
             let mut v: Vec<String> = items.map(|i| format!("{i:?}")).collect();
             v.sort();
@@ -919,6 +911,7 @@ mod reliability_tests {
         let b = &e.brain;
         let sections = [
             sorted(b.learned_words.iter()),
+            sorted(b.unknown_words.iter()),
             sorted(b.bigrams.iter()),
             sorted(b.trigrams.iter()),
             sorted(b.anti_corrections.iter()),
@@ -930,7 +923,7 @@ mod reliability_tests {
         stats.last_commit_ms = 0; // session-only, not stored
         // Stored means are offsets from the key centre, so a reload may differ in the last bit.
         let g: Vec<String> = e.spatial.gaussians.iter().flatten().map(|g| {
-            format!("{:.5} {:.5} {}", g.mean_x, g.mean_y, g.samples)
+            format!("{:.5} {:.5} {:.6} {:.6} {:.6} {}", g.mean_x, g.mean_y, g.var_x, g.var_y, g.cov_xy, g.samples)
         }).collect();
         format!("{sections:?} {stats:?} {g:?}")
     }
@@ -941,99 +934,48 @@ mod reliability_tests {
         }
     }
 
-    fn as_flb4(flb6: &[u8]) -> Vec<u8> {
-        let mut v = flb6[..flb6.len() - 4].to_vec();
-        v[..4].copy_from_slice(b"FLB4");
-        v
-    }
-
-    fn resign(flb6: &mut [u8]) {
-        let end = flb6.len() - 4;
-        let crc = crc32(&flb6[..end]);
-        flb6[end..].copy_from_slice(&crc.to_le_bytes());
+    /// Make the checksum fit the contents again.
+    fn resign(file: &mut [u8]) {
+        let end = file.len() - 4;
+        let crc = crc32(&file[..end]);
+        file[end..].copy_from_slice(&crc.to_le_bytes());
     }
 
     #[test]
-    fn brain_roundtrips_and_older_formats_still_load() {
+    fn brain_roundtrips() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926); // published CRC-32 check value
 
         let mut e = trained_engine();
-        assert!(!e.brain.trigrams.is_empty() && e.brain.stats.total_words == 6);
-        let want = state(&e);
-        let flb6 = e.save_brain_bytes();
-        assert_eq!(&flb6[..4], b"FLB6");
-        let load = |bytes: &[u8]| {
-            let mut fresh = FluxKeyEngine::new();
-            fresh.load_brain_bytes(bytes).map(|()| fresh)
-        };
-        assert_eq!(state(&load(&flb6).unwrap()), want);
+        assert!(!e.brain.trigrams.is_empty() && e.brain.stats.total_words == 6 && e.brain.unknown_words.len() == 2);
+        let mut file = e.save_brain_bytes();
+        let mut fresh = FluxKeyEngine::new();
+        fresh.load_brain_bytes(&file).unwrap();
+        assert_eq!(state(&fresh), state(&e));
 
-        let flb4 = as_flb4(&flb6);
-        let e4 = load(&flb4).unwrap();
-        assert_eq!(state_without_spread(&e4), state_without_spread(&e));
-        let untouched = FluxKeyEngine::new();
-        // FLB5 differs from FLB6 only in what the spreads mean.
-        let mut flb5 = flb6.clone();
-        flb5[..4].copy_from_slice(b"FLB5");
-        assert!(load(&flb5).is_err(), "the checksum covers the version");
-        resign(&mut flb5);
-        let e5 = load(&flb5).unwrap();
-        assert_eq!(state_without_spread(&e5), state_without_spread(&e));
-        assert_ne!(state(&e5), want);
-        for old in [&e4, &e5] {
-            for (g, prior) in old.spatial.gaussians.iter().flatten().zip(untouched.spatial.gaussians.iter().flatten()) {
-                assert_eq!((g.var_x, g.var_y, g.cov_xy), (prior.var_x, prior.var_y, prior.cov_xy));
-            }
-        }
-
-        // FLB3 lacks the confusion table, FLB2 also lacks stats, FLB1 also stores absolute means.
-        let mut flb3 = flb4[..flb4.len() - 2 - 4 * e.brain.char_confusions.len()].to_vec();
-        flb3[..4].copy_from_slice(b"FLB3");
-        let e3 = load(&flb3).unwrap();
-        assert!(e3.brain.char_confusions.is_empty());
-        assert_eq!(e3.brain.stats.total_words, 6);
-
-        let mut flb2 = flb3[..flb3.len() - 40].to_vec();
-        flb2[..4].copy_from_slice(b"FLB2");
-        let e2 = load(&flb2).unwrap();
-        assert_eq!(e2.brain.stats.total_words, 0);
-        assert_eq!(e2.brain.snippets, e.brain.snippets);
-
-        let mut flb1 = flb2.clone();
-        flb1[..4].copy_from_slice(b"FLB1");
-        let layout = default_qwerty_layout();
-        for (i, g) in flb1[4..4 + 104 * 24].chunks_exact_mut(24).enumerate() {
-            for (at, base) in [(0, layout[i % 26].x), (4, layout[i % 26].y)] {
-                let off = f32::from_le_bytes(g[at..at + 4].try_into().unwrap());
-                g[at..at + 4].copy_from_slice(&(off + base).to_le_bytes());
-            }
-        }
-        assert_eq!(state(&load(&flb1).unwrap()), state(&e2));
+        file[..4].copy_from_slice(b"FLB6");
+        resign(&mut file);
+        assert!(fresh.load_brain_bytes(&file).is_err(), "another format");
     }
 
     #[test]
     fn rejected_brain_files_change_nothing() {
-        let flb6 = trained_engine().save_brain_bytes();
-        let flb4 = as_flb4(&flb6);
+        let file = trained_engine().save_brain_bytes();
 
         let mut live = FluxKeyEngine::new();
         live.learn_word_explicit("Keepme");
         type_word(&mut live, "hello");
-        live.commit_word(false, false, 500);
+        live.commit_word(500);
         let before = state(&live);
 
-        for file in [&flb6, &flb4] {
-            for len in 0..file.len() {
-                assert!(live.load_brain_bytes(&file[..len]).is_err(), "accepted {len} of {} bytes", file.len());
-            }
+        for len in 0..file.len() {
+            assert!(live.load_brain_bytes(&file[..len]).is_err(), "accepted {len} of {} bytes", file.len());
         }
-        // Any single flipped bit is caught, including in the version digit, where it would otherwise
-        // turn the file into an unchecksummed older format.
+        // Any single flipped bit is caught.
         let mut rng = Rng(1);
         let header_bits = 0..32;
-        let random_bits: Vec<usize> = (0..1500).map(|_| rng.below(flb6.len() * 8)).collect();
+        let random_bits: Vec<usize> = (0..1500).map(|_| rng.below(file.len() * 8)).collect();
         for bit in header_bits.chain(random_bits) {
-            let mut bad = flb6.clone();
+            let mut bad = file.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
             assert!(live.load_brain_bytes(&bad).is_err(), "accepted flipped bit {bit}");
         }
@@ -1042,24 +984,18 @@ mod reliability_tests {
 
     #[test]
     fn corrupt_brain_contents_never_panic_or_leak_into_a_live_engine() {
-        let flb6 = trained_engine().save_brain_bytes();
-        let flb4 = as_flb4(&flb6);
+        let file = trained_engine().save_brain_bytes();
         let mut rng = Rng(2);
         let mut live = FluxKeyEngine::new();
         let mut before = state(&live);
         let (mut accepted, mut rejected) = (0, 0);
-        for round in 0..600 {
+        for _ in 0..600 {
             // With a recomputed checksum the damage reaches the section parser.
-            let bad = if round % 2 == 0 {
-                corrupt(&mut rng, &flb4)
-            } else {
-                let mut b = corrupt(&mut rng, &flb6);
-                if b.len() >= 8 {
-                    b[..4].copy_from_slice(b"FLB6");
-                    resign(&mut b);
-                }
-                b
-            };
+            let mut bad = corrupt(&mut rng, &file);
+            if bad.len() >= 8 {
+                bad[..4].copy_from_slice(&file[..4]);
+                resign(&mut bad);
+            }
             if live.load_brain_bytes(&bad).is_err() {
                 rejected += 1;
                 continue;
@@ -1068,7 +1004,7 @@ mod reliability_tests {
             assert_spatial_is_finite(&live);
             if accepted % 10 == 0 {
                 type_word(&mut live, "wrold");
-                assert!(!live.commit_word(false, false, 1000).committed.is_empty());
+                assert!(!live.commit_word(1000).committed.is_empty());
                 live.reset_sentence();
                 let saved = live.save_brain_bytes();
                 FluxKeyEngine::new().load_brain_bytes(&saved).expect("re-saved brain must load");
@@ -1120,7 +1056,7 @@ mod reliability_tests {
         assert!(!e.has_active_word());
         assert_spatial_is_finite(&e);
         type_word(&mut e, "hello");
-        assert_eq!(e.commit_word(false, false, 500).committed, "hello");
+        assert_eq!(e.commit_word(500).committed, "hello");
     }
 
     #[test]
@@ -1140,7 +1076,7 @@ mod reliability_tests {
                 match rng.below(26) {
                     0..=5 => type_word(&mut e, rng.pick(WORDS)),
                     6..=9 => {
-                        e.commit_word(rng.below(2) == 0, rng.below(8) == 0, t);
+                        e.commit_word(t);
                     }
                     10 => {
                         let (x, y) = (rng.unit() * 1.4 - 0.2, rng.pick(ODD));
@@ -1150,7 +1086,8 @@ mod reliability_tests {
                     }
                     11 => {
                         let (x, y) = (rng.unit() * 1.4 - 0.2, rng.unit() * 1.4 - 0.2);
-                        e.push_tap(TapPoint::simple(x, y, t));
+                        let case = rng.pick(&[LetterCase::Lower, LetterCase::Auto, LetterCase::Shift]);
+                        e.push_letter(TapPoint::simple(x, y, t), case);
                     }
                     12 => drop(e.pop_tap()),
                     13 => drop(e.push_apostrophe()),
@@ -1159,8 +1096,12 @@ mod reliability_tests {
                     16 => e.on_word_deleted_matching(text),
                     17 => e.on_word_restored(text),
                     18 => {
-                        let words: Vec<String> = (0..rng.below(40)).map(|_| rng.pick(TEXT).to_string()).collect();
-                        e.seed_prefix(text, &words, t);
+                        let before: String = (0..rng.below(40)).map(|_| rng.pick(TEXT)).collect();
+                        if rng.below(2) == 0 {
+                            e.seed_prefix(text, &before, t);
+                        } else {
+                            e.on_char_deleted(&format!("{before}{text}"));
+                        }
                     }
                     19 => {
                         e.learn_word_explicit(text);
@@ -1194,7 +1135,7 @@ mod reliability_tests {
             e.recover_after_panic();
             e.set_incognito(false);
             type_word(&mut e, "hello");
-            assert!(!e.commit_word(false, false, now).committed.is_empty());
+            assert!(!e.commit_word(now).committed.is_empty());
         }
     }
 
@@ -1289,7 +1230,7 @@ mod reliability_tests {
                     e.set_lexicon(l);
                     for w in ["the", "wrold", "its"] {
                         type_word(&mut e, w);
-                        e.commit_word(false, false, 1000);
+                        e.commit_word(1000);
                     }
                 }
             }
@@ -1458,9 +1399,9 @@ mod learning_tests {
         for i in 1..5 {
             e.reset_sentence();
             tap(&mut e, "work", -0.03, i * 1000); // well towards `q`, still on `w`
-            assert_eq!(e.commit_word(false, false, i * 1000 + 400).committed, "work");
+            assert_eq!(e.commit_word(i * 1000 + 400).committed, "work");
             tap(&mut e, "qork", 0.0, i * 1000 + 500);
-            assert_eq!(e.commit_word(false, false, i * 1000 + 900).committed, "Qork");
+            assert_eq!(e.commit_word(i * 1000 + 900).committed, "Qork");
         }
     }
 
@@ -1479,7 +1420,7 @@ mod learning_tests {
             };
             e.push_tap(TapPoint::simple(g.x + dx, g.y, 1000 + i as u64 * 70));
         }
-        let act = e.commit_word(false, false, 2000);
+        let act = e.commit_word(2000);
         assert_eq!((act.raw_literal.as_str(), act.committed.as_str()), ("kivectl", "kubectl"));
     }
 
@@ -1490,12 +1431,12 @@ mod learning_tests {
         };
         let mut e = FluxKeyEngine::new();
         tap(&mut e, "good", 0.0, 100);
-        e.commit_word(false, false, 500);
+        e.commit_word(500);
         e.reset_sentence();
         tap(&mut e, "inthe", 0.0, 1000);
-        assert_eq!(e.commit_word(false, false, 1500).committed, "in the");
+        assert_eq!(e.commit_word(1500).committed, "in the");
         tap(&mut e, "world", 0.0, 2000);
-        e.commit_word(false, false, 2500);
+        e.commit_word(2500);
         e.reset_sentence();
         assert!(has(&e, "in", "the") && has(&e, "the", "world"));
         assert!(!has(&e, "good", "in"), "never follows across a sentence end");
@@ -1510,24 +1451,53 @@ mod learning_tests {
         };
         let mut e = FluxKeyEngine::new();
         tap(&mut e, "qork", 0.0, 100);
-        assert_eq!(e.commit_word(false, false, 500).committed, "work");
+        assert_eq!(e.commit_word(500).committed, "work");
         e.on_word_deleted();
         e.flush_pending_observation();
         assert_eq!((samples(&e, 'w'), samples(&e, 'o')), (0, 0), "deleted");
 
         tap(&mut e, "qork", 0.0, 1000);
-        e.commit_word(false, false, 1500);
+        e.commit_word(1500);
         e.revert_and_learn_last().unwrap();
         e.flush_pending_observation();
         assert_eq!((samples(&e, 'w'), samples(&e, 'q')), (0, 1), "reverted to the literal keys");
 
         tap(&mut e, "good", 0.0, 2000);
-        e.commit_word(false, false, 2500);
+        e.commit_word(2500);
         e.on_word_deleted();
         e.on_word_restored("good");
         e.flush_pending_observation();
         assert_eq!(samples(&e, 'g'), 1, "restored");
         assert!(e.brain.session_cache.contains_key("good"));
+    }
+
+    /// Somebody who types precisely at a desk must not be held to that while walking.
+    #[test]
+    fn keys_widen_quickly_when_typing_gets_sloppy() {
+        let mut sp = SpatialModel::default();
+        let layout = default_qwerty_layout();
+        let word = "typing";
+        let type_scattered = |sp: &mut SpatialModel, reach: f32, words: usize| {
+            for n in 0..words {
+                let taps: Vec<TapPoint> = word.chars().enumerate().map(|(i, c)| {
+                    let g = layout[letter_idx(c).unwrap()];
+                    let sign = |bit: usize| if ((n + i) >> bit) & 1 == 0 { reach } else { -reach };
+                    TapPoint::simple(g.x + sign(0) * g.w, g.y + sign(1) * g.h, 0)
+                }).collect();
+                sp.adapt_accepted_word(&taps, word);
+            }
+        };
+        let miss = |sp: &SpatialModel| {
+            let (g, k) = (layout[letter_idx('p').unwrap()], letter_idx('p').unwrap());
+            sp.key_log_prob(TapPoint::simple(g.x - 0.6 * g.w, g.y, 0), k)
+        };
+        type_scattered(&mut sp, 0.12, 200);
+        let careful = miss(&sp);
+        type_scattered(&mut sp, 0.4, 5);
+        let sloppy = miss(&sp);
+        assert!(sloppy > 0.5 * careful, "{careful} then {sloppy}");
+        type_scattered(&mut sp, 0.12, 200);
+        assert!((miss(&sp) - careful).abs() < 0.2 * careful.abs(), "careful again");
     }
 
     /// Learning a perfectly ordinary thumb must leave the balance between spatial evidence and the
@@ -1593,7 +1563,7 @@ mod literal_tests {
         let context: Vec<String> = context.iter().map(|w| w.to_string()).collect();
         e.set_context_words(&context);
         tap_word(e, keys, dx, dy);
-        let committed = e.commit_word(false, false, 5_000).committed;
+        let committed = e.commit_word(5_000).committed;
         e.brain = Default::default();
         committed
     }
@@ -1697,6 +1667,651 @@ mod literal_tests {
     }
 
     #[test]
+    fn contractions_do_not_interrupt_a_phrase() {
+        let mut e = shipped_engine();
+        for (before, keys, want) in [
+            ("your", "id", "id"),
+            ("the", "shell", "shell"),
+            ("i", "wed", "wed"),
+            ("has", "its", "its"),
+            ("was", "ill", "ill"),
+            ("he", "lets", "lets"),
+            ("her", "id", "I'd"),
+            ("because", "its", "it's"),
+            ("then", "ill", "I'll"),
+            ("was", "im", "I'm"),
+        ] {
+            assert_eq!(typed(&mut e, &[before], keys, 0.0, 0.0), want, "{before}");
+        }
+    }
+
+    /// Types a sentence without its apostrophes. A comma ends a word and is typed itself.
+    fn type_sentence(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        let mut out: Vec<String> = Vec::new();
+        for (i, word) in text.split(' ').enumerate() {
+            tap_word(e, word, 0.0, 0.0);
+            let act = e.commit_word(5_000 * (i as u64 + 1));
+            if let Some(retro) = act.retroactive {
+                *out.last_mut().unwrap() = retro.new_word;
+            }
+            out.push(act.committed);
+            if word.ends_with(',') {
+                e.note_text_before(",");
+                out.last_mut().unwrap().push(',');
+            }
+        }
+        out.join(" ")
+    }
+
+    #[test]
+    fn a_clause_can_start_after_a_verb() {
+        let mut e = shipped_engine();
+        e.set_incognito(true);
+        for text in [
+            "if he was I'd know",
+            "I don't know what it was I'd have to ask",
+            "if that is what they have I'll take it",
+            "as busy as I've been I'll be there",
+            "no matter how late you were I'd wait",
+            "that is all they had I'll look elsewhere",
+            "if I were you I'd go",
+            "I wish it was it's not though",
+            "as good as it has been I'd rather leave",
+            "if you have I'll be happy",
+            "yes we were it's fine",
+            "yes she was it's sad",
+            "if they had we'd know",
+            "if that is what you have it's not enough",
+            // Only the comma tells these from the ones below.
+            "whatever it was, I'll deal with it",
+            "I told you I was, I'll prove it",
+            "I said I have, it's in the car",
+            "if that is your plan, I'll help",
+            // The plain word fits after the verb.
+            "she was ill last week",
+            "he has been ill for months",
+            "being ill is no fun",
+            "the dog has its own bed",
+            "the city had its first snow",
+            "she has been well looked after",
+        ] {
+            assert_eq!(type_sentence(&mut e, text).to_lowercase(), text.to_lowercase());
+        }
+    }
+
+    /// Someone who has just written a few of them is not stuck with contractions.
+    #[test]
+    fn recent_contractions_do_not_change_the_phrase_after_a_verb() {
+        let mut e = shipped_engine();
+        for text in [
+            "if you have I'll be happy",
+            "whatever it was, I'll deal with it",
+            "yes we were, it's fine",
+            "yes we have, it's fine",
+            "she was ill last week",
+            "the dog has its own bed",
+        ] {
+            assert_eq!(type_sentence(&mut e, text).to_lowercase(), text.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn the_text_before_the_cursor_tells_whether_a_clause_starts() {
+        let mut e = shipped_engine();
+        for (before, want) in [
+            ("he was ", "ill"),
+            ("he was, ", "I'll"),
+            ("he was (", "I'll"),
+            ("he was 12 ", "I'll"),
+            ("he was\n", "I'll"),
+            ("he was \u{1F600} ", "I'll"),
+        ] {
+            e.set_context_text(before);
+            tap_word(&mut e, "ill", 0.0, 0.0);
+            assert_eq!(e.commit_word(5_000).committed, want, "{before:?}");
+        }
+    }
+
+    /// Types `text` with shift for its capitals, the first letter with `first`. Returns what is on the screen.
+    fn type_cased(e: &mut FluxKeyEngine, text: &str, first: LetterCase) -> String {
+        let layout = default_qwerty_layout();
+        let mut shown = String::new();
+        for (i, c) in text.chars().enumerate() {
+            let Some(k) = letter_idx(c) else {
+                shown = e.push_apostrophe().0;
+                continue;
+            };
+            let case = match i {
+                0 => first,
+                _ if c.is_uppercase() => LetterCase::Shift,
+                _ => LetterCase::Lower,
+            };
+            shown = e.push_letter(TapPoint::simple(layout[k].x, layout[k].y, (i as u64 + 1) * 160), case).0;
+        }
+        shown
+    }
+
+    /// Types `text` as the last word of a sentence with shift for its capitals.
+    fn use_cased(e: &mut FluxKeyEngine, text: &str) -> CommitAction {
+        e.reset_sentence();
+        e.set_context_words(&["see".to_string(), "the".to_string()]);
+        let first = if text.starts_with(char::is_uppercase) { LetterCase::Shift } else { LetterCase::Lower };
+        assert_eq!(type_cased(e, text, first), text);
+        let act = e.commit_word(5_000);
+        e.reset_sentence();
+        act
+    }
+
+    /// Types `text`, whose first capital comes from the keyboard, as the first word of a sentence.
+    fn use_at_start(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        assert_eq!(type_cased(e, text, LetterCase::Auto), text);
+        let committed = e.commit_word(5_000).committed;
+        e.reset_sentence();
+        committed
+    }
+
+    const BRANDS: &[&str] = &[
+        "iPhone", "McDonald", "PDFs", "eBay", "macOS", "iPad", "YouTube", "LinkedIn", "JavaScript", "kWh", "pH", "LaTeX",
+        "O'Brien", "PayPal", "IDs", "mRNA",
+    ];
+
+    #[test]
+    fn a_word_with_inner_capitals_is_kept_and_learned() {
+        for &word in BRANDS {
+            let mut e = shipped_engine();
+            let act = use_cased(&mut e, word);
+            assert_eq!((act.committed.as_str(), act.was_autocorrected), (word, false));
+            let mut e2 = shipped_engine();
+            e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+            let lower: String = word.to_lowercase().replace('\'', "");
+            assert_eq!(use_cased(&mut e2, &lower).committed, word);
+            let title = format!("{}{}", lower[..1].to_uppercase(), &lower[1..]);
+            assert_eq!(use_at_start(&mut e2, &title), word);
+            assert_eq!(use_cased(&mut e2, &lower.to_uppercase()).committed.replace('\'', ""), lower.to_uppercase());
+        }
+        // Also when the letters look like a typo of something else.
+        for word in ["teH", "wrLd", "inThe", "dOnt", "hEllo", "WoRk", "TEh", "jUst"] {
+            assert_eq!(use_cased(&mut shipped_engine(), word).committed, word);
+        }
+    }
+
+    #[test]
+    fn capitals_that_are_not_inside_the_word_do_not_stop_corrections() {
+        let mut e = shipped_engine();
+        for (typed, want) in [("Teh", "The"), ("TEH", "THE"), ("WROLD", "WORLD"), ("DONT", "DON'T"), ("Iphone", "iPhone"), ("I", "I")] {
+            assert_eq!(use_cased(&mut e, typed).committed, want);
+        }
+        for (typed, want) in [("Teh", "The"), ("Dont", "Don't"), ("Github", "GitHub"), ("Macos", "macOS")] {
+            assert_eq!(use_at_start(&mut e, typed), want);
+        }
+        assert!(e.brain.learned_words.is_empty(), "{:?}", e.brain.learned_words);
+    }
+
+    /// Typing `iPhone` at a sentence start gives `IPhone` unless one turns shift off first.
+    #[test]
+    fn automatic_capital_in_front_of_inner_capitals() {
+        let mut e = shipped_engine();
+        assert_eq!(use_at_start(&mut e, "IPhone"), "iPhone");
+        assert_eq!(use_at_start(&mut e, "McDonald"), "McDonald");
+        assert_eq!(use_at_start(&mut e, "EBay"), "EBay", "not known yet");
+        assert_eq!(use_cased(&mut e, "eBay").committed, "eBay");
+        assert_eq!(use_at_start(&mut e, "EBay"), "eBay");
+        assert_eq!(use_cased(&mut e, "ebay").committed, "eBay");
+        assert_eq!(use_cased(&mut e, "EBay").committed, "EBay", "on purpose");
+    }
+
+    #[test]
+    fn a_joke_does_not_change_an_ordinary_word() {
+        let mut e = shipped_engine();
+        use_cased(&mut e, "sUrE");
+        assert_eq!(use_cased(&mut e, "sure").committed, "sure");
+        use_cased(&mut e, "sUrE");
+        assert_eq!(use_cased(&mut e, "sure").committed, "sure");
+        // Twice in a row is a habit, and Swipe Up ends it.
+        use_cased(&mut e, "sUrE");
+        use_cased(&mut e, "sUrE");
+        e.set_context_words(&["not".to_string()]);
+        type_cased(&mut e, "sure", LetterCase::Lower);
+        assert_eq!(e.commit_word(5_000).committed, "sUrE");
+        assert_eq!(e.revert_and_learn_last().unwrap().1, "sure");
+        assert_eq!(use_cased(&mut e, "sure").committed, "sure");
+        // A listed misspelling stays one.
+        use_cased(&mut e, "tEh");
+        assert_eq!(use_cased(&mut e, "teh").committed, "the");
+    }
+
+    #[test]
+    fn case_follows_backspace_reentry_and_apostrophes() {
+        let mut e = shipped_engine();
+        type_cased(&mut e, "iPh", LetterCase::Lower);
+        assert_eq!(e.pop_tap().0, "iP");
+        assert_eq!(e.pop_tap().0, "i");
+        assert_eq!(type_cased(&mut e, "phone", LetterCase::Lower), "iphone");
+        e.clear_current_word();
+
+        type_cased(&mut e, "O'Br", LetterCase::Shift);
+        assert_eq!(e.pop_tap().0, "O'B");
+        assert_eq!(e.pop_tap().0, "O'");
+        assert_eq!(e.pop_tap().0, "O");
+        e.push_apostrophe();
+        assert_eq!(type_cased(&mut e, "Brien", LetterCase::Shift), "O'Brien");
+        assert_eq!(e.commit_word(5_000).committed, "O'Brien");
+
+        // `PDF ` is in the text; the user goes back and adds an s.
+        e.seed_prefix("PDF", "two ", 6_000);
+        assert_eq!(type_cased(&mut e, "s", LetterCase::Lower), "PDFs");
+        assert_eq!(e.commit_word(7_000).committed, "PDFs");
+        e.reset_sentence();
+        assert!(e.brain.learned_words.get("pdfs").is_none(), "no shift was used, so once is not enough");
+
+        // A new lexicon that arrives mid-word keeps the case.
+        type_cased(&mut e, "McDon", LetterCase::Shift);
+        e.set_lexicon(crate::lexicon::Lexicon::built_in_minimal());
+        assert_eq!(type_cased(&mut e, "ald", LetterCase::Lower), "McDonald");
+    }
+
+    #[test]
+    fn swipes_and_later_words_leave_inner_capitals_alone() {
+        // Swipe Down still offers the correction, and Swipe Up goes back and teaches.
+        let mut e = shipped_engine();
+        e.set_context_words(&["see".to_string(), "the".to_string()]);
+        type_cased(&mut e, "wOrlf", LetterCase::Lower);
+        let act = e.commit_word(5_000);
+        assert_eq!(act.committed, "wOrlf");
+        assert!(act.candidates.iter().any(|c| c.word == "world"), "{:?}", act.candidates);
+        let (old, next) = e.cycle_next_candidate().unwrap();
+        assert_eq!(old, "wOrlf");
+        assert_eq!(next, act.candidates[1].word);
+        assert_eq!(e.revert_and_learn_last().unwrap().1, "wOrlf");
+        assert_eq!(use_cased(&mut e, "worlf").committed, "wOrlf");
+
+        // An autocorrected word goes back to the case it was typed in.
+        for (typed, corrected) in [("Qork", "Work"), ("QORK", "WORK")] {
+            let mut e = shipped_engine();
+            type_cased(&mut e, typed, LetterCase::Shift);
+            assert_eq!(e.commit_word(5_000).committed, corrected);
+            assert_eq!(e.revert_and_learn_last().unwrap().1, typed);
+        }
+
+        // Deleted, brought back, and never touched by a retroactive edit or a merge.
+        let mut e = shipped_engine();
+        use_cased(&mut e, "McDonald");
+        e.set_context_words(&[]);
+        for word in ["i", "want", "tOo"] {
+            type_cased(&mut e, word, LetterCase::Lower);
+            e.commit_word(5_000);
+        }
+        e.on_word_deleted_matching("tOo");
+        e.on_word_restored("tOo");
+        type_cased(&mut e, "go", LetterCase::Lower);
+        assert!(e.commit_word(6_000).retroactive.is_none());
+        e.reset_sentence();
+        for word in ["key", "bOard"] {
+            type_cased(&mut e, word, LetterCase::Lower);
+            assert_eq!(e.commit_word(7_000).committed, word);
+        }
+    }
+
+    #[test]
+    fn private_fields_keep_the_case_but_learn_nothing() {
+        let mut e = shipped_engine();
+        e.set_incognito(true);
+        for _ in 0..3 {
+            assert_eq!(use_cased(&mut e, "McDonald").committed, "McDonald");
+        }
+        e.set_incognito(false);
+        assert!(e.brain.learned_words.is_empty() && e.brain.unknown_words.is_empty());
+        assert_eq!(use_cased(&mut e, "mcdonald").committed, "mcdonald");
+    }
+
+    /// Types `keys` as the last word of a sentence.
+    fn use_word(e: &mut FluxKeyEngine, before: &[&str], keys: &str) -> String {
+        e.reset_sentence();
+        e.set_context_words(&before.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        tap_word(e, keys, 0.0, 0.0);
+        let committed = e.commit_word(5_000).committed;
+        e.reset_sentence();
+        committed
+    }
+
+    #[test]
+    fn unknown_words_become_the_users_own_on_the_second_use() {
+        let mut e = shipped_engine();
+        let learned = |e: &FluxKeyEngine, w: &str| e.brain.learned_words.get(w).map(|lw| (lw.canonical.clone(), lw.pinned));
+
+        assert_eq!(use_word(&mut e, &["say", "hi", "to"], "kubectl"), "kubectl");
+        assert_eq!(learned(&e, "kubectl"), None, "once may be a slip");
+        let file = e.save_brain_bytes();
+        e.load_brain_bytes(&file).unwrap();
+        use_word(&mut e, &["say", "hi", "to"], "kubectl");
+        assert_eq!(learned(&e, "kubectl"), Some(("kubectl".into(), false)));
+
+        // Now it is found from sloppy taps too, but forgetting it starts over.
+        e.set_context_words(&["ask".to_string()]);
+        tap_word(&mut e, "kubectl", 0.45, 0.0);
+        assert_eq!(e.commit_word(9_000).committed, "kubectl");
+        e.reset_sentence();
+        assert!(e.forget_word_explicit("kubectl"));
+        use_word(&mut e, &["ask"], "kubectl");
+        assert_eq!(learned(&e, "kubectl"), None);
+
+        // Deleted words and private words never get there.
+        for _ in 0..4 {
+            tap_word(&mut e, "qzzzkx", 0.0, 0.0);
+            e.commit_word(5_000);
+            e.on_word_deleted();
+        }
+        e.set_incognito(true);
+        let before = (e.brain.learned_words.len(), e.brain.unknown_words.clone());
+        for _ in 0..4 {
+            use_word(&mut e, &["ask"], "xqvzk");
+        }
+        e.set_incognito(false);
+        assert_eq!((e.brain.learned_words.len(), e.brain.unknown_words.clone()), before);
+        assert_eq!(learned(&e, "qzzzkx"), None);
+    }
+
+    #[test]
+    fn a_learned_words_capital_does_not_come_from_the_sentence_start() {
+        let mut e = shipped_engine();
+        let mut keep = |before: &[&str], word: &str, cap: bool| {
+            e.reset_sentence();
+            e.set_context_words(&before.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+            let first = if cap { LetterCase::Shift } else { LetterCase::Lower };
+            type_cased(&mut e, word, first);
+            e.commit_word(5_000);
+            e.reset_sentence();
+            e.brain.learned_words.get(word).map(|lw| lw.canonical.clone())
+        };
+        keep(&[], "kubectl", true);
+        assert_eq!(keep(&[], "kubectl", true).as_deref(), Some("kubectl"));
+        keep(&["with"], "oisin", true);
+        assert_eq!(keep(&[], "oisin", true).as_deref(), Some("Oisin"));
+    }
+
+    fn casing(e: &FluxKeyEngine, key: &str) -> Option<String> {
+        e.brain.learned_words.get(key).map(|lw| lw.canonical.clone())
+    }
+
+    #[test]
+    fn capitals_the_keyboard_added_are_not_learned() {
+        let mut e = shipped_engine();
+        // `Ok. ` in front, or a field that capitalizes every word.
+        for _ in 0..2 {
+            e.reset_sentence();
+            e.set_context_text("Ok. ");
+            type_cased(&mut e, "Grafana", LetterCase::Auto);
+            assert_eq!(e.commit_word(5_000).committed, "Grafana");
+            e.reset_sentence();
+        }
+        assert_eq!(casing(&e, "grafana").as_deref(), Some("grafana"));
+        assert_eq!(use_cased(&mut e, "grafana").committed, "grafana");
+        // A field of capitals, where the user turned shift off for the last letters.
+        for keys in ["TADHG", "KUBectl"] {
+            for _ in 0..2 {
+                e.set_context_text("MEET ");
+                for (i, c) in keys.chars().enumerate() {
+                    let case = if c.is_uppercase() { LetterCase::Auto } else { LetterCase::Lower };
+                    let at = default_qwerty_layout()[letter_idx(c).unwrap()];
+                    e.push_letter(TapPoint::simple(at.x, at.y, i as u64 * 160), case);
+                }
+                assert_eq!(e.commit_word(5_000).committed, keys);
+                e.reset_sentence();
+            }
+            assert_eq!(casing(&e, &keys.to_lowercase()), Some(keys.to_lowercase()));
+        }
+    }
+
+    #[test]
+    fn a_word_in_capitals_does_not_say_how_it_is_written() {
+        let mut e = shipped_engine();
+        for _ in 0..2 {
+            assert_eq!(use_cased(&mut e, "TADHG").committed, "TADHG");
+        }
+        assert_eq!(casing(&e, "tadhg").as_deref(), Some("tadhg"));
+        assert_eq!(use_cased(&mut e, "Tadhg").committed, "Tadhg");
+        assert_eq!(use_cased(&mut e, "Tadhg").committed, "Tadhg");
+        assert_eq!(use_cased(&mut e, "tadhg").committed, "Tadhg", "learned from the later uses");
+        assert_eq!(use_cased(&mut e, "TADHG").committed, "TADHG");
+        assert_eq!(use_cased(&mut e, "tadhg").committed, "Tadhg");
+    }
+
+    #[test]
+    fn a_wrongly_learned_casing_heals() {
+        // Caps lock was turned off too late.
+        let mut e = shipped_engine();
+        use_cased(&mut e, "KUBErnetes");
+        assert_eq!(use_cased(&mut e, "kubernetes").committed, "KUBErnetes");
+        assert_eq!(use_cased(&mut e, "Kubernetes").committed, "Kubernetes");
+        assert_eq!(use_cased(&mut e, "kubernetes").committed, "KUBErnetes", "once may be a slip as well");
+        assert_eq!(use_cased(&mut e, "Kubernetes").committed, "Kubernetes");
+        assert_eq!(use_cased(&mut e, "kubernetes").committed, "Kubernetes");
+
+        // Deleting the word and typing it again rejects the casing at once, also after an automatic capital.
+        for (first, shown) in [(LetterCase::Lower, "sure"), (LetterCase::Auto, "Sure")] {
+            let mut e = shipped_engine();
+            use_cased(&mut e, "suRe");
+            use_cased(&mut e, "suRe");
+            for (backspace, want) in [(false, "suRe"), (true, shown)] {
+                e.set_context_text("");
+                type_cased(&mut e, shown, first);
+                assert_eq!(e.commit_word(5_000).committed, want);
+                if backspace {
+                    break;
+                }
+                e.on_word_deleted_matching("suRe");
+            }
+            e.reset_sentence();
+            assert_eq!(use_cased(&mut e, "sure").committed, "sure");
+        }
+
+        // A common word does not become a name on the way.
+        let mut e = shipped_engine();
+        use_cased(&mut e, "suRe");
+        use_cased(&mut e, "suRe");
+        assert_eq!(use_cased(&mut e, "Sure").committed, "Sure");
+        assert_eq!(use_cased(&mut e, "sure").committed, "sure");
+
+        // What the user taught, and what the lexicon knows, is no guess.
+        let mut e = shipped_engine();
+        e.learn_word_explicit("kubeCTL");
+        for word in ["Kubectl", "Kubectl", "Kubectl"] {
+            assert_eq!(use_cased(&mut e, word).committed, "kubeCTL");
+        }
+        for word in ["iPhone", "Iphone", "Iphone", "Iphone"] {
+            assert_eq!(use_cased(&mut e, word).committed, "iPhone");
+        }
+    }
+
+    /// An engine that has learned `Tadhg` from three uses.
+    fn knows_tadhg() -> FluxKeyEngine {
+        let mut e = shipped_engine();
+        for _ in 0..3 {
+            use_cased(&mut e, "Tadhg");
+        }
+        assert_eq!(uses(&e, "tadhg"), 3);
+        e
+    }
+
+    fn uses(e: &FluxKeyEngine, key: &str) -> u32 {
+        e.brain.learned_words.get(key).map_or(0, |lw| lw.count)
+    }
+
+    #[test]
+    fn a_name_that_stays_in_the_text_is_not_doubted() {
+        let start = |e: &mut FluxKeyEngine| {
+            e.reset_sentence();
+            e.set_context_text("");
+            tap_word(e, "tadhg", 0.0, 0.0);
+            assert_eq!(e.commit_word(5_000).committed, "Tadhg");
+        };
+        let go_on = |e: &mut FluxKeyEngine, words: &[&str]| {
+            for word in words {
+                tap_word(e, word, 0.0, 0.0);
+                e.commit_word(6_000);
+            }
+            e.reset_sentence();
+        };
+        // The space is replaced by a comma.
+        let mut e = knows_tadhg();
+        for n in 1..=3 {
+            start(&mut e);
+            e.on_char_deleted("Tadhg");
+            e.note_text_before(",");
+            go_on(&mut e, &["are", "you", "there"]);
+            assert_eq!(uses(&e, "tadhg"), 3 + n, "it counts as a use");
+        }
+        // A number after it is deleted, with a swipe or with backspace.
+        for n in 1..=3 {
+            start(&mut e);
+            if n == 1 {
+                e.on_char_deleted("Tadhg 1");
+                e.on_char_deleted("Tadhg ");
+            } else {
+                e.on_word_deleted_matching("12");
+            }
+            go_on(&mut e, &["called", "me"]);
+            assert_eq!(uses(&e, "tadhg"), 6 + n);
+        }
+        // The cursor goes to another line, or to a new field.
+        for before in ["Tadhg \nsee you soon ", ""] {
+            start(&mut e);
+            e.discard_pending_observation();
+            e.set_context_text(before);
+            go_on(&mut e, &["maybe", "later"]);
+            assert_eq!(uses(&e, "tadhg"), 9);
+        }
+        start(&mut e);
+        e.on_word_deleted_matching("Tadhg");
+        e.reset_sentence();
+        go_on(&mut e, &["maybe", "later"]);
+        assert_eq!(uses(&e, "tadhg"), 9);
+        // The sentence is started over, which says nothing about the name.
+        e.set_context_text("");
+        for word in ["ask", "tadhg"] {
+            tap_word(&mut e, word, 0.0, 0.0);
+            e.commit_word(5_000);
+        }
+        e.on_word_deleted_matching("Tadhg");
+        e.on_word_deleted_matching("ask");
+        go_on(&mut e, &["maybe", "later"]);
+        assert_eq!(uses(&e, "tadhg"), 9);
+        // The name gets an ending.
+        start(&mut e);
+        e.seed_prefix("Tadhg", "", 6_000);
+        e.push_apostrophe();
+        tap_word(&mut e, "s", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "Tadhg's");
+        e.reset_sentence();
+        assert_eq!(uses(&e, "tadhg"), 9);
+    }
+
+    #[test]
+    fn a_name_that_is_replaced_is_doubted() {
+        for before in ["", "Ok. ", "ask "] {
+            let mut e = knows_tadhg();
+            for backspace in [true, false] {
+                e.reset_sentence();
+                e.set_context_text(before);
+                tap_word(&mut e, "tadhg", 0.0, 0.0);
+                assert_eq!(e.commit_word(5_000).committed, "Tadhg");
+                if backspace {
+                    for left in ["Tadhg", "Tadh", "Ta", ""] {
+                        e.on_char_deleted(&format!("{before}{left}"));
+                    }
+                } else {
+                    e.on_word_deleted_matching("Tadhg");
+                }
+                tap_word(&mut e, "maybe", 0.0, 0.0);
+                e.commit_word(6_000);
+                e.reset_sentence();
+            }
+            assert_eq!(uses(&e, "tadhg"), 0, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_that_is_deleted_and_typed_again_is_insisted_on() {
+        for backspace in [true, false] {
+            let mut e = shipped_engine();
+            e.set_context_text("look ");
+            tap_word(&mut e, "inthe", 0.0, 0.0);
+            assert_eq!(e.commit_word(5_000).committed, "in the");
+            if backspace {
+                for left in ["look in the", "look in th", "look in ", "look i", "look "] {
+                    e.on_char_deleted(left);
+                }
+            } else {
+                e.on_word_deleted_matching("the");
+                e.on_word_deleted_matching("in");
+            }
+            tap_word(&mut e, "inthe", 0.0, 0.0);
+            e.commit_word(6_000);
+            assert!(e.brain.is_anti_corrected("inthe", "in the", None), "{backspace}");
+        }
+    }
+
+    /// `zofia` always gets replaced by `sofia`, so only the user can tell that it is a word.
+    #[test]
+    fn deleting_a_correction_and_typing_the_same_again_settles_it() {
+        let mut e = shipped_engine();
+        let context = ["i", "talked", "to"];
+        assert_eq!(use_word(&mut e, &context, "zofia"), "sofia");
+        let uses = |e: &FluxKeyEngine| e.brain.session_cache.get("sofia").map_or(0.0, |u| u.0).round();
+        assert_eq!(uses(&e), 1.0);
+        assert_eq!(use_word(&mut e, &context, "zofia"), "sofia");
+        assert_eq!(uses(&e), 1.0, "an unnoticed correction does not reinforce itself");
+
+        e.set_context_text("i talked to ");
+        tap_word(&mut e, "zofia", 0.0, 0.0);
+        assert_eq!(e.commit_word(5_000).committed, "sofia");
+        // Backspacing over the word instead of swiping it away.
+        for left in ["i talked to sofia", "i talked to sofi", "i talked to s", "i talked to "] {
+            e.on_char_deleted(left);
+        }
+        tap_word(&mut e, "zofia", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "zofia");
+        e.reset_sentence();
+        assert_eq!(use_word(&mut e, &context, "zofia"), "zofia", "learned");
+        assert_eq!(use_word(&mut e, &context, "sofia"), "sofia", "still a word");
+    }
+
+    #[test]
+    fn changing_the_word_changes_what_is_learned() {
+        let pick = |keys: &str, want: &str| {
+            let mut e = shipped_engine();
+            e.set_context_words(&["the".to_string()]);
+            tap_word(&mut e, keys, 0.0, 0.0);
+            e.commit_word(5_000);
+            for _ in 0..8 {
+                if e.cycle_next_candidate().is_some_and(|(_, now)| now.eq_ignore_ascii_case(want)) {
+                    e.reset_sentence();
+                    return e;
+                }
+            }
+            panic!("{keys}: {want} is not offered");
+        };
+        // An unknown literal swiped down to a real word, and the other way round.
+        assert!(pick("regex", "reyes").brain.session_cache.contains_key("reyes"));
+        let brain = pick("jsut", "jsut").brain;
+        assert!(!brain.session_cache.contains_key("jsut") && brain.learned_words.is_empty(), "a known misspelling");
+    }
+
+    #[test]
+    fn deleting_half_of_a_split_leaves_the_other_half_as_context() {
+        let mut e = shipped_engine();
+        e.set_context_words(&["look".to_string()]);
+        tap_word(&mut e, "inthe", 0.0, 0.0);
+        assert_eq!(e.commit_word(5_000).committed, "in the");
+        e.on_word_deleted_matching("the");
+        assert_eq!(e.decoder.preceding_words(0), (Some("in".to_string()), Some("look".to_string())));
+        e.on_word_deleted_matching("in");
+        assert_eq!(e.decoder.preceding_words(0).0.as_deref(), Some("look"));
+    }
+
+    #[test]
     fn possessive_its_follows_a_preposition() {
         let mut e = shipped_engine();
         for preposition in ["on", "of", "into", "under", "through", "around"] {
@@ -1722,7 +2337,7 @@ mod literal_tests {
         let mut e = shipped_engine();
         for word in ["thx", "demotivated", "hello", "teh", "sooo"] {
             let shown = tap_word(&mut e, word, 0.0, 0.0);
-            assert_eq!(e.commit_word(false, false, 5_000).committed, shown, "{word}");
+            assert_eq!(e.commit_word(5_000).committed, shown, "{word}");
             e.reset_sentence();
         }
     }

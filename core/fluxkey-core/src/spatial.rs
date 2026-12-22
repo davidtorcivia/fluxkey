@@ -67,7 +67,11 @@ const TYPICAL_SPREAD_Y: f32 = 0.3125;
 /// independent ones would. The factor belongs here and not in the variances. Those are learned from
 /// the user's taps, and a variance that starts out inflated shrinks to the real scatter within a few
 /// hundred words, which silently makes every fixed edit penalty two to three times cheaper.
-const EVIDENCE_TEMPERATURE: f32 = 2.56;
+pub(crate) const EVIDENCE_TEMPERATURE: f32 = 2.56;
+
+/// Weight of one tap in `SpatialModel::recent_scatter`, and the most that one tap counts.
+const SCATTER_RATE: f32 = 0.03;
+const MAX_SCATTER: f32 = 4.0;
 
 /// Quadratic core up to `m2 = 13`, linear Huber tail beyond.
 #[inline]
@@ -180,17 +184,18 @@ impl KeyGaussian {
     /// and physical clamping so a single awkward reach never corrupts learned calibration without
     /// starving legitimate variance adaptation!
     pub fn update_online(&mut self, obs_x: f32, obs_y: f32, base: KeyGeom) {
-        self.update_online_scaled(obs_x, obs_y, base, 1.0);
+        self.update_online_scaled(obs_x, obs_y, base, 1.0, 1.0);
     }
 
-    pub fn update_online_scaled(&mut self, obs_x: f32, obs_y: f32, base: KeyGeom, lr_scale: f32) {
+    /// `widen` is the factor by which the user currently types more sloppily than this key has learned.
+    fn update_online_scaled(&mut self, obs_x: f32, obs_y: f32, base: KeyGeom, lr_scale: f32, widen: f32) {
         let dist_x = (obs_x - base.x).abs();
         let dist_y = (obs_y - base.y).abs();
         if dist_x > base.w * 1.35 || dist_y > base.h * 1.15 {
             return;
         }
         // 2D chi-squared(2) 3-sigma outlier gate (`P(m2 > 9.0) ≈ 1.1%`).
-        if self.samples >= 6 && self.mahalanobis_sq(obs_x, obs_y) > 9.0 {
+        if self.samples >= 6 && self.mahalanobis_sq(obs_x, obs_y) > 9.0 * widen {
             return;
         }
 
@@ -388,6 +393,8 @@ pub struct SpatialModel {
     pub drift_left: KalmanGripDrift,
     pub drift_right: KalmanGripDrift,
     pub posture: PostureTracker,
+    /// Mean squared distance of recent taps from their keys, relative to the learned spread (1 = as usual).
+    recent_scatter: f32,
 }
 
 impl Default for SpatialModel {
@@ -417,7 +424,26 @@ impl SpatialModel {
             drift_left: KalmanGripDrift::default(),
             drift_right: KalmanGripDrift::default(),
             posture: PostureTracker::default(),
+            recent_scatter: 1.0,
         }
+    }
+
+    /// Sharp keys learned at a desk would turn sloppy taps on the move into confident mistakes, long before
+    /// each key has relearned its own spread.
+    #[inline]
+    fn recent_widening(&self) -> f32 {
+        self.recent_scatter.max(1.0)
+    }
+
+    /// The active posture's Gaussian for `key_idx`, as wide as recent typing calls for.
+    #[inline]
+    fn active_gaussian(&self, key_idx: usize) -> KeyGaussian {
+        let mut g = self.gaussians[self.posture.current as usize][key_idx];
+        let widen = self.recent_widening();
+        g.var_x *= widen;
+        g.var_y *= widen;
+        g.cov_xy *= widen;
+        g
     }
 
     /// Decay all session Kalman grip drifts after idle pauses before decoding a new word.
@@ -503,7 +529,7 @@ impl SpatialModel {
     #[inline]
     pub fn key_log_prob(&self, tap: TapPoint, key_idx: usize) -> f32 {
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
-        let g = &self.gaussians[self.posture.current as usize][key_idx];
+        let g = self.active_gaussian(key_idx);
         g.evidence_at(ax, ay, g.mean_x, g.mean_y, &self.typical_gaussian(key_idx))
     }
 
@@ -518,7 +544,7 @@ impl SpatialModel {
         prev_tap: Option<TapPoint>,
     ) -> f32 {
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
-        let g = &self.gaussians[self.posture.current as usize][key_idx];
+        let g = self.active_gaussian(key_idx);
         let mut ex = g.mean_x;
         let mut ey = g.mean_y;
 
@@ -554,12 +580,11 @@ impl SpatialModel {
     /// Nearest physical key to a tap (hand-drift-compensated, log-likelihood maximizing so
     /// high-variance keys cannot steal taps from low-variance neighbors), used for raw literal echo.
     pub fn nearest_char(&self, tap: TapPoint) -> char {
-        let p = self.posture.current as usize;
         let mut best_idx = 0usize;
         let mut best_ll = f32::NEG_INFINITY;
         for k in 0..26 {
             let (ax, ay) = self.adjusted_coords_for_key(tap, k);
-            let ll = self.gaussians[p][k].log_likelihood(ax, ay);
+            let ll = self.active_gaussian(k).log_likelihood(ax, ay);
             if ll > best_ll {
                 best_ll = ll;
                 best_idx = k;
@@ -644,7 +669,14 @@ impl SpatialModel {
         for (&tap, &k) in taps.iter().zip(letters.iter()) {
             let base = self.layout[k];
             let (dx, dy) = self.drift_for_key(k);
-            self.gaussians[p][k].update_online(tap.x - dx, tap.y - dy, base);
+            let (x, y) = (tap.x - dx, tap.y - dy);
+            let scatter = 0.5 * self.gaussians[p][k].mahalanobis_sq(x, y);
+            // Further out it is not scatter but another letter than the user typed.
+            if (x - base.x).abs() < base.w * 1.1 && (y - base.y).abs() < base.h * 0.9 {
+                self.recent_scatter += SCATTER_RATE * (scatter.min(MAX_SCATTER) - self.recent_scatter);
+            }
+            let widen = self.recent_widening();
+            self.gaussians[p][k].update_online_scaled(x, y, base, 1.0, widen);
         }
     }
 
@@ -660,7 +692,7 @@ impl SpatialModel {
         for (&tap, &k) in taps.iter().zip(letters.iter()) {
             let base = self.layout[k];
             // Single 2x-weighted step speeds up calibration while keeping `samples` accurate!
-            self.gaussians[p][k].update_online_scaled(tap.x, tap.y, base, 2.0);
+            self.gaussians[p][k].update_online_scaled(tap.x, tap.y, base, 2.0, 1.0);
             updated += 1;
         }
         updated

@@ -478,7 +478,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
 
     /** Whether this tap makes a double tap with the previous shift tap. */
     fun registerShiftTap(timeMs: Long): Boolean {
-        val isDouble = timeMs - lastShiftTapMs < 320L
+        val isDouble = lastShiftTapMs > 0L && timeMs - lastShiftTapMs < 320L
         lastShiftTapMs = if (isDouble) 0L else timeMs
         return isDouble
     }
@@ -494,6 +494,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
             }
         }
         lastLetterTapUpMs = timeMs
+        // Shift, letter, shift is two capitals in a row, not caps lock.
+        lastShiftTapMs = 0L
         kb.listener.onLetterTap(
             normX = ((x - layout.dockLeft) / layout.dockWidth).coerceIn(0f, 1f),
             normY = ((y - layout.letterGridTop) / layout.letterGridHeight).coerceIn(0f, 1f),

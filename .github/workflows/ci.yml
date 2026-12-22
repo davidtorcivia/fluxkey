@@ -25,7 +25,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       # Floors, not targets: raise them when accuracy improves. Depends on the corpus being used.
-      EVAL_GATES: --min-top1 90 --max-broken 3 --max-learning-loss 0.5
+      EVAL_GATES: --min-top1 90 --min-strict 97 --max-broken 3 --max-learning-loss 0.5
     defaults:
       run:
         working-directory: core
@@ -65,6 +65,17 @@ jobs:
             echo '### fluxkey-bench bench'
             echo '```'
             ./target/release/fluxkey-bench bench "$assets/lexicon.flx" "$assets/ngram.fln"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # These users are built in, so this runs without a corpus.
+      - name: Learning gate
+        run: |
+          {
+            echo '### fluxkey-bench eval --repeat, --personal'
+            echo '```'
+            ./target/release/fluxkey-bench eval --repeat --min-new-words 80 --max-learning-loss 2
+            ./target/release/fluxkey-bench eval --personal --min-personal-gain 30
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

@@ -15,7 +15,7 @@ use jni_sys::{
 };
 
 use fluxkey_core::brain::BrainSnapshot;
-use fluxkey_core::{CommitAction, FluxKeyEngine, KeyGeom, TapPoint};
+use fluxkey_core::{CommitAction, FluxKeyEngine, KeyGeom, LetterCase, TapPoint};
 
 struct EngineHandle {
     inner: Mutex<FluxKeyEngine>,
@@ -63,13 +63,13 @@ impl EngineHandle {
 
     /// Commit the current word and return the wire record. If the engine panics, the letters the user
     /// typed are committed unchanged rather than lost.
-    fn commit_word(&self, auto_cap: bool, force_upper: bool, now_ms: u64) -> String {
+    fn commit_word(&self, now_ms: u64) -> String {
         let mut literal = String::new();
         self.run(|eng| {
             literal = eng.decoder.raw_literal(&eng.spatial);
-            commit_wire(&eng.commit_word(auto_cap, force_upper, now_ms))
+            commit_wire(&eng.commit_word(now_ms))
         })
-        .unwrap_or_else(|| literal_commit_wire(&literal, auto_cap, force_upper))
+        .unwrap_or_else(|| literal_commit_wire(&literal))
     }
 }
 
@@ -480,15 +480,34 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSetContext
     text: jstring,
 ) {
     let s = from_jstring(env, text);
-    let words: Vec<String> = s
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'').to_string())
-        .filter(|w| !w.is_empty())
-        .collect();
-    with_engine(handle, (), |eng| eng.set_context_words(&words));
+    with_engine(handle, (), |eng| eng.set_context_text(&s));
 }
 
-/// Push a single tap and return `"raw\tpreview"` (zero JSON parsing overhead on every tap!).
+/// The user deleted a character before the cursor; `text` is what stands there now.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeOnCharDeleted(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    text: jstring,
+) {
+    let s = from_jstring(env, text);
+    with_engine(handle, (), |eng| eng.on_char_deleted(&s));
+}
+
+/// `text` now stands right before the cursor without having been committed as a word.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeNoteTextBefore(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    text: jstring,
+) {
+    let s = from_jstring(env, text);
+    with_engine(handle, (), |eng| eng.note_text_before(&s));
+}
+
+/// Push a single tap (`letter_case` is the ordinal of Kotlin's `LetterCase`) and return `"raw\tpreview"` (zero JSON parsing overhead on every tap!).
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushTap(
     env: *mut JNIEnv,
@@ -500,6 +519,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushTap(
     touch_major: jfloat,
     touch_minor: jfloat,
     orientation: jfloat,
+    letter_case: jint,
 ) -> jstring {
     let tap = TapPoint {
         x,
@@ -509,8 +529,13 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushTap(
         touch_minor,
         orientation,
     };
+    let case = match letter_case {
+        1 => LetterCase::Auto,
+        2 => LetterCase::Shift,
+        _ => LetterCase::Lower,
+    };
     let res = with_engine(handle, String::new(), |eng| {
-        let (raw, preview) = eng.push_tap(tap);
+        let (raw, preview) = eng.push_letter(tap, case);
         format!("{raw}\t{preview}")
     });
     to_jstring(env, &res)
@@ -637,17 +662,11 @@ fn commit_wire(act: &CommitAction) -> String {
 }
 
 /// Same record for a word committed exactly as typed, with no candidates.
-fn literal_commit_wire(literal: &str, auto_cap: bool, force_upper: bool) -> String {
+fn literal_commit_wire(literal: &str) -> String {
     if literal.is_empty() {
         return String::new();
     }
-    let mut committed = literal.to_string();
-    if force_upper {
-        committed.make_ascii_uppercase();
-    } else if auto_cap {
-        committed[..1].make_ascii_uppercase();
-    }
-    format!("{committed}\u{1F}{literal}\u{1F}0\u{1F}\u{1F}\u{1F}\u{1F}")
+    format!("{literal}\u{1F}{literal}\u{1F}0\u{1F}\u{1F}\u{1F}\u{1F}")
 }
 
 /// Commit word using zero-JSON flat `\x1F` (unit) / `\x1E` (record) wire format so Kotlin
@@ -659,18 +678,12 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCommitWord
     env: *mut JNIEnv,
     _cls: jclass,
     handle: jlong,
-    auto_cap: jboolean,
-    force_upper: jboolean,
     now_ms: jlong,
 ) -> jstring {
     if handle == 0 {
         return to_jstring(env, "");
     }
-    let wire = (*(handle as *const EngineHandle)).commit_word(
-        auto_cap != JNI_FALSE,
-        force_upper != JNI_FALSE,
-        now_ms.max(0) as u64,
-    );
+    let wire = (*(handle as *const EngineHandle)).commit_word(now_ms.max(0) as u64);
     to_jstring(env, &wire)
 }
 
@@ -740,6 +753,26 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeClearSnipp
     with_engine(handle, (), |eng| eng.clear_snippets());
 }
 
+/// All personal snippets as a JSON object, trigger to expansion.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSnippetsJson(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jstring {
+    let json = with_engine(handle, "{}".to_string(), |eng| {
+        let mut entries: Vec<String> = eng
+            .brain
+            .snippets
+            .iter()
+            .map(|(t, e)| format!("\"{}\":\"{}\"", escape_json(t), escape_json(e)))
+            .collect();
+        entries.sort_unstable();
+        format!("{{{}}}", entries.join(","))
+    });
+    to_jstring(env, &json)
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeExpandSnippet(
     env: *mut JNIEnv,
@@ -776,16 +809,8 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSeedPrefix
 ) {
     let p = from_jstring(env, prefix);
     let ctx_s = from_jstring(env, preceding_context);
-    let words: Vec<String> = ctx_s
-        .split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'')
-                .to_string()
-        })
-        .filter(|w| !w.is_empty())
-        .collect();
     with_engine(handle, (), |eng| {
-        eng.seed_prefix(&p, &words, now_ms.max(0) as u64)
+        eng.seed_prefix(&p, &ctx_s, now_ms.max(0) as u64)
     });
 }
 
@@ -1074,7 +1099,7 @@ mod tests {
         assert_eq!(h.run(|eng| eng.brain.learned_words.contains_key("zyxxy")), Some(true));
 
         type_word(&h, "teh");
-        assert_eq!(committed(&h.commit_word(false, false, 1000)), "the");
+        assert_eq!(committed(&h.commit_word(1000)), "the");
         // Still incognito: nothing typed after the recovery may be learned.
         h.run(|eng| eng.reset_sentence());
         assert_eq!(h.run(|eng| eng.brain.session_cache.len()), Some(0));
@@ -1092,7 +1117,7 @@ mod tests {
         assert_eq!(h.run(|eng| eng.has_active_word()), Some(false));
         assert!(!h.inner.is_poisoned());
         type_word(&h, "teh");
-        assert_eq!(committed(&h.commit_word(false, false, 1000)), "the");
+        assert_eq!(committed(&h.commit_word(1000)), "the");
     }
 
     #[test]
@@ -1112,13 +1137,12 @@ mod tests {
     #[test]
     fn literal_fallback_matches_the_commit_wire_layout() {
         let fields = |w: &str| w.split('\u{1F}').map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(fields(&literal_commit_wire("don't", true, false)), ["Don't", "don't", "0", "", "", "", ""]);
-        assert_eq!(committed(&literal_commit_wire("don't", false, true)), "DON'T");
-        assert_eq!(literal_commit_wire("", true, false), "");
+        assert_eq!(fields(&literal_commit_wire("Don't")), ["Don't", "Don't", "0", "", "", "", ""]);
+        assert_eq!(literal_commit_wire(""), "");
 
         let h = EngineHandle::new();
         type_word(&h, "hello");
-        let wire = h.commit_word(false, false, 1000);
+        let wire = h.commit_word(1000);
         let header = wire.split('\u{1E}').next().unwrap();
         assert_eq!(fields(header).len(), 7);
     }
