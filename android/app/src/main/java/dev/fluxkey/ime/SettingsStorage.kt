@@ -62,9 +62,9 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             val file = host.modelFile()
             val busy = state.active || FileWork.importing
             about.text = when {
-                file == null -> "Suggests the next word. Runs on this phone."
+                file == null -> "Improves corrections and suggests the next word. Runs on this phone."
                 host.prefs.modelBroken -> "The installed file does not work. Download it again."
-                else -> "Suggests the next word. Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
+                else -> "Improves corrections and suggests the next word. Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
             }
             button.visibility = visible(state.active || file == null)
             download.visibility = visible(!state.active)
@@ -77,9 +77,9 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             }
             cancel.visibility = visible(state.percent < 100)
             progress.progress = state.percent.coerceAtLeast(0)
-            val tapMs = host.prefs.modelTapMs
-            speed.value(if (tapMs > TOO_SLOW_MS) "Too slow on this phone" else "${tapMs.roundToInt().coerceAtLeast(1)} ms per tap")
-            speed.visibility = visible(file != null && tapMs > 0f)
+            val callMs = host.prefs.modelCallMs
+            speed.value(if (callMs > TOO_SLOW_MS) "Too slow on this phone" else "${callMs.roundToInt().coerceAtLeast(1)} ms per check")
+            speed.visibility = visible(file != null && callMs > 0f)
             for (row in listOf(again, remove)) row.visibility = visible(!busy && file != null)
             import.visibility = visible(!busy)
             val text = FileWork.importStatus.ifEmpty { state.error }

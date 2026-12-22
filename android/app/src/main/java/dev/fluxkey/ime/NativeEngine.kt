@@ -42,13 +42,21 @@ data class EngineStats(
     val antiCorrections: Int,
     val neuralLoaded: Boolean,
     val posture: Int,
-    /** How long the model usually takes per tap on this phone, 0 if unknown. */
-    val modelTapMs: Float,
+    /** How long one look of the model at the likely words usually takes on this phone, 0 if unknown. */
+    val modelCallMs: Float,
 )
 
 data class LearnedEntry(val word: String, val count: Int, val pinned: Boolean)
 data class AntiCorrectionEntry(val raw: String, val rejected: String, val penalty: Float)
-data class LastSlotInfo(val word: String, val raw: String, val autocorrected: Boolean, val alts: List<String>)
+data class LastSlotInfo(
+    val word: String,
+    val raw: String,
+    val autocorrected: Boolean,
+    /** What the word before was and is, if the commit of this one changed it. */
+    val retroOld: String?,
+    val retroNew: String?,
+    val alts: List<String>,
+)
 
 data class BrainInspectorData(
     val totalWords: Long,
@@ -130,7 +138,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeClearSnippets(handle: Long)
         @JvmStatic private external fun nativeSnippetsJson(handle: Long): String
         @JvmStatic private external fun nativeExpandSnippet(handle: Long, trigger: String): String
-        @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String)
+        @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String, byUser: Boolean)
         @JvmStatic private external fun nativeSeedPrefix(
             handle: Long,
             prefix: String,
@@ -226,28 +234,16 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun peekLastSlot(): LastSlotInfo? {
         val wire = withHandle("") { nativePeekLastSlotJson(it) }
         if (wire.isEmpty()) return null
-        val p0 = wire.indexOf('\u001F')
-        if (p0 <= 0) return null
-        val word = wire.substring(0, p0)
-        val p1 = wire.indexOf('\u001F', p0 + 1)
-        if (p1 < 0) return null
-        val raw = wire.substring(p0 + 1, p1)
-        val p2 = wire.indexOf('\u001F', p1 + 1)
-        val autoStr = if (p2 < 0) wire.substring(p1 + 1) else wire.substring(p1 + 1, p2)
-        val alts = ArrayList<String>(3)
-        if (p2 >= 0) {
-            var cur = p2 + 1
-            while (cur <= wire.length) {
-                val nxt = wire.indexOf('\u001F', cur)
-                if (nxt < 0) {
-                    if (cur < wire.length) alts.add(wire.substring(cur))
-                    break
-                }
-                if (nxt > cur) alts.add(wire.substring(cur, nxt))
-                cur = nxt + 1
-            }
-        }
-        return LastSlotInfo(word = word, raw = raw.ifEmpty { word }, autocorrected = autoStr == "1", alts = alts)
+        val fields = wire.split('\u001F')
+        if (fields.size < 5 || fields[0].isEmpty()) return null
+        return LastSlotInfo(
+            word = fields[0],
+            raw = fields[1].ifEmpty { fields[0] },
+            autocorrected = fields[2] == "1",
+            retroOld = fields[3].ifEmpty { null },
+            retroNew = fields[4].ifEmpty { null },
+            alts = fields.drop(5).filter { it.isNotEmpty() },
+        )
     }
 
     fun clearWord() = withHandle(Unit) { nativeClearWord(it) }
@@ -356,7 +352,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
         val res = nativeExpandSnippet(it, trigger)
         res.ifEmpty { null }
     }
-    fun revertRetroactive(restoredPrev: String) = withHandle(Unit) { nativeRevertRetroactive(it, restoredPrev) }
+    fun revertRetroactive(restoredPrev: String, byUser: Boolean) =
+        withHandle(Unit) { nativeRevertRetroactive(it, restoredPrev, byUser) }
     fun seedPrefix(prefix: String, precedingContext: String, nowMs: Long) =
         withHandle(Unit) { nativeSeedPrefix(it, prefix, precedingContext, nowMs) }
     fun discardPendingObs() = withHandle(Unit) { nativeDiscardPendingObs(it) }
@@ -406,7 +403,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
                 antiCorrections = o.optInt("antiCorrections", 0),
                 neuralLoaded = o.optBoolean("neuralLoaded", false),
                 posture = o.optInt("posture", 0),
-                modelTapMs = o.optDouble("modelTapMs", 0.0).toFloat(),
+                modelCallMs = o.optDouble("modelCallMs", 0.0).toFloat(),
             )
         }.getOrDefault(EngineStats(0, 0, 0, false, 0, 0f))
     }

@@ -6,7 +6,7 @@ mod common;
 use common::{build, pieces, Rng, Spec};
 use fluxkey_core::gguf_lm::{CharMix, GgufTransformerLm, Slot};
 use fluxkey_core::spatial::{default_qwerty_layout, SpatialModel};
-use fluxkey_core::tap_lm::{context_window, Capitals, Halt, ScoreOptions, TapDecoder, TapGeometry, WordScore};
+use fluxkey_core::tap_lm::{context_window, Capitals, Halt, ScoreOptions, TapDecoder, TapGeometry};
 use fluxkey_core::types::{letter_idx, LetterCase, TapPoint};
 use fluxkey_core::FluxKeyEngine;
 use std::cell::Cell;
@@ -99,56 +99,6 @@ fn tokenizer_problems_disable_tap_decoding() {
         assert!(error.contains(reason), "{error}");
         assert_eq!(lm.encode("the hello", false), []);
         assert!(TapDecoder::new(lm).is_err());
-    }
-}
-
-/// One pass gives what two separate first rounds would, whatever was there before. The other rounds also go
-/// together.
-#[test]
-fn prepare_runs_both_kinds_of_scores_together() {
-    let first = ScoreOptions { max_rounds: 1, ..Default::default() };
-    let (mut d, mut rng) = (decoder(5), Rng(9));
-    for round in 0..40 {
-        let context = ["", "hello in", "hello", "I don't"][round % 4];
-        d.record_context(context);
-        let mixes: Vec<CharMix> = (0..1 + rng.below(6)).map(|_| random_mix(&mut rng)).collect();
-        d.record_taps(&mixes);
-        let words = &WORDS[rng.below(3)..5 + rng.below(6)];
-        let next = &words[..1 + rng.below(words.len())];
-        let (passes, steps) = (d.model().pass_count(), d.model().forward_count());
-        d.prepare(next, words, &first, GO).unwrap();
-        let steps = d.model().forward_count() - steps;
-        assert_eq!(d.model().pass_count() - passes, steps.div_ceil(32));
-        let passes = d.model().forward_count();
-        let got_next = d.score_next(next, &first, GO).unwrap();
-        let got_taps = d.score_detailed(words, &first, GO).unwrap();
-        assert_eq!(d.model().forward_count(), passes, "nothing was left to do");
-
-        let mut fresh = decoder(5);
-        fresh.record_context(context);
-        fresh.record_taps(&mixes);
-        let all = ScoreOptions::default();
-        let close = |a: Vec<_>, b: Vec<_>| {
-            a.iter().zip(&b).all(|(a, b): (&WordScore, &WordScore)| (a.logp - b.logp).abs() < 1e-3 || a.logp == b.logp)
-        };
-        assert_eq!((got_next.len(), got_taps.len()), (next.len(), words.len()));
-        let passes = d.model().pass_count();
-        d.prepare(next, words, &all, GO).unwrap();
-        let together = d.model().pass_count() - passes;
-        let (steps, mut single) = (d.model().forward_count(), 0);
-        for (next, words) in [(next, &[][..]), (&[][..], words)] {
-            let mut alone = decoder(5);
-            alone.record_context(context);
-            alone.record_taps(&mixes);
-            alone.prepare(next, words, &first, GO).unwrap();
-            let passes = alone.model().pass_count();
-            alone.prepare(next, words, &all, GO).unwrap();
-            single = single.max(alone.model().pass_count() - passes);
-        }
-        assert!(together <= single + 1, "{together} {single}");
-        assert!(close(d.score_next(next, &all, GO).unwrap(), fresh.score_next(next, &all, GO).unwrap()));
-        assert!(close(d.score_detailed(words, &all, GO).unwrap(), fresh.score_detailed(words, &all, GO).unwrap()));
-        assert_eq!(d.model().forward_count(), steps, "nothing was left to do");
     }
 }
 
@@ -336,7 +286,8 @@ fn unfinished_scores_are_upper_bounds() {
                 for ((c, f), word) in cut.iter().zip(&full).zip(WORDS) {
                     let place = format!("{word}, {opts:?}: {c:?} {f:?}");
                     if c.exact {
-                        assert!((c.logp - f.logp).abs() < 2e-3, "{place}");
+                        // A case variant that was left out may add this much.
+                        assert!((c.logp - f.logp).abs() < 0.052, "{place}");
                         continue;
                     }
                     assert!(c.logp >= f.logp - 1e-4, "{place}");
@@ -420,8 +371,8 @@ fn empty_context_of_next_word_prediction() {
             // Neither taps nor a real context keep the extra token.
             let before = d.model().forward_count();
             d.set_taps(&[CharMix::letter('t').unwrap()], GO).unwrap();
-            // `<XBU>` was done together with the prediction.
-            assert_eq!(d.model().forward_count() - before, 1);
+            // `<XBU>`, unless it is still there, and the tap.
+            assert!(d.model().forward_count() - before <= 2);
             d.clear_taps();
             d.set_context("the", GO).unwrap();
             let next = d.score_next(&["the"], &exact(), GO).unwrap()[0].logp;
@@ -791,32 +742,10 @@ fn context_window_rules() {
     assert_eq!(context_window(&"z".repeat(200), ""), "");
 }
 
-/// Both decoders have to read the same word: letters found in the text are certain, taps are not, and
-/// apostrophes are left to the network.
 #[test]
-fn engine_hands_over_the_word_being_typed() {
+fn engine_tells_which_capitals_were_typed() {
     let mut engine = FluxKeyEngine::new();
     let layout = default_qwerty_layout();
-    let tap = |c: char, right: f32, ms: u64| {
-        let key = layout[letter_idx(c).unwrap()];
-        TapPoint::simple(key.x + right * key.w, key.y, ms)
-    };
-    let letters = |e: &FluxKeyEngine| -> String {
-        e.tap_mixes().iter().map(|m| (b'a' + m.letters[0]) as char).collect()
-    };
-    engine.seed_prefix("don'", "I ", 1000);
-    engine.push_tap(tap('t', 0.4, 5000));
-    let mixes = engine.tap_mixes();
-    assert_eq!(letters(&engine), "dont");
-    assert!(mixes[..3].iter().all(|m| m.weights == [1.0, 0.0, 0.0, 0.0]), "{mixes:?}");
-    assert!(mixes[3].weights[1] > 0.05, "{mixes:?}");
-    assert_eq!(engine.typed_capitals(), Capitals::Any);
-    engine.pop_tap();
-    engine.pop_tap(); // the apostrophe
-    assert_eq!(letters(&engine), "don");
-    engine.commit_word(6000);
-    assert!(engine.tap_mixes().is_empty());
-
     use LetterCase::{Auto, Lower, Shift};
     for (cases, want) in [
         ([Lower, Lower], Capitals::Any),
@@ -827,7 +756,8 @@ fn engine_hands_over_the_word_being_typed() {
     ] {
         engine.clear_current_word();
         for (c, case) in ['i', 't'].into_iter().zip(cases) {
-            engine.push_letter(tap(c, 0.0, 7000), case);
+            let key = layout[letter_idx(c).unwrap()];
+            engine.push_letter(TapPoint::simple(key.x, key.y, 7000), case);
         }
         assert_eq!(engine.typed_capitals(), want, "{cases:?}");
     }
@@ -903,6 +833,42 @@ fn answers_do_not_depend_on_the_past() {
             let want = fresh(seed, "hello the", &taps).score_detailed(&words, &opts, GO).unwrap();
             assert_eq!(got, want, "seed {seed} call {call} {opts:?} {words:?}");
         }
+    }
+}
+
+/// Contexts that differ in their last word give the scores that each of them gives alone, and share the passes.
+#[test]
+fn contexts_are_scored_together() {
+    let text = "hello the computer in ";
+    let others = ["hello the computer the ", "hello the computer don't ", "typing ", ""];
+    for seed in 1..6 {
+        let alone = |window: &str| {
+            let mut d = decoder(seed);
+            d.record_window(window.into());
+            d.score_next(&WORDS, &exact(), GO).unwrap()
+        };
+        let want: Vec<_> = [text].iter().chain(&others).map(|w| alone(w)).collect();
+        let mut d = decoder(seed);
+        for round in 0..3 {
+            d.record_window(text.into());
+            let before = d.model().pass_count();
+            let (got, are_final) = d.score_next_after(&others, &WORDS, &exact(), GO).unwrap();
+            assert!(are_final);
+            for (got, want) in got.iter().flatten().zip(want.iter().flatten()) {
+                assert!(got.exact && (got.logp - want.logp).abs() < 2e-3, "{seed} {got:?} {want:?}");
+            }
+            let passes = d.model().pass_count() - before;
+            assert!(if round == 1 { passes == 0 } else { passes <= 5 }, "{round}: {passes}");
+            if round == 1 {
+                d.record_window("I ".into());
+                d.score_next(&WORDS, &exact(), GO).unwrap();
+            }
+        }
+        // Without a pass there is only what is known, and it says so.
+        d.record_window("the ".into());
+        let none = ScoreOptions { max_rounds: 0, ..exact() };
+        let (got, are_final) = d.score_next_after(&others[..1], &["the"], &none, GO).unwrap();
+        assert!(!are_final && got.iter().flatten().all(|s| !s.exact));
     }
 }
 

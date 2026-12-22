@@ -25,7 +25,8 @@
 //! Lines containing anything else are skipped (and counted).
 //!
 //!   fluxkey-bench eval corpus.txt [--lexicon F] [--ngram F] [--gguf F] [--noise 1.0] [--seeds 3]
-//!       [--rounds 0|1|2] [--late TAPS]    (how much of the model's work is done when Space comes)
+//!       [--rounds 0|1|2] [--late TAPS]    (what the model has done when Space comes: nothing, only what the text
+//!                                         alone gives, or all; or all as of so many taps earlier)
 //!       [--thumb right|left|hands|all] [--misses N]
 //!       [--half 1|2] [--warmup NOISE]
 //!       [--min-top1 PCT] [--min-strict PCT] [--max-broken PCT] [--max-learning-loss PCT]
@@ -37,6 +38,7 @@
 
 use std::time::Instant;
 
+use fluxkey_core::decoder::Consulted;
 use fluxkey_core::gguf_lm::GgufTransformerLm;
 use fluxkey_core::model_worker::{Inline, When};
 use fluxkey_core::spatial::default_qwerty_layout;
@@ -84,6 +86,37 @@ const THUMBS: [(&str, Thumb); 3] = [
     ("hands", Thumb { left: (0.022, 0.030), right: (-0.022, -0.010) }),
 ];
 
+/// What the language model had to do.
+#[derive(Default, Clone)]
+pub struct ModelShare {
+    /// Words with a question about them, and those where all of it was answered in time.
+    pub asked: usize,
+    pub ready: usize,
+    /// The same for the word before.
+    pub before: usize,
+    pub before_ready: usize,
+}
+
+impl ModelShare {
+    pub fn count(&mut self, c: Consulted) {
+        self.asked += usize::from(c.words > 0);
+        self.ready += usize::from(c.words > 0 && c.settled);
+        self.before += usize::from(c.before > 0);
+        self.before_ready += usize::from(c.before > 0 && c.before_scored == c.before);
+    }
+
+    pub fn print(&self, words: usize, passes: u64) {
+        println!(
+            "  model: asked about {:.1}% of the words ({:.1}% of that ready), about the word before {:.1}% ({:.1}% ready), {:.2} passes per word",
+            pct(self.asked, words),
+            pct(self.ready, self.asked),
+            pct(self.before, words),
+            pct(self.before_ready, self.before),
+            passes as f64 / words.max(1) as f64,
+        );
+    }
+}
+
 /// What the simulated user does about a wrong word.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fix {
@@ -111,6 +144,8 @@ pub struct Tally {
     in_vocab: usize,
     in_vocab_top1: usize,
     commit_us: Vec<f64>,
+    model: ModelShare,
+    passes: u64,
 }
 
 impl Tally {
@@ -125,6 +160,11 @@ impl Tally {
         self.in_vocab += o.in_vocab;
         self.in_vocab_top1 += o.in_vocab_top1;
         self.commit_us.extend(o.commit_us);
+        self.model.asked += o.model.asked;
+        self.model.ready += o.model.ready;
+        self.model.before += o.model.before;
+        self.model.before_ready += o.model.before_ready;
+        self.passes += o.passes;
     }
     fn top1_pct(&self) -> f64 {
         pct(self.top1, self.words)
@@ -159,6 +199,9 @@ impl Tally {
             100.0 - pct(self.in_vocab, self.words),
             p99,
         );
+        if self.passes > 0 {
+            self.model.print(self.commit_us.len(), self.passes);
+        }
     }
 }
 
@@ -289,6 +332,7 @@ pub fn run<'a>(
 ) -> Tally {
     let mut hand = Hand { who, rng: Rng(who.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED_F10C), clock: 10_000 };
     let mut tally = Tally::default();
+    let passes = engine.model.passes();
     let mut shown = 0usize;
 
     for sentence in sentences {
@@ -300,6 +344,7 @@ pub fn run<'a>(
             let keys = alpha(keys);
             let (act, us) = hand.type_word(engine, &keys, 1.0);
             tally.commit_us.push(us);
+            tally.model.count(engine.decoder.consulted);
             apply_to_previous(&act, slots.last_mut());
             slots.push(Slot {
                 in_top3: !act.merged_prev_word
@@ -343,6 +388,7 @@ pub fn run<'a>(
             }
         }
     }
+    tally.passes = engine.model.passes() - passes;
     tally
 }
 

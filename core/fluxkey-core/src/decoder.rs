@@ -1,10 +1,12 @@
 //! Incremental per-tap spatial + cognitive beam search, automatic word splitting,
 //! accidental-space merging, and 3-word continuous Viterbi lattice retroactive correction.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use crate::brain::{alpha_key, differs_in_first_case_only, has_inner_capital, PersonalBrain};
-use crate::gguf_lm::CharMix;
 use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
 use crate::lm::HybridLanguageModel;
 use crate::model_worker::ModelScores;
@@ -50,11 +52,23 @@ const PENALTY_SPLIT_KNOWN_WORD: f32 = -4.0;
 const PENALTY_CLIP_ABOVE_EDGE: f32 = -4.0;
 /// A missed space on top of missed keys is less likely than either alone.
 const SPLIT_SLIP_FACTOR: f32 = 1.5;
-/// A candidate this far behind the best is not worth a question to the language model.
-const HOPELESS: f32 = 10.0;
 const RETROACTIVE_MARGIN: f32 = 3.10;
 /// For `was ill` and `has its`, which only the next word tells from `was I'll` and `has it's`.
 const RETROACTIVE_MARGIN_AFTER_VERB: f32 = 1.3;
+
+// With the scores of the language model, `W_LM * ngram` becomes `W_NGRAM * ngram + W_NEXT * next`. Fitted on
+// simulated typing, where the optimum is flat.
+const W_NGRAM: f32 = 0.36;
+const W_NEXT: f32 = 0.30;
+/// The model is asked about a word if the best candidate leads by less than this, and then about those that are
+/// no further behind.
+const CLOSE: f32 = 2.5;
+/// How many candidates it is asked about. What was typed literally is added.
+const CHOICES: usize = 4;
+/// It is asked to correct the word before by candidates that were at most this far behind.
+const CLOSE_BEFORE: f32 = 2.0;
+/// What takes the place of `RETROACTIVE_MARGIN` if the model compares.
+const MODEL_MARGIN: f32 = 2.0;
 
 /// Prior (log-prob) that a string outside the lexicon was typed on purpose, by its number of letters,
 /// given taps that leave no doubt about the keys. Short strings are mostly abbreviations and names,
@@ -101,6 +115,8 @@ pub struct LatticeSlot {
     pub candidates: Vec<Candidate>,
     /// True if user manually chose this word via Swipe-Up or Swipe-Down (locks against retroactive edits).
     pub user_locked: bool,
+    /// What stood here before the commit of the next word changed it.
+    pub changed_from: Option<String>,
 }
 
 impl LatticeSlot {
@@ -112,8 +128,37 @@ impl LatticeSlot {
             taps: Vec::new(),
             candidates: Vec::new(),
             user_locked: true,
+            changed_from: None,
         }
     }
+
+    /// The candidate that was taken, if the next word may still change that.
+    fn replaceable(&self) -> Option<&Candidate> {
+        if self.user_locked || self.candidates.len() < 2 || self.committed.contains(' ') {
+            return None;
+        }
+        self.candidates.iter().find(|c| c.word.eq_ignore_ascii_case(&self.committed))
+    }
+
+    /// What could stand in place of `now`.
+    fn others<'a>(&'a self, now: &'a Candidate) -> impl Iterator<Item = &'a Candidate> {
+        self.candidates.iter().take(CHOICES).filter(|c| {
+            !c.word.eq_ignore_ascii_case(&self.committed)
+                && !c.is_split
+                && !c.word.contains(' ')
+                && c.spatial_score >= now.spatial_score - 2.5
+        })
+    }
+}
+
+/// Whether the language model compares `other` with `now` once the next word is there. It never brings in a
+/// word that nobody knows.
+fn is_close_before(other: &Candidate, now: &Candidate, lexicon: &Lexicon, brain: &PersonalBrain) -> bool {
+    let alpha = alpha_key(&other.word);
+    other.score > now.score - CLOSE_BEFORE
+        && (lexicon.lookup_alpha(&alpha).is_some()
+            || brain.learned_words.contains_key(&alpha)
+            || morphological_log_prob(&alpha, lexicon, brain).is_some())
 }
 
 /// The casing of a whole word as it was typed.
@@ -132,7 +177,8 @@ enum WordCase {
 struct Weighed {
     /// Best first.
     candidates: Vec<Candidate>,
-    /// Letters of the literal reading in lower case.
+    /// The literal reading in lower case, and its letters alone.
+    raw_literal: String,
     raw_alpha: String,
     has_explicit_apos: bool,
     raw_spatial: f32,
@@ -143,6 +189,24 @@ struct Weighed {
     picked_up: bool,
     /// The literal reading is a regular form of a known word.
     is_derived: bool,
+}
+
+impl Weighed {
+    /// The candidates the language model has to decide between, by index. None if the first one leads clearly.
+    fn close_ones(&self) -> Vec<usize> {
+        let [first, second, ..] = &self.candidates[..] else { return Vec::new() };
+        if first.score - second.score >= CLOSE {
+            return Vec::new();
+        }
+        let floor = first.score - CLOSE;
+        let is_literal = |c: &Candidate| {
+            !c.is_split
+                && (c.word.eq_ignore_ascii_case(&self.raw_literal)
+                    || !self.has_explicit_apos && same_alpha_ignoring_apos(&c.word, &self.raw_alpha))
+        };
+        let all = self.candidates.iter().enumerate();
+        all.filter(|(i, c)| *i < CHOICES && c.score > floor || is_literal(c)).map(|(i, _)| i).collect()
+    }
 }
 
 /// Core incremental decoder + 3-word Viterbi lattice.
@@ -172,6 +236,19 @@ pub struct WordDecoder {
     pub sentence_boundary: bool,
     /// Something other than a space (a comma, a number, an emoji) stands between the last word and the next.
     pub after_symbol: bool,
+    /// What the model had to do with the last commit.
+    pub consulted: Consulted,
+}
+
+/// Questions to the language model at one commit, and whether they were answered in time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Consulted {
+    /// How many candidates for the word it had to compare, and whether it was done with that.
+    pub words: usize,
+    pub settled: bool,
+    /// The same for the word before. Those that are not `before_scored` were left to the n-grams.
+    pub before: usize,
+    pub before_scored: usize,
 }
 
 impl Default for WordDecoder {
@@ -202,6 +279,7 @@ impl WordDecoder {
             sentence_words: Vec::with_capacity(32),
             sentence_boundary: false,
             after_symbol: false,
+            consulted: Consulted::default(),
         }
     }
 
@@ -344,16 +422,6 @@ impl WordDecoder {
             apos_idx += 1;
         }
         out
-    }
-
-    /// The word being typed as input for `TapDecoder::set_taps`. Letters that were already in the text are
-    /// certain. Typed apostrophes are left out: the tap protocol has none, the network spells them itself.
-    pub fn tap_mixes(&self, spatial: &SpatialModel, sharpness: f32) -> Vec<CharMix> {
-        let mix = |(i, &tap): (usize, &TapPoint)| {
-            let touch = if i < self.seeded { None } else { CharMix::from_spatial(spatial, tap, sharpness) };
-            touch.or_else(|| CharMix::letter(spatial.nearest_char(tap))).unwrap_or_default()
-        };
-        self.taps.iter().enumerate().map(mix).collect()
     }
 
     /// Capitals the user typed. One that the keyboard added at a sentence start says nothing about the word.
@@ -978,6 +1046,7 @@ impl WordDecoder {
         candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
         Weighed {
             candidates,
+            raw_literal,
             raw_alpha,
             has_explicit_apos,
             raw_spatial,
@@ -988,8 +1057,9 @@ impl WordDecoder {
         }
     }
 
-    /// The words the engine would choose from if the user pressed Space now, best first: at most `most` of
-    /// them and what was typed literally. None if nothing can change the word.
+    /// The words to ask the language model about if the user pressed Space now, and whether its answer can
+    /// change this word. If not, there is only the word that would be taken: it still tells something about the
+    /// word before. None if nothing can change the word.
     pub fn candidate_words(
         &self,
         spatial: &SpatialModel,
@@ -997,18 +1067,23 @@ impl WordDecoder {
         lm: &HybridLanguageModel,
         brain: &PersonalBrain,
         app: AppCategory,
-        most: usize,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, bool) {
         let Some(last) = self.taps.last().filter(|_| self.word_case() != WordCase::Mixed) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let all = self.weigh(spatial, lexicon, lm, brain, app, last.timestamp_ms).candidates;
-        let floor = all.first().map_or(0.0, |c| c.score) - HOPELESS;
-        let literal = self.raw_literal(spatial);
-        let is_literal = |c: &&Candidate| c.word.eq_ignore_ascii_case(&literal);
-        let near = all.iter().take(most).take_while(|c| c.score >= floor);
-        let typed = if near.clone().any(|c| is_literal(&c)) { None } else { all.iter().find(is_literal) };
-        near.chain(typed).map(|c| c.word.clone()).collect()
+        let weighed = self.weigh(spatial, lexicon, lm, brain, app, last.timestamp_ms);
+        let close = weighed.close_ones();
+        let asked = if close.is_empty() { &[0][..] } else { &close };
+        let words = asked.iter().filter_map(|&i| Some(weighed.candidates.get(i)?.word.clone()));
+        (words.collect(), !close.is_empty())
+    }
+
+    /// The last word, and the words that the next one could still put in its place, for the language model.
+    pub fn other_last_words(&self, lexicon: &Lexicon, brain: &PersonalBrain) -> (String, Vec<String>) {
+        let slot = self.lattice.last().filter(|_| !self.sentence_boundary && !self.after_symbol);
+        let Some((slot, now)) = slot.and_then(|s| Some((s, s.replaceable()?))) else { return Default::default() };
+        let others = slot.others(now).filter(|c| is_close_before(c, now, lexicon, brain));
+        (slot.committed.clone(), others.map(|c| c.word.clone()).collect())
     }
 
     /// Commit the current word using full Bayesian fusion, word-splitting, accidental-space merging,
@@ -1068,8 +1143,21 @@ impl WordDecoder {
         }
 
         let (_, prev2) = self.preceding_words(0);
+        let mut weighed = self.weigh(spatial, lexicon, lm, brain, app, now_ms);
+        self.insisted = false;
+
+        // 7. The language model has its say, if its scores are there in time.
+        self.consulted = Consulted::default();
+        if let Some(scores) = scores.filter(|_| word_case != WordCase::Mixed) {
+            let close = weighed.close_ones();
+            self.consulted.words = close.len();
+            self.consulted.settled = scores.settles(close.iter().map(|&i| weighed.candidates[i].word.as_str()));
+            blend(&mut weighed.candidates, &close, scores, lexicon);
+        }
+
         let Weighed {
             mut candidates,
+            raw_literal: _,
             raw_alpha,
             has_explicit_apos,
             raw_spatial,
@@ -1077,12 +1165,7 @@ impl WordDecoder {
             raw_is_known,
             picked_up,
             is_derived,
-        } = self.weigh(spatial, lexicon, lm, brain, app, now_ms);
-        self.insisted = false;
-
-        // 7. The language model has its say, if its scores are there in time.
-        blend(&mut candidates, scores);
-
+        } = weighed;
         candidates.truncate(6);
 
         // 7b. Entropy-Gated Abstention ("First, Do No Harm"):
@@ -1137,6 +1220,8 @@ impl WordDecoder {
             .first()
             .map(|c| c.word.clone())
             .unwrap_or_else(|| raw_literal.clone());
+        // As the model knows it.
+        let plain_winner = if word_case == WordCase::Mixed { String::new() } else { winner.clone() };
         let force_upper = word_case == WordCase::Upper;
         let capitalize = self.letter_case(0).is_upper();
         winner = apply_casing(&winner, capitalize, force_upper);
@@ -1304,73 +1389,48 @@ impl WordDecoder {
         }
 
         // 10. 3-Word Sliding Viterbi Lattice: Retroactive 1-Word Lookahead Correction!
+        // The app only changes a word that has nothing but a space after it.
         let mut retroactive = None;
-        if !merged_prev_word && !self.sentence_boundary {
-            if let Some(prev_slot) = self.lattice.last_mut() {
-                if !prev_slot.user_locked
-                    && prev_slot.candidates.len() >= 2
-                    && !prev_slot.committed.contains(' ')
-                {
-                    let prev2_ref = prev2.as_deref();
-                    let cur_prev_word = prev_slot.committed.clone();
-                    let cur_prev_cand = prev_slot
-                        .candidates
-                        .iter()
-                        .find(|c| c.word.eq_ignore_ascii_case(&cur_prev_word))
-                        .cloned();
+        if !merged_prev_word && !self.sentence_boundary && !self.after_symbol {
+            let slot = self.lattice.last();
+            if let Some((slot, now)) = slot.and_then(|s| Some((s, s.replaceable()?))) {
+                let prev2_ref = prev2.as_deref();
+                let cur_prev_word = slot.committed.clone();
+                let cur_joint = now.score
+                    + W_LM * lm.score_fast(prev2_ref, Some(&cur_prev_word), &winner, 0.0);
 
-                    if let Some(cur_pc) = cur_prev_cand {
-                        let cur_joint = cur_pc.score
-                            + W_LM
-                                * lm.score_fast(
-                                    prev2_ref,
-                                    Some(&cur_prev_word),
-                                    &winner,
-                                    0.0,
-                                );
-
-                        let mut best_alt: Option<(String, f32)> = None;
-                        for alt in prev_slot.candidates.iter().take(4) {
-                            if alt.word.eq_ignore_ascii_case(&cur_prev_word)
-                                || alt.is_split
-                                || alt.word.contains(' ')
-                            {
-                                continue;
-                            }
-                            if alt.spatial_score < cur_pc.spatial_score - 2.5 {
-                                continue;
-                            }
-                            let twins = [&alt.word, &cur_prev_word];
-                            let only_next_word_tells = same_alpha_ignoring_apos(&alt.word, &alpha_key(&cur_prev_word))
-                                && twins.iter().any(|w| clause_after_verb(prev2_ref, w).is_some());
-                            let margin =
-                                if only_next_word_tells { RETROACTIVE_MARGIN_AFTER_VERB } else { RETROACTIVE_MARGIN };
-                            let alt_joint = alt.score
-                                + W_LM * lm.score_fast(prev2_ref, Some(&alt.word), &winner, 0.0);
-
-                            if alt_joint > cur_joint + margin {
-                                if best_alt.as_ref().map(|b| alt_joint > b.1).unwrap_or(true) {
-                                    best_alt = Some((alt.word.clone(), alt_joint));
-                                }
-                            }
-                        }
-
-                        if let Some((new_prev, _)) = best_alt {
-                            let preserve_cap = cur_prev_word
-                                .chars()
-                                .next()
-                                .map(|c| c.is_uppercase())
-                                .unwrap_or(false);
-                            let cased_new = apply_casing(&new_prev, preserve_cap, false);
-                            retroactive = Some(RetroactiveEdit {
-                                words_back: 1,
-                                old_word: cur_prev_word,
-                                new_word: cased_new.clone(),
-                            });
-                            prev_slot.committed = cased_new;
-                        }
+                let mut best_alt: Option<(&Candidate, f32)> = None;
+                for alt in slot.others(now) {
+                    let close = scores.is_some() && is_close_before(alt, now, lexicon, brain);
+                    let gain = scores.filter(|_| close).and_then(|s| s.gain_after(&alt.word, &plain_winner));
+                    self.consulted.before += usize::from(close);
+                    self.consulted.before_scored += usize::from(gain.is_some());
+                    // Without the model, or if it is not ready, the n-grams tell.
+                    let (alt_joint, margin) = if let Some(gain) = gain {
+                        (cur_joint + (alt.score - now.score) + W_LM * gain, MODEL_MARGIN)
+                    } else {
+                        let twins = [&alt.word, &cur_prev_word];
+                        let only_next_word_tells = same_alpha_ignoring_apos(&alt.word, &alpha_key(&cur_prev_word))
+                            && twins.iter().any(|w| clause_after_verb(prev2_ref, w).is_some());
+                        let margin =
+                            if only_next_word_tells { RETROACTIVE_MARGIN_AFTER_VERB } else { RETROACTIVE_MARGIN };
+                        (alt.score + W_LM * lm.score_fast(prev2_ref, Some(&alt.word), &winner, 0.0), margin)
+                    };
+                    if alt_joint > cur_joint + margin && best_alt.is_none_or(|best| alt_joint > best.1) {
+                        best_alt = Some((alt, alt_joint));
                     }
                 }
+
+                if let Some((new_prev, _)) = best_alt {
+                    let new_word = recased(&new_prev.word, &cur_prev_word);
+                    retroactive = Some(RetroactiveEdit { words_back: 1, old_word: cur_prev_word, new_word });
+                }
+            }
+        }
+        if let Some(slot) = self.lattice.last_mut() {
+            slot.changed_from = retroactive.as_ref().map(|edit| edit.old_word.clone());
+            if let Some(edit) = &retroactive {
+                slot.committed = edit.new_word.clone();
             }
         }
 
@@ -1396,6 +1456,7 @@ impl WordDecoder {
             taps,
             candidates: candidates.clone(),
             user_locked: word_case == WordCase::Mixed,
+            changed_from: None,
         });
         if self.lattice.len() > LATTICE_HISTORY {
             self.lattice.remove(0);
@@ -1426,11 +1487,31 @@ impl WordDecoder {
     }
 }
 
-/// Where the language model takes part in the decision. `candidates` are sorted, best first, and must be when
-/// this returns; the words are spelled as `WordDecoder::candidate_words` gave them to the model.
-fn blend(candidates: &mut [Candidate], scores: Option<&ModelScores>) {
-    // No formula yet: the engine decides alone.
-    let _ = (candidates, scores);
+/// Where the language model takes part in the decision. If it says something about one of the `close` ones, all
+/// `candidates` get the same new formula and are sorted again.
+///
+/// Whatever it does not know keeps its n-gram score as `next`. If it did not get to the end of a word, that word
+/// is no more probable than its beginning. A word that it cannot know, because the user taught it or because the
+/// lexicon does not have it, is only ever lifted.
+fn blend(candidates: &mut [Candidate], close: &[usize], scores: &ModelScores, lexicon: &Lexicon) {
+    let answers: Vec<_> = close.iter().filter_map(|&i| Some((i, scores.next(&candidates[i].word)?))).collect();
+    if answers.is_empty() {
+        return;
+    }
+    for (i, c) in candidates.iter_mut().enumerate() {
+        let ngram = c.lm_score;
+        let next = match answers.iter().find(|a| a.0 == i) {
+            Some((_, s)) if s.exact => s.logp,
+            Some((_, bound)) => bound.logp.min(ngram),
+            None => ngram,
+        };
+        let familiar = c.is_split || !c.is_learned && lexicon.lookup_alpha(&alpha_key(&c.word)).is_some();
+        let next = if familiar { next } else { next.max(ngram) };
+        let lm = W_NGRAM * ngram + W_NEXT * next;
+        c.score += lm - W_LM * ngram;
+        c.lm_score = lm / W_LM;
+    }
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 /// Generate high-probability 2-word split candidates for missed spaces (`inthe` -> `in the`,
@@ -1597,6 +1678,11 @@ pub(crate) fn picked_up_casing<'a>(alpha: &str, lexicon: &Lexicon, brain: &'a Pe
     let word = brain.learned_words.get(alpha).filter(|lw| !lw.pinned)?;
     let listed = lexicon.lookup_alpha(alpha).is_some_and(|found| found.1 == word.canonical);
     (!listed).then_some(word.canonical.as_str())
+}
+
+/// `word` to stand in place of `old`.
+pub(crate) fn recased(word: &str, old: &str) -> String {
+    apply_casing(word, old.starts_with(char::is_uppercase), false)
 }
 
 /// `iphone` at a sentence start becomes `iPhone`, not `IPhone`.

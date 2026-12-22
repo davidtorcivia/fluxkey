@@ -11,7 +11,7 @@ use super::{dot_quant_row, read_embedding_row_into, view_bytes_raw};
 use super::{GgmlType, GgufTransformerLm, Halt, Slot, TensorView};
 
 /// Number of independent trees.
-pub(crate) const TREES: usize = 2;
+pub(crate) const TREES: usize = 3;
 /// Nodes a tree can hold. Memory is only used for nodes that were filled.
 pub(crate) const TREE_SLOTS: usize = 256;
 
