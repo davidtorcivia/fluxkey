@@ -116,6 +116,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         val cornerR = 7f * density
         for (k in layout.emojiBottomKeys) {
             canvas.drawRoundRect(k.rect, cornerR, cornerR, if (k == pressedKey) kb.paints.pressedKey else kb.paints.specialKey)
+            kb.renderer.drawEdge(canvas, k.rect)
             if (k.action == KeyAction.SPACE ||
                 kb.icons.drawForKey(canvas, k, k.rect.centerX(), k.rect.centerY(), 8.5f * density, theme.keyTextColor, kb.shiftMode)
             ) {

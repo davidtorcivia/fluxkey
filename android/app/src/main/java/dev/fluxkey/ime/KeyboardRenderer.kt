@@ -2,6 +2,7 @@ package dev.fluxkey.ime
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RenderNode
@@ -33,6 +34,13 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
     private var activeDownAnim: TapAnim? = null
     private var tapColorCounter = 0
 
+    /**
+     * Lettering of the resting keys as outlines. For a keyboard that is seen at many sizes: text would be
+     * rasterised anew, and shift by a pixel, at each of them.
+     */
+    var outlined = false
+    private val outline = Path()
+
     private var colorPop = ColorPopPalettes.byId(kb.prefs.colorPopId)
     private var activeAppPackage = ""
     private var chameleonColor = 0
@@ -56,6 +64,8 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
 
     private val xrayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     var xrayPoints: List<GaussianOverlayPoint> = emptyList()
+
+    private val edgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
     private val tmpRect = RectF()
     private val dirtyUnion = RectF()
@@ -165,7 +175,7 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         }
 
         if (kb.prefs.debugXray && kb.mode == KeyboardMode.QWERTY && xrayPoints.isNotEmpty()) drawXray(canvas)
-        if (kb.punctuationFan.isOpen) kb.punctuationFan.draw(canvas, accentColor)
+        if (kb.punctuationFan.isOpen) kb.punctuationFan.draw(canvas)
         if (trailActive && drawTrail(canvas, now)) needsNextFrame = true
         if (kb.emojiSearch.isActive) {
             kb.emojiSearch.draw(canvas)
@@ -201,8 +211,8 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         drawGutterButtons(c)
         val shift = if (upper) ShiftMode.ONE_SHOT else ShiftMode.LOWER
         for (k in kb.keyLayout.keys) {
-            drawKey(c, k, kb.paints.forKey(k.action), shift)
-            drawHint(c, k)
+            drawKey(c, k, kb.paints.forKey(k.action), shift, outlined = outlined)
+            drawHint(c, k, outlined)
         }
     }
 
@@ -216,6 +226,8 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         val color = kb.paints.theme.hintTextColor
         c.drawRoundRect(expand, cornerR, cornerR, kb.paints.specialKey)
         c.drawRoundRect(flip, cornerR, cornerR, kb.paints.specialKey)
+        drawEdge(c, expand)
+        drawEdge(c, flip)
         kb.icons.drawExpand(c, expand.centerX(), expand.centerY(), 7f * kb.density, color)
         kb.icons.drawChevron(
             c, flip.centerX(), flip.centerY(), 6.5f * kb.density, color, pointsLeft = kb.prefs.oneHandedMode == 2,
@@ -223,32 +235,60 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
     }
 
     /** A key at rest: background plus glyph or label. */
-    private fun drawKey(c: Canvas, k: KeySpec, background: Paint, shift: ShiftMode, spaceBarAlpha: Int = 120) {
+    private fun drawKey(c: Canvas, k: KeySpec, background: Paint, shift: ShiftMode, spaceBarAlpha: Int = 120, outlined: Boolean = false) {
         val density = kb.density
         val theme = kb.paints.theme
         val r = k.rect
         c.drawRoundRect(r, CORNER_DP * density, CORNER_DP * density, background)
+        drawEdge(c, r)
         if (k.action == KeyAction.SPACE) {
             drawSpaceGlyph(c, r, theme.hintTextColor, spaceBarAlpha)
         } else if (!kb.icons.drawForKey(c, k, r.centerX(), r.centerY(), ICON_DP * density, theme.keyTextColor, shift)) {
-            drawLabel(c, k, shift, r.centerY(), 1f, theme.keyTextColor)
+            drawLabel(c, k, shift, r.centerY(), 1f, theme.keyTextColor, outlined)
         }
     }
 
-    private fun drawLabel(c: Canvas, k: KeySpec, shift: ShiftMode, centerY: Float, scale: Float, color: Int) {
+    /** Where the keys are as dark as the gaps between them, a hairline shows them. */
+    fun drawEdge(c: Canvas, r: RectF) {
+        val color = kb.paints.theme.keyEdgeColor
+        if (color == 0) return
+        val half = 0.5f * kb.density
+        edgePaint.strokeWidth = 2 * half
+        edgePaint.color = color
+        val corner = CORNER_DP * kb.density - half
+        c.drawRoundRect(r.left + half, r.top + half, r.right - half, r.bottom - half, corner, corner, edgePaint)
+    }
+
+    private fun drawLabel(c: Canvas, k: KeySpec, shift: ShiftMode, centerY: Float, scale: Float, color: Int, outlined: Boolean = false) {
         val label = if (k.action == KeyAction.LETTER && shift != ShiftMode.LOWER) k.label.uppercase() else k.label
         val paint = kb.paints.text
         paint.textSize = (if (label.length >= 2) 14f else 20f) * scale * kb.density
         paint.color = color
-        c.drawText(label, k.rect.centerX(), paint.centeredBaseline(centerY), paint)
+        print(c, label, k.rect.centerX(), paint.centeredBaseline(centerY), paint, outlined)
     }
 
-    private fun drawHint(c: Canvas, k: KeySpec) {
+    /** The outline of the label of [k] where the resting keyboard has it. */
+    fun outlineLabel(k: KeySpec, into: Path) {
+        val paint = kb.paints.text
+        paint.textSize = (if (k.label.length >= 2) 14f else 20f) * kb.density
+        paint.getTextPath(k.label, 0, k.label.length, k.rect.centerX(), paint.centeredBaseline(k.rect.centerY()), into)
+    }
+
+    private fun drawHint(c: Canvas, k: KeySpec, outlined: Boolean = false) {
         if (k.hint.isEmpty()) return
         val density = kb.density
         val paint = kb.paints.hint
         paint.textSize = (if (k.hint.length > 1) 7.5f else 9.5f) * density
-        c.drawText(k.hint, k.rect.right - 4f * density, k.rect.top + 11f * density, paint)
+        print(c, k.hint, k.rect.right - 4f * density, k.rect.top + 11f * density, paint, outlined)
+    }
+
+    private fun print(c: Canvas, text: String, x: Float, y: Float, paint: Paint, outlined: Boolean) {
+        if (outlined) {
+            paint.getTextPath(text, 0, text.length, x, y, outline)
+            c.drawPath(outline, paint)
+        } else {
+            c.drawText(text, x, y, paint)
+        }
     }
 
     private fun drawSpaceGlyph(
@@ -308,6 +348,7 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         canvas.drawRoundRect(r, cornerR, cornerR, kb.paints.forKey(k.action))
         fill.color = withAlpha(anim.popColor, (56f * easedFade).toInt())
         canvas.drawRoundRect(r, cornerR, cornerR, fill)
+        drawEdge(canvas, r)
 
         val safeRx = min(cornerR, r.width() * 0.5f)
         val safeRy = min(cornerR, r.height() * 0.5f)
@@ -423,7 +464,7 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         return (0xFF shl 24) or (r shl 16) or (g shl 8) or b
     }
 
-    private companion object {
+    companion object {
         const val CORNER_DP = 7f
         const val ICON_DP = 8.5f
     }

@@ -31,7 +31,7 @@ class KeyboardCanvasView(
         get() = resources.displayMetrics.density
     internal val mainHandler = Handler(Looper.getMainLooper())
 
-    internal val paints = KeyboardPaints(FluxThemes.resolve(context, prefs.themeId))
+    internal val paints = KeyboardPaints(FluxThemes.resolve(context, prefs.themeId), Lettering.keys(context), Lettering.text(context))
     internal val icons = KeyIcons()
     internal val keyLayout = KeyboardLayout()
     internal val hud = GhostHud(this)

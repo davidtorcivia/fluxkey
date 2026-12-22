@@ -19,59 +19,62 @@ data class KeyboardTheme(
     val hudBgColor: Int,
     val trailColor: Int,
     val isLight: Boolean = false,
+    /** Hairline around every key; 0 for none. */
+    val keyEdgeColor: Int = 0,
 )
 
 object FluxThemes {
     val ALL = listOf(
         KeyboardTheme(
-            name = "Midnight Carbon",
-            bgColor = 0xFF0E1016.toInt(),
-            keyBgColor = 0xFF1A1E29.toInt(),
-            specialKeyBgColor = 0xFF141822.toInt(),
-            keyPressedBgColor = 0xFF2B3548.toInt(),
-            keyTextColor = 0xFFF2F5FA.toInt(),
-            hintTextColor = 0xFF7D889E.toInt(),
-            accentColor = 0xFF5CE1E6.toInt(),
-            hudBgColor = 0xEB161A25.toInt(),
-            trailColor = 0x805CE1E6.toInt(),
+            name = "Midnight",
+            bgColor = 0xFF0A1030.toInt(),
+            keyBgColor = 0xFF1A2868.toInt(),
+            specialKeyBgColor = 0xFF121C4C.toInt(),
+            keyPressedBgColor = 0xFF33489E.toInt(),
+            keyTextColor = 0xFFF3E9D2.toInt(),
+            hintTextColor = 0xFFAEB4D4.toInt(),
+            accentColor = 0xFFF3E9D2.toInt(),
+            hudBgColor = 0xF2162156.toInt(),
+            trailColor = 0x80F3E9D2.toInt(),
         ),
         KeyboardTheme(
             name = "True AMOLED",
             bgColor = 0xFF000000.toInt(),
-            keyBgColor = 0xFF0D0E12.toInt(),
-            specialKeyBgColor = 0xFF07080A.toInt(),
-            keyPressedBgColor = 0xFF1E222E.toInt(),
+            keyBgColor = 0xFF000000.toInt(),
+            specialKeyBgColor = 0xFF000000.toInt(),
+            keyPressedBgColor = 0xFF2C2C2C.toInt(),
             keyTextColor = 0xFFFFFFFF.toInt(),
-            hintTextColor = 0xFF6B7280.toInt(),
-            accentColor = 0xFF8B7CFF.toInt(),
-            hudBgColor = 0xF211131A.toInt(),
-            trailColor = 0x808B7CFF.toInt(),
+            hintTextColor = 0xFF8C8C8C.toInt(),
+            accentColor = 0xFFFFFFFF.toInt(),
+            hudBgColor = 0xF2141414.toInt(),
+            trailColor = 0x80FFFFFF.toInt(),
+            keyEdgeColor = 0xFF3A3A3A.toInt(),
         ),
         KeyboardTheme(
             name = "Arctic Slate",
-            bgColor = 0xFFE8ECF2.toInt(),
-            keyBgColor = 0xFFFFFFFF.toInt(),
-            specialKeyBgColor = 0xFFD5DCE6.toInt(),
-            keyPressedBgColor = 0xFFBFD4F5.toInt(),
-            keyTextColor = 0xFF141821.toInt(),
-            hintTextColor = 0xFF647084.toInt(),
-            accentColor = 0xFF0077CC.toInt(),
+            bgColor = 0xFFC3D0D9.toInt(),
+            keyBgColor = 0xFFFAFCFD.toInt(),
+            specialKeyBgColor = 0xFFDEE6EB.toInt(),
+            keyPressedBgColor = 0xFFA9BCC8.toInt(),
+            keyTextColor = 0xFF12191D.toInt(),
+            hintTextColor = 0xFF56656F.toInt(),
+            accentColor = 0xFF0B6A8C.toInt(),
             hudBgColor = 0xF2FFFFFF.toInt(),
-            trailColor = 0x700077CC.toInt(),
+            trailColor = 0x700B6A8C.toInt(),
             isLight = true,
         ),
         // Virtual theme slots resolved dynamically via `resolve(context, id)`:
         KeyboardTheme(
             name = "Auto (System)",
-            bgColor = 0xFF0E1016.toInt(),
-            keyBgColor = 0xFF1A1E29.toInt(),
-            specialKeyBgColor = 0xFF141822.toInt(),
-            keyPressedBgColor = 0xFF2B3548.toInt(),
-            keyTextColor = 0xFFF2F5FA.toInt(),
-            hintTextColor = 0xFF7D889E.toInt(),
-            accentColor = 0xFF5CE1E6.toInt(),
-            hudBgColor = 0xEB161A25.toInt(),
-            trailColor = 0x805CE1E6.toInt(),
+            bgColor = 0xFF0A1030.toInt(),
+            keyBgColor = 0xFF1A2868.toInt(),
+            specialKeyBgColor = 0xFF121C4C.toInt(),
+            keyPressedBgColor = 0xFF33489E.toInt(),
+            keyTextColor = 0xFFF3E9D2.toInt(),
+            hintTextColor = 0xFFAEB4D4.toInt(),
+            accentColor = 0xFFF3E9D2.toInt(),
+            hudBgColor = 0xF2162156.toInt(),
+            trailColor = 0x80F3E9D2.toInt(),
         ),
         KeyboardTheme(
             name = "Dynamic Monet",
@@ -85,7 +88,48 @@ object FluxThemes {
             hudBgColor = 0xEB181D29.toInt(),
             trailColor = 0x807CC8FF.toInt(),
         ),
+        KeyboardTheme(
+            name = "Tomato",
+            bgColor = 0xFFDD452B.toInt(),
+            keyBgColor = 0xFFFF7355.toInt(),
+            specialKeyBgColor = 0xFFF05A3E.toInt(),
+            keyPressedBgColor = 0xFFFF9A82.toInt(),
+            keyTextColor = 0xFF1D0402.toInt(),
+            hintTextColor = 0xFF2B0703.toInt(),
+            accentColor = 0xFF1D0402.toInt(),
+            hudBgColor = 0xF2FF8468.toInt(),
+            trailColor = 0x801D0402.toInt(),
+            isLight = true,
+        ),
+        KeyboardTheme(
+            name = "Butter",
+            bgColor = 0xFFE3AC1B.toInt(),
+            keyBgColor = 0xFFFFD75E.toInt(),
+            specialKeyBgColor = 0xFFF5C53A.toInt(),
+            keyPressedBgColor = 0xFFFFEBA6.toInt(),
+            keyTextColor = 0xFF241C02.toInt(),
+            hintTextColor = 0xFF5A4604.toInt(),
+            accentColor = 0xFF241C02.toInt(),
+            hudBgColor = 0xF2FFE68F.toInt(),
+            trailColor = 0x80241C02.toInt(),
+            isLight = true,
+        ),
+        KeyboardTheme(
+            name = "Fern",
+            bgColor = 0xFF07271D.toInt(),
+            keyBgColor = 0xFF17573F.toInt(),
+            specialKeyBgColor = 0xFF0F402E.toInt(),
+            keyPressedBgColor = 0xFF267655.toInt(),
+            keyTextColor = 0xFFE3F3CF.toInt(),
+            hintTextColor = 0xFFA5C9A6.toInt(),
+            accentColor = 0xFFE3F3CF.toInt(),
+            hudBgColor = 0xF20E3A2A.toInt(),
+            trailColor = 0x80E3F3CF.toInt(),
+        ),
     )
+
+    /** Theme ids in the order the picker shows them, light and dark apart where two would run together. */
+    val SHOWN = listOf(3, 1, 4, 0, 7, 5, 6, 2)
 
     const val ID_AUTO = 3
     const val ID_DYNAMIC = 4
@@ -109,13 +153,13 @@ object FluxThemes {
         }
         return runCatching {
             if (isNight) {
-                val bg = context.getColor(android.R.color.system_neutral1_900)
-                val key = context.getColor(android.R.color.system_neutral1_800)
-                val special = context.getColor(android.R.color.system_neutral2_800)
-                val pressed = context.getColor(android.R.color.system_accent2_700)
-                val text = context.getColor(android.R.color.system_neutral1_50)
-                val hint = context.getColor(android.R.color.system_neutral2_300)
-                val accent = context.getColor(android.R.color.system_accent1_300)
+                val bg = context.getColor(android.R.color.system_accent1_900)
+                val key = context.getColor(android.R.color.system_accent1_700)
+                val special = context.getColor(android.R.color.system_accent1_800)
+                val pressed = context.getColor(android.R.color.system_accent1_600)
+                val text = context.getColor(android.R.color.system_accent1_50)
+                val hint = context.getColor(android.R.color.system_accent1_200)
+                val accent = context.getColor(android.R.color.system_accent1_100)
                 val hud = (0xEB shl 24) or (key and 0x00FFFFFF)
                 val trail = (0x80 shl 24) or (accent and 0x00FFFFFF)
                 KeyboardTheme(
@@ -132,13 +176,13 @@ object FluxThemes {
                     isLight = false,
                 )
             } else {
-                val bg = context.getColor(android.R.color.system_neutral1_100)
-                val key = context.getColor(android.R.color.system_neutral1_10)
-                val special = context.getColor(android.R.color.system_neutral2_200)
-                val pressed = context.getColor(android.R.color.system_accent1_200)
-                val text = context.getColor(android.R.color.system_neutral1_900)
-                val hint = context.getColor(android.R.color.system_neutral2_600)
-                val accent = context.getColor(android.R.color.system_accent1_600)
+                val bg = context.getColor(android.R.color.system_accent1_200)
+                val key = context.getColor(android.R.color.system_accent1_100)
+                val special = context.getColor(android.R.color.system_accent2_100)
+                val pressed = context.getColor(android.R.color.system_accent1_50)
+                val text = context.getColor(android.R.color.system_accent1_900)
+                val hint = context.getColor(android.R.color.system_accent1_700)
+                val accent = context.getColor(android.R.color.system_accent1_800)
                 val hud = (0xF2 shl 24) or (key and 0x00FFFFFF)
                 val trail = (0x70 shl 24) or (accent and 0x00FFFFFF)
                 KeyboardTheme(

@@ -4,7 +4,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 
 /** Theme colours and the paints built from them, shared by the key grid, the overlays and the emoji panel. */
-internal class KeyboardPaints(var theme: KeyboardTheme) {
+internal class KeyboardPaints(var theme: KeyboardTheme, keyFace: Typeface, textFace: Typeface) {
     val background = Paint()
     val key = Paint(Paint.ANTI_ALIAS_FLAG)
     val specialKey = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -17,15 +17,15 @@ internal class KeyboardPaints(var theme: KeyboardTheme) {
     /** Key labels: every user sets size and colour right before drawing. */
     val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = keyFace
     }
     val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.RIGHT
-        typeface = Typeface.DEFAULT
+        typeface = textFace
     }
     val hudText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = keyFace
     }
     val emoji = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER

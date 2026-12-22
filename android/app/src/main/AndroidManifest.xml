@@ -41,14 +41,8 @@
         <activity
             android:name=".CalibrationActivity"
             android:exported="false"
-            android:label="Thumb Calibration"
+            android:label="Calibrate touch"
             android:screenOrientation="portrait" />
-
-        <activity
-            android:name=".BrainInspectorActivity"
-            android:exported="false"
-            android:label="Brain Inspector"
-            android:windowSoftInputMode="adjustResize|stateHidden" />
 
     </application>
 </manifest>

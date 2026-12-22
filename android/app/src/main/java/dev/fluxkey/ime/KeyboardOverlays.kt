@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
+import kotlin.math.max
 import kotlin.math.min
 
 /** Auto-fading pill above the keys: autocorrections, next-word and clipboard chips, undo hints. */
@@ -125,7 +126,9 @@ internal class PunctuationFan(private val kb: KeyboardCanvasView) {
         index = options.lastIndex
         val availW = (layout.dockRight - layout.dockLeft - 8f * density).coerceAtLeast(80f * density)
         val fanW = min(190f * density, availW)
-        val fanH = 42f * density
+        // Covers the row above it to the last corner.
+        val above = layout.keys.filter { it.rect.bottom < anchor.top }.maxByOrNull { it.rect.top }?.rect
+        val fanH = max(42f * density, if (above == null) 0f else anchor.top - 6f * density - above.top + 2f * density)
         val minCx = layout.dockLeft + fanW * 0.5f + 4f * density
         val maxCx = (layout.dockRight - fanW * 0.5f - 4f * density).coerceAtLeast(minCx)
         // Right edge over the `.` key, so the default `,` is under the thumb.
@@ -150,10 +153,14 @@ internal class PunctuationFan(private val kb: KeyboardCanvasView) {
         }
     }
 
-    fun draw(canvas: Canvas, accent: Int) {
+    fun draw(canvas: Canvas) {
         val density = kb.density
         val text = kb.paints.text
-        canvas.drawRoundRect(rect, 10f * density, 10f * density, kb.paints.hudBackground)
+        val theme = kb.paints.theme
+        // Opaque: the letters of the keys underneath would get between the marks.
+        kb.paints.fill.color = theme.keyPressedBgColor
+        canvas.drawRoundRect(rect, 10f * density, 10f * density, kb.paints.fill)
+        kb.renderer.drawEdge(canvas, rect)
 
         val slotW = rect.width() / options.size
         text.textSize = 20f * density
@@ -162,11 +169,11 @@ internal class PunctuationFan(private val kb: KeyboardCanvasView) {
             val sx = rect.left + i * slotW
             if (i == index) {
                 slotRect.set(sx + 3f * density, rect.top + 3f * density, sx + slotW - 3f * density, rect.bottom - 3f * density)
-                kb.paints.fill.color = (0x55 shl 24) or (accent and 0x00FFFFFF)
+                kb.paints.fill.color = theme.keyTextColor
                 canvas.drawRoundRect(slotRect, 7f * density, 7f * density, kb.paints.fill)
-                text.color = accent
+                text.color = theme.keyPressedBgColor
             } else {
-                text.color = kb.paints.theme.keyTextColor
+                text.color = theme.keyTextColor
             }
             canvas.drawText(options[i], sx + slotW * 0.5f, ty, text)
         }

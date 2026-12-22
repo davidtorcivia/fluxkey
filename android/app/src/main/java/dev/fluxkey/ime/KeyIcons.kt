@@ -97,33 +97,26 @@ internal class KeyIcons {
                 c.drawLine(cx + s * 0.76f, cy - s * 0.48f, cx + s * 0.76f, cy + s * 0.48f, strokePaint)
             }
             else -> { // RETURN
-                path.rewind()
-                path.moveTo(cx + s * 0.70f, cy - s * 0.46f)
-                path.lineTo(cx + s * 0.70f, cy + s * 0.16f)
-                path.lineTo(cx - s * 0.68f, cy + s * 0.16f)
-                c.drawPath(path, strokePaint)
-                path.rewind()
-                path.moveTo(cx - s * 0.22f, cy - s * 0.28f)
-                path.lineTo(cx - s * 0.70f, cy + s * 0.16f)
-                path.lineTo(cx - s * 0.22f, cy + s * 0.60f)
+                traceReturn(path, cx, cy, s)
                 c.drawPath(path, strokePaint)
             }
         }
     }
 
+    private fun traceReturn(into: Path, cx: Float, cy: Float, s: Float) {
+        into.rewind()
+        into.moveTo(cx + s * 0.70f, cy - s * 0.46f)
+        into.lineTo(cx + s * 0.70f, cy + s * 0.16f)
+        into.lineTo(cx - s * 0.68f, cy + s * 0.16f)
+        into.moveTo(cx - s * 0.22f, cy - s * 0.28f)
+        into.lineTo(cx - s * 0.70f, cy + s * 0.16f)
+        into.lineTo(cx - s * 0.22f, cy + s * 0.60f)
+    }
+
     private fun drawShift(c: Canvas, cx: Float, cy: Float, s: Float, color: Int, shift: ShiftMode) {
         strokePaint.color = color
         fillPaint.color = color
-        val yOff = if (shift == ShiftMode.CAPS_LOCK) -s * 0.12f else 0f
-        path.rewind()
-        path.moveTo(cx, cy - s * 0.80f + yOff)
-        path.lineTo(cx - s * 0.82f, cy + s * 0.06f + yOff)
-        path.lineTo(cx - s * 0.36f, cy + s * 0.06f + yOff)
-        path.lineTo(cx - s * 0.36f, cy + s * 0.62f + yOff)
-        path.lineTo(cx + s * 0.36f, cy + s * 0.62f + yOff)
-        path.lineTo(cx + s * 0.36f, cy + s * 0.06f + yOff)
-        path.lineTo(cx + s * 0.82f, cy + s * 0.06f + yOff)
-        path.close()
+        traceShift(path, cx, if (shift == ShiftMode.CAPS_LOCK) cy - s * 0.12f else cy, s)
         if (shift == ShiftMode.LOWER) {
             c.drawPath(path, strokePaint)
         } else {
@@ -133,6 +126,28 @@ internal class KeyIcons {
                 c.drawRoundRect(tmpRect, s * 0.11f, s * 0.11f, fillPaint)
             }
         }
+    }
+
+    private fun traceShift(into: Path, cx: Float, cy: Float, s: Float) {
+        into.rewind()
+        into.moveTo(cx, cy - s * 0.80f)
+        into.lineTo(cx - s * 0.82f, cy + s * 0.06f)
+        into.lineTo(cx - s * 0.36f, cy + s * 0.06f)
+        into.lineTo(cx - s * 0.36f, cy + s * 0.62f)
+        into.lineTo(cx + s * 0.36f, cy + s * 0.62f)
+        into.lineTo(cx + s * 0.36f, cy + s * 0.06f)
+        into.lineTo(cx + s * 0.82f, cy + s * 0.06f)
+        into.close()
+    }
+
+    /** The contour of the arrow printed on a shift or return key at rest; nothing for other keys. */
+    fun outline(k: KeySpec, size: Float, into: Path) {
+        when (k.action) {
+            KeyAction.SHIFT -> traceShift(path, k.rect.centerX(), k.rect.centerY(), size)
+            KeyAction.ENTER -> traceReturn(path, k.rect.centerX(), k.rect.centerY(), size)
+            else -> return
+        }
+        strokePaint.getFillPath(path, into)
     }
 
     private fun drawBackspace(c: Canvas, cx: Float, cy: Float, s: Float, color: Int) {

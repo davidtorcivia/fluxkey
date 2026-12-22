@@ -1,681 +1,595 @@
 package dev.fluxkey.ime
 
+import android.animation.ValueAnimator
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.content.res.Resources
+import android.database.ContentObserver
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.view.WindowInsets
+import android.view.Window
+import android.view.WindowInsetsController
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
-import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.ScrollView
-import android.widget.SeekBar
-import android.widget.Switch
-import android.widget.TextView
-import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.io.File
 import java.util.concurrent.Executors
 
-/**
- * Ultra-lean zero-dependency Settings, Live Typing Sandbox, and 1-Click Semantic GGUF Downloader.
- */
+internal enum class SetupState {
+    /** Not turned on in the system's keyboard list. */
+    OFF,
+
+    /** Turned on, but another keyboard is in use. */
+    NOT_CURRENT,
+    READY,
+}
+
+/** The settings: a stack of [Page]s over one keyboard that a camera moves across. */
 class SettingsActivity : Activity() {
+    internal lateinit var prefs: FluxPrefs
+        private set
+    internal lateinit var palette: Palette
+        private set
+    internal lateinit var preview: KeyboardPreview
+        private set
+    internal lateinit var stage: KeyStage
+        private set
+    private lateinit var kit: Kit
+    private lateinit var shell: SettingsShell
 
-    private lateinit var prefs: FluxPrefs
-    private lateinit var statsView: TextView
-    private lateinit var modelStatusView: TextView
-    private lateinit var downloadBtn: Button
-    private lateinit var downloadProgress: ProgressBar
-    private val bgExecutor = Executors.newSingleThreadExecutor()
-    private val downloadListener: (ModelDownloader.State, String?) -> Unit = { state, msg ->
-        runOnUiThread {
-            showDownload(state)
-            msg?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
-        }
+    private class Entry(val route: Route, val arg: String?, var page: Page? = null, var state: Bundle? = null)
+
+    private val stack = ArrayList<Entry>()
+    private val io = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    private var recolor: ValueAnimator? = null
+    private var backCallback: OnBackInvokedCallback? = null
+
+    /** The screen a finger went down on the way back of. */
+    private var backTouchedOn: Entry? = null
+    private var backTakesTouches = true
+
+    // Only touched on [io], where every engine call that can take long runs.
+    private val engine by lazy { NativeEngine() }
+    private val words by lazy { BrainStore.get(this).openSession(engine) }
+    private var engineUsed = false
+    private var lastLoad = BrainLoad.LOADED
+
+    private val fileListener = object : FileWork.Listener {
+        override fun onImport() = refresh()
+        override fun say(text: String) = showMessage(text)
     }
-
-    companion object {
-        private const val REQ_EXPORT_BRAIN = 101
-        private const val REQ_IMPORT_BRAIN = 102
-        private const val REQ_IMPORT_GGUF = 103
-        private const val DOWNLOAD_LABEL = "Download Neural Model (38 MB)"
-    }
-
-    override fun onPause() {
-        // The next instance may already have registered its own.
-        if (ModelDownloader.listener === downloadListener) ModelDownloader.listener = null
-        super.onPause()
-    }
-
-    override fun onDestroy() {
-        bgExecutor.shutdownNow()
-        super.onDestroy()
+    private val downloadListener: (ModelDownloader.State, String?) -> Unit = { _, _ -> runOnUiThread { refresh() } }
+    private val keyboardObserver = object : ContentObserver(main) {
+        override fun onChange(selfChange: Boolean) = refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         prefs = FluxPrefs(this)
-        val dp = resources.displayMetrics.density
-        fun Int.dp(): Int = (this * dp).toInt()
+        palette = Palette.of(FluxThemes.resolve(this, prefs.themeId))
+        setTheme(if (palette.isLight) android.R.style.Theme_DeviceDefault_Light_NoActionBar else android.R.style.Theme_DeviceDefault_NoActionBar)
+        super.onCreate(savedInstanceState)
+        edgeToEdge(window)
+        kit = Kit(this, palette)
+        preview = KeyboardPreview(this, prefs)
+        preview.keyboard.setShift(ShiftMode.LOWER)
+        stage = KeyStage(kit, preview)
+        shell = SettingsShell(kit, stage)
+        shell.back.setOnClickListener {
+            val on = backTouchedOn
+            backTouchedOn = null
+            // Two fingers lifted together: the other one has already left that screen.
+            if (on == null || on === stack.last()) back()
+        }
+        shell.back.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) backTouchedOn = stack.last()
+            // The second half of a double tap on a row that was where the way back appears.
+            !backTakesTouches
+        }
+        shell.onKeyboardClosed = {
+            preview.refresh()
+            refresh()
+        }
+        kit.painted { paintWindow(window, it) }
+        setContentView(shell)
 
-        val basePadH = 18.dp()
-        val basePadTop = 20.dp()
-        val basePadBot = 36.dp()
-        val outer = android.widget.FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-        }
-        val root = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-            isFillViewport = true
-            clipToPadding = false
-            layoutParams = android.widget.FrameLayout.LayoutParams(
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-                android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
-            )
-        }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(basePadH, basePadTop, basePadH, basePadBot)
-        }
-        root.addView(col)
-        outer.addView(root)
-
-        // Apply `WindowInsets.Type.ime()` as `ScrollView` bottomMargin (NOT ScrollView padding!) so
-        // `ScrollView.getHeight()` physically shrinks above the keyboard — enabling Android's native
-        // `computeScrollDeltaToGetChildRectOnScreen()` to auto-slide bottom EditTexts smoothly on API 30-36!
-        var lastImeBot = 0
-        var pendingScrollToFocus = false
-        root.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
-            if (pendingScrollToFocus && bottom != oldBottom) {
-                pendingScrollToFocus = false
-                root.post {
-                    currentFocus?.let { focused ->
-                        val rect = android.graphics.Rect(0, 0, focused.width, focused.height + 24.dp())
-                        focused.requestRectangleOnScreen(rect, false)
-                    }
-                }
+        val routes = savedInstanceState?.getStringArray(STATE_ROUTES)
+        if (routes == null) {
+            stack.add(Entry(Route.MAIN, null))
+        } else {
+            val args = savedInstanceState.getStringArray(STATE_ARGS).orEmpty()
+            routes.forEachIndexed { i, r ->
+                stack.add(Entry(Route.valueOf(r), args.getOrNull(i), state = savedInstanceState.getBundle("$STATE_PAGE$i")))
             }
         }
-        outer.setOnApplyWindowInsetsListener { _, insets ->
-            val (l, t, r, sysBot, imeBot) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                val ime = insets.getInsets(WindowInsets.Type.ime())
-                intArrayOf(sys.left, sys.top, sys.right, sys.bottom, ime.bottom)
-            } else {
-                @Suppress("DEPRECATION")
-                intArrayOf(
-                    insets.systemWindowInsetLeft,
-                    insets.systemWindowInsetTop,
-                    insets.systemWindowInsetRight,
-                    insets.systemWindowInsetBottom,
-                    0,
-                )
-            }
-            val lp = root.layoutParams as android.widget.FrameLayout.LayoutParams
-            if (lp.bottomMargin != imeBot) {
-                if (imeBot > lastImeBot) pendingScrollToFocus = true
-                lp.bottomMargin = imeBot
-                root.layoutParams = lp
-            }
-            col.setPadding(basePadH + l, basePadTop + t, basePadH + r, basePadBot + if (imeBot > 0) 0 else sysBot)
-            lastImeBot = imeBot
-            insets
-        }
+        show(animate = false)
+    }
 
-        col.addView(TextView(this).apply {
-            text = "FluxKey"
-            textSize = 28f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(Color.WHITE)
-        })
-        col.addView(TextView(this).apply {
-            text = "Ultra-fast personal Fleksy-class keyboard · offline typing engine"
-            textSize = 13f
-            setTextColor(Color.parseColor("#8A94A6"))
-            setPadding(0, 2.dp(), 0, 14.dp())
-        })
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putStringArray(STATE_ROUTES, stack.map { it.route.name }.toTypedArray())
+        outState.putStringArray(STATE_ARGS, stack.map { it.arg }.toTypedArray())
+        stack.forEachIndexed { i, e -> outState.putBundle("$STATE_PAGE$i", e.page?.let(::saved) ?: e.state) }
+    }
 
-        // Setup action buttons.
-        val setupRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 14.dp())
-        }
-        setupRow.addView(styledButton("1. Enable FluxKey", "#1A1E29", "#E8EDF5") {
-            startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-        })
-        setupRow.addView(styledButton("2. Switch Keyboard", "#272D3D", "#FFFFFF") {
-            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.showInputMethodPicker()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        col.addView(setupRow)
-
-        // Live Sandbox typing test box!
-        col.addView(sectionTitle("LIVE TEST SANDBOX"))
-        col.addView(EditText(this).apply {
-            hint = "Tap here to test autocorrect on Space, double-space period, swipe left/up/down, 123, and emoji..."
-            setHintTextColor(Color.parseColor("#5D667A"))
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            minLines = 3
-            gravity = Gravity.TOP or Gravity.START
-            setPadding(14.dp(), 12.dp(), 14.dp(), 12.dp())
-            background = roundedBox("#151923", 12f * dp)
-        })
-
-        // Gesture cheat sheet.
-        col.addView(TextView(this).apply {
-            text = "Swipe Left: delete last word (hold to repeat; Swipe Up restores up to 10 words)\n" +
-                "Swipe Right / Space: autocorrect + space (Double Space = . with no timer)\n" +
-                "Swipe Down: cycle autocorrect options or punctuation (works after going back too!)\n" +
-                "Swipe Up: revert + learn word (or flick up on Q-P for 1-0)\n" +
-                "Hold Shift: Caps Lock  |  Hold . + slide: punctuation fan  |  Hold Enter: one-handed"
-            textSize = 12f
-            setLineSpacing(4f * dp, 1f)
-            setTextColor(Color.parseColor("#9BA5B8"))
-            setPadding(4.dp(), 10.dp(), 4.dp(), 12.dp())
-        })
-
-        // Power Tools row: 1-Minute Thumb Calibration & Brain Inspector!
-        val toolsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 8.dp())
-        }
-        toolsRow.addView(styledButton("1-Min Calibration", "#1D2638", "#5CE1E6") {
-            startActivity(Intent(this, CalibrationActivity::class.java))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-        })
-        toolsRow.addView(styledButton("Brain Inspector & Stats", "#1D2638", "#A78BFA") {
-            startActivity(Intent(this, BrainInspectorActivity::class.java))
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        col.addView(toolsRow)
-
-        // Semantic Neural LM (1-Click Auto-Download!).
-        col.addView(sectionTitle("NEURAL LANGUAGE MODEL (OPTIONAL)"))
-        modelStatusView = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.parseColor("#C2CAD8"))
-            setPadding(0, 0, 0, 8.dp())
-        }
-        col.addView(modelStatusView)
-
-        downloadProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 0
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = 8.dp() }
-        }
-        col.addView(downloadProgress)
-
-        col.addView(TextView(this).apply {
-            text = "The download is an unofficial fine-tune of FUTO's English keyboard model, published by a " +
-                "third party. FUTO did not make or endorse it. It is licensed under the FUTO Source First " +
-                "License 1.1-kb: non-commercial use only."
-            textSize = 12f
-            setTextColor(Color.parseColor("#9BA5B8"))
-            setPadding(0, 0, 0, 6.dp())
-        })
-        val linkRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 8.dp())
-        }
-        listOf(
-            "View License" to PinnedModel.FUTO_LICENSE_PAGE,
-            "Model Page" to PinnedModel.FUTO_ENGLISH_TAP_PAGE,
-        ).forEachIndexed { idx, (label, url) ->
-            linkRow.addView(styledButton(label, "#171B24", "#5CE1E6") { openLink(url) }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx == 0) marginEnd = 8.dp()
-                }
-            })
-        }
-        col.addView(linkRow)
-
-        downloadBtn = styledButton(DOWNLOAD_LABEL, "#252C3D", "#FFFFFF") {
-            if (ModelDownloader.state.active) ModelDownloader.cancel() else ModelDownloader.start(this)
-        }
-        col.addView(downloadBtn)
-
-        val modelAltRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 8.dp(), 0, 4.dp())
-        }
-        modelAltRow.addView(styledButton("Import Local .gguf", "#171B24", "#B5C0D4") {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-            }
-            startActivityForResult(intent, REQ_IMPORT_GGUF)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-        })
-        modelAltRow.addView(styledButton("Remove Model", "#171B24", "#B5C0D4") {
-            if (ModelDownloader.state.active) ModelDownloader.cancel()
-            val f = File(filesDir, "semantic_lm.gguf")
-            if (f.exists()) f.delete()
-            prefs.ggufModelPath = ""
-            prefs.ggufImportGen = System.currentTimeMillis()
-            Toast.makeText(this, "Removed GGUF model (built-in fast LM remains active).", Toast.LENGTH_SHORT).show()
-            refreshStats()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        col.addView(modelAltRow)
-
-        // Size & Layout.
-        col.addView(sectionTitle("SIZE & SPACEBAR POSITION"))
-        val heightLabel = TextView(this).apply {
-            text = "Keyboard Height: ${prefs.keyboardHeightDp} dp"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-        }
-        col.addView(heightLabel)
-        col.addView(SeekBar(this).apply {
-            max = 120 // 160..280 dp
-            progress = (prefs.keyboardHeightDp - 160).coerceIn(0, 120)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = 160 + p
-                    prefs.keyboardHeightDp = v
-                    heightLabel.text = "Keyboard Height: $v dp"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        val liftLabel = TextView(this).apply {
-            text = "Bottom Lift (raises Spacebar above edge): ${prefs.bottomLiftDp} dp"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(0, 10.dp(), 0, 0)
-        }
-        col.addView(liftLabel)
-        col.addView(SeekBar(this).apply {
-            max = 56 // 0..56 dp
-            progress = prefs.bottomLiftDp
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    prefs.bottomLiftDp = p
-                    liftLabel.text = "Bottom Lift (raises Spacebar above edge): $p dp"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        col.addView(toggleRow("Ultra-Minimal 3-Row Mode", "Hides bottom spacebar row (123 & emoji stay on row 3)", prefs.minimal3Row) {
-            prefs.minimal3Row = it
-        })
-        col.addView(toggleRow("Double Space for Period", "Double-tap Space or double Swipe Right -> '. '", prefs.doubleSpacePeriod) {
-            prefs.doubleSpacePeriod = it
-        })
-        col.addView(toggleRow("Autocorrect even where apps ask not to", "Off: username, code and similar fields keep exactly what you type", prefs.correctEverywhere) {
-            prefs.correctEverywhere = it
-        })
-        col.addView(toggleRow("Ghost Micro-HUD", "Subtle auto-fading pill for autocorrect, next-word & clipboard chips", prefs.showGhostHud) {
-            prefs.showGhostHud = it
-        })
-        col.addView(toggleRow("Next-Word Ghost Completion", "Shows high-confidence neural next-word chip (tap to insert)", prefs.nextWordGhost) {
-            prefs.nextWordGhost = it
-        })
-        col.addView(toggleRow("Smart Clipboard & OTP Chip", "Shows 5-sec paste chip for recently copied OTPs & links", prefs.clipboardGhost) {
-            prefs.clipboardGhost = it
-        })
-        col.addView(toggleRow("Quick-Flick Numbers (Q–P)", "Flick up on top row for instant 1–0 (yields to Undo/Learn)", prefs.quickFlickNumbers) {
-            prefs.quickFlickNumbers = it
-        })
-        col.addView(toggleRow("120Hz Tap Ripple & Color Pop", "Smooth borderless radial color pop and glyph spring on tap", prefs.keyAnimEnabled) {
-            prefs.keyAnimEnabled = it
-        })
-
-        // One-Handed Quick Dock selector.
-        col.addView(sectionTitle("ONE-HANDED DOCK (OR LONG-PRESS ENTER)"))
-        val ohRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("Full Width", "Dock Left", "Dock Right").forEachIndexed { idx, lbl ->
-            ohRow.addView(styledButton(lbl, "#1A1E29", "#E5EAF2") {
-                prefs.oneHandedMode = idx
-                Toast.makeText(this, "Layout: $lbl", Toast.LENGTH_SHORT).show()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 2) marginEnd = 6.dp()
-                }
-            })
-        }
-        col.addView(ohRow)
-        col.addView(toggleRow("Differentiated Haptics", "Distinct tactile clicks for tap, autocorrect, delete, learn", prefs.hapticsEnabled) {
-            prefs.hapticsEnabled = it
-        })
-        col.addView(toggleRow("Debug X-Ray Gaussians", "Show live learned per-key thumb hit ellipses", prefs.debugXray) {
-            prefs.debugXray = it
-        })
-
-        val swipeLabel = TextView(this).apply {
-            text = "Swipe Gesture Distance: ${prefs.swipeThresholdDp} dp"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setPadding(0, 10.dp(), 0, 0)
-        }
-        col.addView(swipeLabel)
-        col.addView(SeekBar(this).apply {
-            max = 34 // 18..52 dp
-            progress = prefs.swipeThresholdDp - 18
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = 18 + p
-                    prefs.swipeThresholdDp = v
-                    swipeLabel.text = "Swipe Gesture Distance: $v dp"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        // Color Pop Palette picker (with monochrome dark key caps + vibrant tap burst!).
-        col.addView(sectionTitle("TAP COLOR POP"))
-        val popRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val popRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 6.dp(), 0, 0)
-        }
-        ColorPopPalettes.ALL.forEachIndexed { idx, pal ->
-            val hexPreview = String.format("#%06X", pal.previewColor and 0xFFFFFF)
-            val btn = styledButton(pal.name, "#1A1E29", hexPreview) {
-                prefs.colorPopId = idx
-                Toast.makeText(this, "Color Pop: ${pal.name}", Toast.LENGTH_SHORT).show()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx % 3 != 2) marginEnd = 6.dp()
-                }
-            }
-            if (idx < 3) popRow1.addView(btn) else popRow2.addView(btn)
-        }
-        col.addView(popRow1)
-        col.addView(popRow2)
-
-        // Theme picker (static themes + Auto System Dark/Light + Material You Dynamic Monet).
-        col.addView(sectionTitle("THEME"))
-        val themeRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val themeRow2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 6.dp(), 0, 0)
-        }
-        FluxThemes.ALL.forEachIndexed { idx, th ->
-            val btn = styledButton(th.name.split(" ").first(), "#1A1E29", "#E5EAF2") {
-                prefs.themeId = idx
-                Toast.makeText(this, "Theme: ${th.name}", Toast.LENGTH_SHORT).show()
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 2 || idx == 3) marginEnd = 6.dp()
-                }
-            }
-            if (idx < 3) themeRow1.addView(btn) else themeRow2.addView(btn)
-        }
-        col.addView(themeRow1)
-        col.addView(themeRow2)
-
-        // Personal Snippets.
-        col.addView(sectionTitle("PERSONAL TEXT SNIPPETS"))
-        val trigInput = EditText(this).apply {
-            hint = "Trigger (e.g. @@)"
-            setHintTextColor(Color.parseColor("#5D667A"))
-            setTextColor(Color.WHITE)
-            setPadding(12.dp(), 8.dp(), 12.dp(), 8.dp())
-            background = roundedBox("#151923", 10f * dp)
-        }
-        val expInput = EditText(this).apply {
-            hint = "Expansion (e.g. you@domain.com)"
-            setHintTextColor(Color.parseColor("#5D667A"))
-            setTextColor(Color.WHITE)
-            setPadding(12.dp(), 8.dp(), 12.dp(), 8.dp())
-            background = roundedBox("#151923", 10f * dp)
-        }
-        col.addView(trigInput)
-        col.addView(LinearLayout(this).apply { setPadding(0, 6.dp(), 0, 0) })
-        col.addView(expInput)
-        col.addView(styledButton("Save Snippet", "#1A1E29", "#E8EDF5") {
-            val t = trigInput.text.toString().trim()
-            val e = expInput.text.toString().trim()
-            if (t.isNotEmpty()) {
-                prefs.putSnippet(t, e)
-                trigInput.setText("")
-                expInput.setText("")
-                Toast.makeText(this, if (e.isEmpty()) "Removed snippet $t" else "Saved $t -> $e", Toast.LENGTH_SHORT).show()
-                refreshStats()
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = 8.dp()
-            }
-        })
-
-        // Brain backup.
-        col.addView(sectionTitle("PERSONAL BRAIN BACKUP"))
-        statsView = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#A7B2C6"))
-            setPadding(0, 0, 0, 8.dp())
-        }
-        col.addView(statsView)
-
-        val brainRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        brainRow.addView(styledButton("Export Brain", "#1A1E29", "#E5EAF2") {
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/octet-stream"
-                putExtra(Intent.EXTRA_TITLE, "fluxkey_brain.flb")
-            }
-            startActivityForResult(intent, REQ_EXPORT_BRAIN)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = 8.dp()
-            }
-        })
-        brainRow.addView(styledButton("Import Brain", "#1A1E29", "#E5EAF2") {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-            }
-            startActivityForResult(intent, REQ_IMPORT_BRAIN)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        col.addView(brainRow)
-
-        setContentView(outer)
-        refreshStats()
+    private fun saved(page: Page) = Bundle().apply {
+        page.save(this)
+        putInt(STATE_SCROLL, page.view.scrollY)
     }
 
     override fun onResume() {
         super.onResume()
         ModelDownloader.listener = downloadListener
-        showDownload(ModelDownloader.state)
-    }
-
-    private fun showDownload(state: ModelDownloader.State) {
-        downloadProgress.visibility = if (state.active) View.VISIBLE else View.GONE
-        downloadProgress.isIndeterminate = state.percent < 0
-        if (state.percent >= 0) downloadProgress.progress = state.percent
-        refreshStats()
-        if (state.active) downloadBtn.text = state.label
-    }
-
-    private fun openLink(url: String) {
-        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-            .onFailure { Toast.makeText(this, url, Toast.LENGTH_LONG).show() }
-    }
-
-    private fun refreshStats() {
-        val brain = BrainStore.get(this)
-        val size = brain.sizeBytes()
-        val brainKb = if (size > 0L) String.format("%.1f KB", size / 1024.0) else "not saved yet"
-        val damaged = if (brain.hasDamagedFiles()) "\nA damaged brain file was found earlier and set aside." else ""
-        statsView.text = "Local Brain vault: $brainKb · Snippets: ${prefs.getSnippets().size}$damaged"
-
-        val download = ModelDownloader.state
-        val model = prefs.ggufModelPath.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.exists() }
-        val status = if (model != null) {
-            val mb = String.format("%.1f MB", model.length() / (1024.0 * 1024.0))
-            // Both sources end up in the same file. The size tells them apart well enough for a label.
-            val name = if (model.length() == PinnedModel.FUTO_ENGLISH_TAP.sizeBytes) "FUTO English fine-tune" else "Imported model"
-            "Active: $name ($mb)"
-        } else {
-            "Not installed. The built-in lexicon and n-gram model are active."
+        FileWork.listener = fileListener
+        runCatching {
+            contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD), false, keyboardObserver)
         }
-        modelStatusView.text = if (download.error.isEmpty()) status else "$status\n${download.error}"
-        if (!download.active) downloadBtn.text = if (model != null) "Download Again (38 MB)" else DOWNLOAD_LABEL
+        applyTheme(animate = false)
+        preview.refresh()
+        current().onShown()
     }
 
-    @Deprecated("Uses framework activity result for zero-dependency APK")
+    override fun onStop() {
+        matchLaunchScreen()
+        super.onStop()
+    }
+
+    override fun onPause() {
+        // What can no longer be undone from here is done for good.
+        hideMessage()
+        current().onPaused()
+        // The next instance may already have registered its own.
+        if (ModelDownloader.listener === downloadListener) ModelDownloader.listener = null
+        if (FileWork.listener === fileListener) FileWork.listener = null
+        contentResolver.unregisterContentObserver(keyboardObserver)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The system's keyboard picker is a dialog: closing it does not resume this activity.
+        if (hasFocus) refresh()
+    }
+
+    override fun onDestroy() {
+        recolor?.cancel()
+        main.removeCallbacksAndMessages(null)
+        io.execute { if (engineUsed) engine.close() }
+        io.shutdown()
+        super.onDestroy()
+    }
+
+    // ---- Navigation ----
+
+    private fun current(): Page = stack.last().page!!
+
+    internal fun isShowing(page: Page) = stack.lastOrNull()?.page === page
+
+    /** Re-reads the settings on the visible page. */
+    internal fun refresh() {
+        if (!isDestroyed) current().refresh()
+    }
+
+    internal fun open(route: Route, arg: String? = null) {
+        val from = current()
+        closeKeyboard()
+        from.onHidden()
+        stack.add(Entry(route, arg))
+        show(animate = true, from = from, forward = true)
+        current().onShown()
+    }
+
+    /** Leaves the current page; false on the main one. */
+    internal fun back(): Boolean {
+        if (stack.size < 2) return false
+        closeKeyboard()
+        val from = stack.removeAt(stack.lastIndex).page!!
+        from.onHidden()
+        show(animate = true, from = from)
+        current().onShown()
+        return true
+    }
+
+    private fun show(animate: Boolean, from: Page? = null, forward: Boolean = false) {
+        val entry = stack.last()
+        val page = entry.page ?: Page.create(this, entry.route, entry.arg).also { page ->
+            entry.page = page
+            entry.state?.let { state ->
+                page.restore(state)
+                page.view.post { page.view.scrollTo(0, state.getInt(STATE_SCROLL)) }
+            }
+            entry.state = null
+        }
+        page.kit.repaint(palette)
+        title = page.title
+        hideMessage()
+
+        val moves = from != null && animate && motionAllowed()
+        // A page called back while it was leaving carries on from there.
+        val returning = page.view.parent != null
+        shell.pane = page.pane
+        shell.horizon = page.horizon
+        fadeBack(stack.size > 1, moves)
+        page.view.onScrolled = { if (isShowing(page)) shell.scrolled(page.view.scrollY) }
+        from?.onLeave()
+        page.onEnter(moves)
+        stage.look(page.crop, moves)
+        // Only a keyboard shown whole says anything a screen reader user cannot hear from the settings.
+        preview.importantForAccessibility = if (page.pane == Pane.ABOVE) View.IMPORTANT_FOR_ACCESSIBILITY_YES else View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        main.removeCallbacks(clearAway)
+        for (parent in listOf(shell.pages, shell.slot)) for (i in parent.childCount - 1 downTo 0) {
+            val v = parent.getChildAt(i)
+            if (v !== page.view && v !== page.slot && (!moves || v !== from?.view && v !== from?.slot)) {
+                v.animate().cancel()
+                parent.removeViewAt(i)
+            }
+        }
+        from?.view?.takesTouches = false
+        main.removeCallbacks(takeTouches)
+        page.view.takesTouches = !moves
+        backTakesTouches = !moves || !forward
+        if (moves) main.postDelayed(takeTouches, SettingsShell.USABLE_AFTER_MS)
+        shell.pages.show(page.view)
+        page.slot?.let { if (it.parent == null) shell.slot.addView(it) }
+        page.view.requestFocus()
+        page.view.onScrolled()
+        for (v in page.fading) {
+            v.animate().cancel()
+            if (!moves) v.alpha = 1f else {
+                // The new page appears as the picture comes to rest. On a layer, so that a frame of a
+                // fade draws one picture and not the page.
+                if (!returning) v.alpha = 0f
+                v.animate().alpha(1f).setStartDelay(SettingsShell.FADE_IN_AFTER_MS).setDuration(SettingsShell.FADE_IN_MS).withLayer()
+            }
+        }
+        if (moves) {
+            // The old one is gone before the picture has moved far.
+            for (v in from!!.fading) {
+                v.animate().cancel()
+                v.animate().alpha(0f).setStartDelay(0).setDuration(SettingsShell.FADE_OUT_MS).withLayer()
+            }
+            main.postDelayed(clearAway, from.leavesFor)
+        }
+        handleBackOnMain(stack.size > 1)
+    }
+
+    /** Takes away what has left. */
+    private val clearAway = Runnable {
+        val page = current()
+        for (parent in listOf(shell.pages, shell.slot)) for (i in parent.childCount - 1 downTo 0) {
+            if (parent.getChildAt(i).let { it !== page.view && it !== page.slot }) parent.removeViewAt(i)
+        }
+    }
+
+    private fun fadeBack(show: Boolean, animate: Boolean) {
+        val back = shell.back
+        back.animate().cancel()
+        val appears = show && back.visibility != View.VISIBLE
+        back.visibility = if (show) View.VISIBLE else View.GONE
+        back.alpha = 1f
+        if (appears && animate) {
+            back.alpha = 0f
+            back.animate().alpha(1f).setDuration(SettingsShell.FADE_IN_MS)
+        }
+    }
+
+    private val takeTouches = Runnable {
+        current().view.takesTouches = true
+        backTakesTouches = true
+    }
+
+    /** The page on screen wants its crop, or the room for it, in another place. */
+    internal fun reframe(page: Page) {
+        if (!isShowing(page) || shell.horizon == page.horizon) return
+        shell.horizon = page.horizon
+        shell.requestLayout()
+        stage.look(page.crop, motionAllowed(), KeyStage.HOP_MS)
+    }
+
+    /** Height of the picture above the first line of a page that scrolls with it. */
+    internal fun headroom() = shell.headroom
+
+    private fun motionAllowed() = Kit.motionAllowed
+
+    /** Registered only while there is a page to go back to, so that leaving the app stays predictive. */
+    private fun handleBackOnMain(needed: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val old = backCallback
+        if (needed && old == null) {
+            backCallback = OnBackInvokedCallback { back() }.also {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, it)
+            }
+        } else if (!needed && old != null) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(old)
+            backCallback = null
+        }
+    }
+
+    @Deprecated("Still how Android 12 and older report Back")
+    override fun onBackPressed() {
+        @Suppress("DEPRECATION")
+        if (!back()) super.onBackPressed()
+    }
+
+    // ---- Theme ----
+
+    /** Recolours everything on screen to the chosen theme. */
+    internal fun applyTheme(animate: Boolean) {
+        val target = Palette.of(FluxThemes.resolve(this, prefs.themeId))
+        if (target.theme == palette.theme && recolor == null) return
+        recolor?.cancel()
+        recolor = null
+        if (!animate || !motionAllowed()) {
+            paint(target)
+            preview.refresh()
+            return
+        }
+        val start = palette
+        recolor = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 240
+            addUpdateListener {
+                val t = it.animatedValue as Float
+                paint(Palette.mix(start, target, t))
+                if (t >= 1f) {
+                    recolor = null
+                    preview.refresh()
+                }
+            }
+            start()
+        }
+    }
+
+    /** The launch screen of the next start should not flash the opposite brightness. */
+    private fun matchLaunchScreen() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        runCatching {
+            splashScreen.setSplashScreenTheme(if (palette.isLight) android.R.style.Theme_DeviceDefault_Light_NoActionBar else Resources.ID_NULL)
+        }
+    }
+
+    private fun paint(p: Palette) {
+        palette = p
+        kit.repaint(p)
+        current().kit.repaint(p)
+        preview.paint(p.theme)
+    }
+
+    // ---- Setup ----
+
+    private val inputMethods get() = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+
+    internal fun setupState(): SetupState {
+        val imm = inputMethods
+        if (imm.enabledInputMethodList.none { it.packageName == packageName }) return SetupState.OFF
+        val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) imm.currentInputMethodInfo?.packageName else null
+        val inUse = current ?: Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/')
+        return if (inUse == packageName) SetupState.READY else SetupState.NOT_CURRENT
+    }
+
+    internal fun openKeyboardList() {
+        runCatching { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+            .onFailure { showMessage("Turn on FluxKey in the system settings, under keyboards.") }
+    }
+
+    internal fun pickKeyboard() = inputMethods.showInputMethodPicker()
+
+    internal fun openKeyboardFor(field: View) {
+        field.requestFocus()
+        // The window accepts the request only once the field has been laid out.
+        field.post { inputMethods.showSoftInput(field, 0) }
+    }
+
+    private fun closeKeyboard() {
+        inputMethods.hideSoftInputFromWindow(shell.windowToken, 0)
+    }
+
+    // ---- Learned words ----
+
+    /** Reads the newest words, including what the keyboard has not saved yet. */
+    internal fun loadWords(then: (BrainInspectorData) -> Unit) = background(
+        job = {
+            engineUsed = true
+            val load = words.load()
+            engine.brainInspector() to load
+        },
+        then = { (data, load) ->
+            then(data)
+            if (load != lastLoad) when (load) {
+                BrainLoad.RECOVERED -> showMessage("Your saved words were damaged. These are from the time before.")
+                BrainLoad.DAMAGED -> showMessage("Your saved words were damaged and could not be read.")
+                BrainLoad.FAILED -> showMessage("Your words could not be read.")
+                BrainLoad.LOADED, BrainLoad.NO_FILE -> {}
+            }
+            lastLoad = load
+        },
+    )
+
+    internal fun editWords(change: (NativeEngine) -> Unit, then: (BrainInspectorData, saved: Boolean) -> Unit) = background(
+        job = {
+            engineUsed = true
+            val saved = words.update { change(engine) }
+            engine.brainInspector() to saved
+        },
+        then = { (data, saved) -> then(data, saved) },
+    )
+
+    /** Runs [job] off the main thread and hands its result to [then] if the settings are still open. */
+    private fun <T> background(job: () -> T, then: (T) -> Unit) {
+        io.execute {
+            val result = job()
+            runOnUiThread { if (!isDestroyed) then(result) }
+        }
+    }
+
+    // ---- Files ----
+
+    internal fun modelFile(): File? = prefs.ggufModelPath.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.exists() }
+
+    internal fun removeModel() {
+        File(filesDir, MODEL_FILE).delete()
+        prefs.ggufModelPath = ""
+        prefs.ggufImportGen = System.currentTimeMillis()
+        FileWork.importStatus = ""
+        ModelDownloader.clearError()
+    }
+
+    internal fun pickModel() = openDocument(REQ_IMPORT_MODEL)
+    internal fun pickImport() = openDocument(REQ_IMPORT_BACKUP)
+
+    internal fun pickExport() = pick(
+        Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_TITLE, "fluxkey-backup.flb")
+        },
+        REQ_EXPORT_BACKUP,
+    )
+
+    private fun openDocument(request: Int) = pick(
+        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        },
+        request,
+    )
+
+    private fun pick(intent: Intent, request: Int) {
+        runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, request)
+        }.onFailure { showMessage("There is no app to choose files with.") }
+    }
+
+    internal fun openLink(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.onFailure { showMessage(url) }
+    }
+
+    @Deprecated("The replacement is not part of the framework")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) return
-        val uri: Uri = data?.data ?: return
-
+        val uri = data?.data ?: return
         when (requestCode) {
-            REQ_EXPORT_BRAIN -> runInBackground {
-                val bytes = BrainStore.get(this).export()
-                    ?: return@runInBackground "Type a few words first to initialize your brain!"
-                // "wt" because plain "w" may leave the tail of a longer file that is being replaced.
-                val out = runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull()
-                    ?: contentResolver.openOutputStream(uri)
-                    ?: return@runInBackground "Could not write to the selected file."
-                out.use { it.write(bytes) }
-                "Exported FluxKey Brain!"
-            }
-            REQ_IMPORT_BRAIN -> runInBackground {
-                val input = contentResolver.openInputStream(uri)
-                    ?: return@runInBackground "Could not read the selected file."
-                when (input.use { BrainStore.get(this).importFrom(it) }) {
-                    BrainImport.IMPORTED -> "Imported FluxKey Brain!"
-                    BrainImport.NOT_A_BRAIN, BrainImport.TOO_LARGE ->
-                        "Not imported: this file is damaged or not a FluxKey brain. Your current brain is unchanged."
-                    BrainImport.SAVE_FAILED -> "Not imported: could not save the file."
-                }
-            }
-            REQ_IMPORT_GGUF -> {
-                if (ModelDownloader.state.active) {
-                    Toast.makeText(this, "Wait for active model download to finish first.", Toast.LENGTH_SHORT).show()
-                    return
-                }
-                Toast.makeText(this, "Checking the model...", Toast.LENGTH_SHORT).show()
-                runInBackground { importGguf(uri) }
-            }
+            REQ_EXPORT_BACKUP -> FileWork.export(this, uri, io)
+            REQ_IMPORT_BACKUP -> FileWork.import(this, uri, io)
+            REQ_IMPORT_MODEL -> FileWork.importModel(this, uri, io)
         }
     }
 
-    private fun importGguf(uri: Uri): String {
-        val tmp = File(filesDir, "semantic_lm_import.gguf.tmp")
-        val dest = File(filesDir, "semantic_lm.gguf")
-        try {
-            val input = contentResolver.openInputStream(uri) ?: return "Could not read the selected file."
-            input.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
-            // Try it before replacing a model that works.
-            if (NativeEngine().use { it.loadGgufFile(tmp.path) } <= 0) {
-                return "Not imported: this is not a GGUF model FluxKey can run."
+    // ---- Message bar ----
+
+    private val hideMessageLater = Runnable { hideMessage() }
+    private var onMessageGone: (() -> Unit)? = null
+
+    /** Says something the screen does not already show. */
+    internal fun showMessage(text: String) = showMessage(text, null) {}
+
+    /** [onGone] runs once the message has left without its [action] being used. */
+    internal fun showMessage(text: String, action: String?, onGone: (() -> Unit)? = null, onAction: () -> Unit) {
+        hideMessage()
+        onMessageGone = onGone
+        val bar = MessageBar(Kit(this, palette), text, action, shell.messageInset) {
+            onMessageGone = null
+            hideMessage()
+            onAction()
+        }
+        shell.message.addView(bar)
+        val a11y = getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
+        val flags = AccessibilityManager.FLAG_CONTENT_TEXT or (if (action != null) AccessibilityManager.FLAG_CONTENT_CONTROLS else 0)
+        main.postDelayed(hideMessageLater, a11y.getRecommendedTimeoutMillis(6000, flags).toLong())
+    }
+
+    private fun hideMessage() {
+        main.removeCallbacks(hideMessageLater)
+        shell.message.removeAllViews()
+        onMessageGone?.let {
+            onMessageGone = null
+            it()
+        }
+    }
+
+    companion object {
+        private const val REQ_EXPORT_BACKUP = 101
+        private const val REQ_IMPORT_BACKUP = 102
+        private const val REQ_IMPORT_MODEL = 103
+        internal const val MODEL_FILE = "semantic_lm.gguf"
+        private const val STATE_ROUTES = "routes"
+        private const val STATE_ARGS = "args"
+        private const val STATE_PAGE = "page"
+        private const val STATE_SCROLL = "scroll"
+
+        internal fun edgeToEdge(window: Window) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.setDecorFitsSystemWindows(false)
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             }
-            if (!tmp.renameTo(dest)) return "Could not save the model."
-            prefs.ggufModelPath = dest.absolutePath
-            prefs.ggufImportGen = System.currentTimeMillis()
-            return "Model imported. It activates when the keyboard opens next."
-        } finally {
-            tmp.delete()
+            @Suppress("DEPRECATION")
+            window.statusBarColor = 0
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = 0
+            window.decorView.isForceDarkAllowed = false
         }
-    }
 
-    /** Runs [job] off the main thread, then shows the message it returns. */
-    private fun runInBackground(job: () -> String) {
-        bgExecutor.execute {
-            val msg = runCatching(job).getOrElse { "Failed: ${it.message ?: it.javaClass.simpleName}" }
-            runOnUiThread {
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                if (!isDestroyed) refreshStats()
+        internal fun paintWindow(window: Window, p: Palette) {
+            window.setBackgroundDrawable(ColorDrawable(p.background))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (p.isLight) light else 0, light)
+            } else {
+                @Suppress("DEPRECATION")
+                val light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                @Suppress("DEPRECATION")
+                window.decorView.run { systemUiVisibility = if (p.isLight) systemUiVisibility or light else systemUiVisibility and light.inv() }
             }
         }
     }
+}
 
-    private fun sectionTitle(title: String): TextView {
-        val dp = resources.displayMetrics.density
-        return TextView(this).apply {
-            text = title
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
-            letterSpacing = 0.08f
-            setTextColor(Color.parseColor("#8A94A6"))
-            setPadding(0, (16 * dp).toInt(), 0, (8 * dp).toInt())
+/**
+ * A sentence and at most one action, in inverted colours. It lies on the page colour from side to side,
+ * so that nothing of the row underneath looks out around it.
+ */
+private class MessageBar(kit: Kit, text: String, action: String?, below: Int, onAction: () -> Unit) : FrameLayout(kit.context) {
+    init {
+        kit.painted { setBackgroundColor(it.background) }
+        val bar = LinearLayout(context)
+        bar.gravity = Gravity.CENTER_VERTICAL
+        bar.minimumHeight = kit.dp(Kit.BAR)
+        bar.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        bar.addView(kit.text(16f, color = Palette::background).apply {
+            this.text = text
+            setPadding(kit.dp(16), kit.dp(12), kit.dp(16), kit.dp(12))
+        }, LinearLayout.LayoutParams(0, Kit.WRAP, 1f))
+        if (action != null) {
+            bar.addView(kit.textButton(action, onAction).apply { kit.painted { setTextColor(it.background) } })
         }
+        kit.painted { bar.background = kit.rounded(it.text, Kit.KEY) }
+        // As wide as the column of the page.
+        val column = Column(context, kit.dp(SettingsShell.MAX_CONTENT_DP))
+        column.addView(bar, LinearLayout.LayoutParams(Kit.MATCH, Kit.WRAP).apply {
+            setMargins(kit.dp(Kit.INSET), kit.dp(12), kit.dp(Kit.INSET), kit.dp(12) + below)
+        })
+        addView(column)
     }
 
-    private fun toggleRow(title: String, subtitle: String, initial: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
-        val dp = resources.displayMetrics.density
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
-
-            val textCol = LinearLayout(this@SettingsActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            textCol.addView(TextView(this@SettingsActivity).apply {
-                text = title
-                textSize = 14.5f
-                setTextColor(Color.WHITE)
-            })
-            textCol.addView(TextView(this@SettingsActivity).apply {
-                text = subtitle
-                textSize = 12f
-                setTextColor(Color.parseColor("#7D889E"))
-            })
-            addView(textCol)
-
-            addView(Switch(this@SettingsActivity).apply {
-                isChecked = initial
-                setOnCheckedChangeListener { _, checked -> onChange(checked) }
-            })
-        }
-    }
-
-    private fun styledButton(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): Button {
-        val dp = resources.displayMetrics.density
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 13.5f
-            setTextColor(Color.parseColor(fgHex))
-            background = roundedBox(bgHex, 10f * dp)
-            setPadding((10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt(), (10 * dp).toInt())
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun roundedBox(hex: String, radiusPx: Float): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(Color.parseColor(hex))
-            cornerRadius = radiusPx
-        }
+    /** What it covers cannot be touched either. */
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent) = true
 }

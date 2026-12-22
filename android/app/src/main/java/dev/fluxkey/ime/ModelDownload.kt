@@ -111,6 +111,11 @@ object ModelDownloader {
         if (c != null) Thread { c.disconnect() }.start()
     }
 
+    /** The last failure has been seen, or no longer matters. */
+    fun clearError() = synchronized(this) {
+        if (!state.active) state = State()
+    }
+
     private fun isCancelled(): Boolean = synchronized(this) { cancelled }
 
     private fun run(app: Context) {

@@ -1,28 +1,24 @@
 package dev.fluxkey.ime
 
 import android.app.Activity
-import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
-import android.text.style.StyleSpan
-import android.view.Gravity
+import android.view.View
 import android.view.WindowInsets
-import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * 1-Minute Blind Typing Calibration Mini-Game:
- * Uses the exact real KeyboardCanvasView geometry to capture your real thumb offsets across
- * all 26 letters a..z in ~60 seconds and immediately trains your posture-aware 2D Gaussians!
+ * Learns where the user's thumbs really land: sentences are typed on the user's own keyboard, and each
+ * finished word trains the touch model for the letters in it.
  */
 class CalibrationActivity : Activity(), KeyboardListener {
 
@@ -31,10 +27,12 @@ class CalibrationActivity : Activity(), KeyboardListener {
     private val engine = NativeEngine()
     private lateinit var brain: BrainStore.Session
 
+    private lateinit var kit: Kit
     private lateinit var progressBar: ProgressBar
-    private lateinit var metaView: TextView
+    private lateinit var wordView: WordPoster
     private lateinit var sentenceView: TextView
-    private lateinit var typedEchoView: TextView
+    private lateinit var advice: TextView
+    private lateinit var doneButton: View
     private lateinit var keyboardView: KeyboardCanvasView
 
     private val sentences = listOf(
@@ -51,131 +49,89 @@ class CalibrationActivity : Activity(), KeyboardListener {
     private var sentIdx = 0
     private var wordIdx = 0
     private var wordsDone = 0
-    private var charsDone = 0
-    private var startMs = 0L
     private var savedOnExit = false
     private val trainedWords = ArrayList<TrainedWord>()
     private val curTaps = ArrayList<Float>(48) // packed [x, y, orientation]
     private val curTimestamps = ArrayList<Long>(16)
     private val curEcho = StringBuilder()
 
+    /** Words from before a restart, until the keyboard is there to train them on. */
+    private var restored = emptyList<TrainedWord>()
+
     private class TrainedWord(val expected: String, val taps: FloatArray, val timestamps: LongArray)
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
         prefs = FluxPrefs(this)
+        val palette = Palette.of(FluxThemes.resolve(this, prefs.themeId))
+        setTheme(if (palette.isLight) android.R.style.Theme_DeviceDefault_Light_NoActionBar else android.R.style.Theme_DeviceDefault_NoActionBar)
+        super.onCreate(savedInstanceState)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
-        val dp = resources.displayMetrics.density
-        fun Int.dp(): Int = (this * dp).toInt()
-
         // Load existing brain so calibration refines rather than overwrites existing learned words!
         brain = BrainStore.get(this).openSession(engine)
         brain.load()
         engine.setOneHandedMode(prefs.oneHandedMode)
+        savedInstanceState?.let(::resume)
 
+        SettingsActivity.edgeToEdge(window)
+        kit = Kit(this, palette)
+        kit.painted { SettingsActivity.paintWindow(window, it) }
+
+        doneButton = kit.textButton("Done") { finishAndSave() }
+        // On a phone held sideways, the word takes the place of the title.
+        val low = resources.configuration.screenHeightDp < 480
+        wordView = WordPoster(kit, low)
+        progressBar = kit.progress(sentences.sumOf { it.split(' ').size })
+        sentenceView = kit.text(22f, color = Palette::secondary).apply {
+            setLineSpacing(kit.dp(4f), 1f)
+            setPadding(kit.dp(Kit.INSET), kit.dp(16), kit.dp(Kit.INSET), kit.dp(8))
+        }
+        advice = kit.note("Type at your usual speed and leave the mistakes in.")
+
+        val header = kit.header(if (low) "" else "Calibrate touch", ::leave, doneButton)
+        // The way back is read first, wherever the word is.
+        header.getChildAt(0).run {
+            id = View.generateViewId()
+            wordView.accessibilityTraversalAfter = id
+        }
+        val poster = FrameLayout(this).apply {
+            kit.painted { setBackgroundColor(it.theme.keyBgColor) }
+            addView(header, FrameLayout.LayoutParams(Kit.MATCH, Kit.WRAP))
+            addView(wordView, FrameLayout.LayoutParams(Kit.MATCH, Kit.MATCH).apply { topMargin = if (low) 0 else kit.dp(60) })
+        }
+        val column = BelowTheFold(kit).apply {
+            addView(progressBar, LinearLayout.LayoutParams(Kit.MATCH, kit.dp(4)).apply { setMargins(kit.dp(Kit.INSET), kit.dp(20), kit.dp(Kit.INSET), 0) })
+            addView(sentenceView)
+            addView(advice)
+            addView(kit.switch("Show where each key is hit", read = { prefs.debugXray }) {
+                prefs.debugXray = it
+                showTouchMap()
+            })
+        }
+        val scroll = PageScroll(kit, column).apply { accessibilityPaneTitle = "Calibrate touch" }
+
+        keyboardView = KeyboardCanvasView(this, prefs, this).apply { setShift(ShiftMode.LOWER) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0D0F14"))
-        }
-
-        val basePadH = 18.dp()
-        val basePadTop = 18.dp()
-        val basePadBot = 12.dp()
-        val topArea = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(basePadH, basePadTop, basePadH, basePadBot)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
+            // The word to type gets what the sentence and the keyboard leave, which is most of it.
+            addView(poster, LinearLayout.LayoutParams(Kit.MATCH, 0, 1.45f))
+            addView(scroll, LinearLayout.LayoutParams(Kit.MATCH, 0, 1f))
+            addView(keyboardView, LinearLayout.LayoutParams(Kit.MATCH, Kit.WRAP))
             setOnApplyWindowInsetsListener { v, insets ->
-                val (l, t, r) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val top: Int
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val b = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                    Triple(b.left, b.top, b.right)
+                    v.setPadding(b.left, 0, b.right, 0)
+                    top = b.top
                 } else {
                     @Suppress("DEPRECATION")
-                    Triple(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight)
+                    v.setPadding(insets.systemWindowInsetLeft, 0, insets.systemWindowInsetRight, 0)
+                    @Suppress("DEPRECATION")
+                    top = insets.systemWindowInsetTop
                 }
-                v.setPadding(basePadH + l, basePadTop + t, basePadH + r, basePadBot)
+                poster.setPadding(0, top, 0, 0)
                 insets
             }
         }
-
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        headerRow.addView(TextView(this).apply {
-            text = "1-Minute Thumb Calibration"
-            textSize = 20f
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        headerRow.addView(Button(this).apply {
-            text = "Save & Exit"
-            isAllCaps = false
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#232938"))
-                cornerRadius = 8f * dp
-            }
-            setPadding(12.dp(), 6.dp(), 12.dp(), 6.dp())
-            setOnClickListener { finishAndSave() }
-        })
-        topArea.addView(headerRow)
-
-        topArea.addView(TextView(this).apply {
-            text = "Type fast and sloppy — don't worry about typos! Hit Space or Swipe Right after each word."
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#8A94A6"))
-            setPadding(0, 6.dp(), 0, 12.dp())
-        })
-
-        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = sentences.sumOf { it.split(' ').size }
-            progress = 0
-        }
-        topArea.addView(progressBar)
-
-        metaView = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#5CE1E6"))
-            setPadding(0, 8.dp(), 0, 14.dp())
-        }
-        topArea.addView(metaView)
-
-        sentenceView = TextView(this).apply {
-            textSize = 22f
-            setLineSpacing(6f * dp, 1f)
-            setPadding(14.dp(), 16.dp(), 14.dp(), 16.dp())
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#151923"))
-                cornerRadius = 12f * dp
-            }
-        }
-        topArea.addView(sentenceView)
-
-        typedEchoView = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.parseColor("#A7B2C6"))
-            gravity = Gravity.CENTER
-            setPadding(0, 14.dp(), 0, 0)
-        }
-        topArea.addView(typedEchoView)
-
-        root.addView(topArea)
-
-        keyboardView = KeyboardCanvasView(this, prefs, this).apply {
-            setShift(ShiftMode.LOWER)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
-        }
-        root.addView(keyboardView)
 
         setContentView(root)
         // Predictive Back on Android 13-16 (targetSdk=36) skips deprecated `onBackPressed()`:
@@ -183,11 +139,43 @@ class CalibrationActivity : Activity(), KeyboardListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-            ) {
-                if (wordsDone > 0 && !savedOnExit) finishAndSave() else finish()
-            }
+            ) { leave() }
         }
+        showTouchMap()
         renderSentence()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putIntArray(STATE_AT, intArrayOf(sentIdx, wordIdx))
+        outState.putStringArray(STATE_WORDS, trainedWords.map { it.expected }.toTypedArray())
+        trainedWords.forEachIndexed { i, w ->
+            outState.putFloatArray("$STATE_TAPS$i", w.taps)
+            outState.putLongArray("$STATE_TIMES$i", w.timestamps)
+        }
+    }
+
+    /** Goes on where the activity was before the system took it away: what was typed so far is kept. */
+    private fun resume(state: Bundle) {
+        val (sentence, word) = state.getIntArray(STATE_AT) ?: return
+        sentIdx = sentence.coerceIn(sentences.indices)
+        wordIdx = word.coerceIn(currentWords().indices)
+        state.getStringArray(STATE_WORDS)?.forEachIndexed { i, expected ->
+            val taps = state.getFloatArray("$STATE_TAPS$i") ?: return@forEachIndexed
+            val times = state.getLongArray("$STATE_TIMES$i") ?: return@forEachIndexed
+            trainedWords.add(TrainedWord(expected, taps, times))
+        }
+        restored = trainedWords.toList()
+        wordsDone = trainedWords.size
+    }
+
+    private fun leave() {
+        if (wordsDone > 0 && !savedOnExit) finishAndSave() else finish()
+    }
+
+    private fun showTouchMap() {
+        keyboardView.updateXrayGaussians(if (prefs.debugXray) engine.debugGaussians() else emptyList())
+        keyboardView.invalidate()
     }
 
     override fun onPause() {
@@ -220,26 +208,17 @@ class CalibrationActivity : Activity(), KeyboardListener {
         for (i in words.indices) {
             val start = sb.length
             sb.append(words[i])
-            val end = sb.length
-            val color = when {
-                i < wordIdx -> Color.parseColor("#475569")
-                i == wordIdx -> Color.WHITE
-                else -> Color.parseColor("#8A94A6")
-            }
-            sb.setSpan(ForegroundColorSpan(color), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             if (i == wordIdx) {
-                sb.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(ForegroundColorSpan(kit.palette.text), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (i < words.lastIndex) sb.append(' ')
         }
         sentenceView.text = sb
-        typedEchoView.text = if (curEcho.isEmpty()) "Target: ${words[wordIdx]}" else curEcho.toString()
-
-        val elapsedMin = if (startMs > 0L) ((SystemClock.uptimeMillis() - startMs) / 60_000.0).coerceAtLeast(0.02) else 0.0
-        val wpm = if (elapsedMin > 0.0) ((charsDone / 5.0) / elapsedMin).toInt() else 0
-        val calKeys = engine.brainInspector().calibratedKeys
-        metaView.text = "Sentence ${sentIdx + 1}/${sentences.size}  ·  $wpm WPM  ·  $calKeys/26 keys calibrated"
+        wordView.show(words[wordIdx], curEcho.length)
+        // Once it has been followed, it is in the way.
+        advice.visibility = if (wordsDone == 0) View.VISIBLE else View.GONE
         progressBar.progress = wordsDone
+        doneButton.visibility = if (wordsDone > 0) View.VISIBLE else View.INVISIBLE
     }
 
     private fun commitCalibrationWord() {
@@ -249,7 +228,6 @@ class CalibrationActivity : Activity(), KeyboardListener {
         val tsArr = LongArray(curTimestamps.size) { curTimestamps[it] }
         engine.calibrateWord(expected, arr, tsArr)
         trainedWords.add(TrainedWord(expected, arr, tsArr))
-        charsDone += expected.length + 1
         wordsDone++
         curTaps.clear()
         curTimestamps.clear()
@@ -264,9 +242,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
                 return
             }
         }
-        if (prefs.debugXray) {
-            keyboardView.updateXrayGaussians(engine.debugGaussians())
-        }
+        showTouchMap()
         renderSentence()
     }
 
@@ -281,15 +257,10 @@ class CalibrationActivity : Activity(), KeyboardListener {
 
     private fun finishAndSave() {
         if (savedOnExit) return
-        if (wordsDone > 0) {
-            val msg = if (persistCalibrationSilently()) {
-                "Thumb calibration saved ($wordsDone words trained)!"
-            } else {
-                "Could not save the calibration."
-            }
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-        } else {
+        if (wordsDone == 0) {
             savedOnExit = true
+        } else if (!persistCalibrationSilently()) {
+            Toast.makeText(this, "The calibration could not be saved.", Toast.LENGTH_LONG).show()
         }
         finish()
     }
@@ -307,13 +278,12 @@ class CalibrationActivity : Activity(), KeyboardListener {
         orientation: Float,
         fallbackChar: Char,
     ) {
-        if (startMs == 0L) startMs = SystemClock.uptimeMillis()
         curTaps.add(normX)
         curTaps.add(normY)
         curTaps.add(orientation)
         curTimestamps.add(timestampMs)
         curEcho.append(fallbackChar)
-        typedEchoView.text = curEcho.toString()
+        wordView.show(currentWords()[wordIdx], curEcho.length)
     }
 
     override fun onSpaceTap(timestampMs: Long) {
@@ -364,5 +334,84 @@ class CalibrationActivity : Activity(), KeyboardListener {
     override fun onFanTick() { haptics.cursorTick() }
     override fun onLetterLayoutChanged(chars: String, rects: FloatArray) {
         engine.setLayout(chars, rects)
+        // What was typed before a restart means something only on the keys it was typed on.
+        for (w in restored) engine.calibrateWord(w.expected, w.taps, w.timestamps)
+        restored = emptyList()
+    }
+
+    private companion object {
+        const val STATE_AT = "at"
+        const val STATE_WORDS = "words"
+        const val STATE_TAPS = "taps"
+        const val STATE_TIMES = "times"
+    }
+}
+
+/** A column whose last line is either in view as a whole or has to be scrolled to, never cut through. */
+private class BelowTheFold(kit: Kit) : LinearLayout(kit.context) {
+    init {
+        orientation = VERTICAL
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val last = getChildAt(childCount - 1)
+        val params = last.layoutParams as MarginLayoutParams
+        params.topMargin = 0
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        val room = MeasureSpec.getSize(heightMeasureSpec)
+        val above = measuredHeight - last.measuredHeight
+        if (measuredHeight <= room || above >= room) return
+        params.topMargin = room - above
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}
+
+/** The word to type, as large as the room allows. Its letters light up one by one as keys are hit. */
+internal class WordPoster(kit: Kit, low: Boolean) : View(kit.context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Lettering.keys(context)
+        letterSpacing = -0.03f
+    }
+    private val end = kit.dp(if (low) 96f else Kit.INSET.toFloat())
+    private val air = kit.dp(8f)
+    private val largest = kit.dp(168f)
+    private val baseline = kit.dp(if (low) 20f else 44f)
+    private val start = if (low) kit.dp(SettingsShell.BACK_END.toFloat()) else kit.dp(Kit.INSET.toFloat())
+    private var word = ""
+    private var typed = 0
+    private var bright = 0
+    private var dim = 0
+
+    init {
+        accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+        kit.painted {
+            bright = it.text
+            dim = it.secondary.withAlpha(0.45f)
+            invalidate()
+        }
+    }
+
+    fun show(word: String, typed: Int) {
+        if (word != this.word) contentDescription = "Type $word"
+        this.word = word
+        this.typed = typed
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        // As large as it fits between the title and the page, on a line that never moves.
+        val y = height - baseline
+        paint.textSize = 100f
+        paint.textSize = minOf(largest, 100f * (width - start - end) / paint.measureText(word).coerceAtLeast(1f), (y - air) / ASCENDER)
+        val cut = start + paint.measureText(word, 0, typed.coerceAtMost(word.length))
+        paint.color = bright
+        canvas.drawText(word, 0, typed.coerceAtMost(word.length), start, y, paint)
+        paint.color = dim
+        canvas.drawText(word, typed.coerceAtMost(word.length), word.length, cut, y, paint)
+    }
+
+    private companion object {
+        /** Height of the tallest letters, as a share of the text size. */
+        const val ASCENDER = 0.75f
     }
 }

@@ -1,16 +1,14 @@
 package dev.fluxkey.ime
 
-import android.app.Activity
-import android.content.Intent
 import android.net.Uri
 import android.os.Looper
-import android.view.View
-import android.view.ViewGroup
 import android.widget.Switch
-import android.widget.TextView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNoException
 import org.junit.Before
@@ -20,10 +18,12 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
-import org.robolectric.shadows.ShadowToast
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.io.File
-import java.util.concurrent.ExecutorService
+import java.time.Duration
 
 /** Needs the host build of `libfluxkey`, see [FluxKeyImeServiceTest]. */
 @RunWith(RobolectricTestRunner::class)
@@ -44,85 +44,206 @@ class ActivitiesTest {
     private fun brainWith(vararg words: String) =
         NativeEngine().use { e -> words.forEach { e.learnWord(it) }; e.saveBrain() }
 
+    /** Types [word], and takes back what it is corrected to. */
+    private fun turnDown(e: NativeEngine, word: String) {
+        val assets = File(System.getProperty("fluxkey.assets") ?: "src/main/assets")
+        e.loadLexicon(File(assets, "lexicon.flx").readBytes())
+        val rows = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+        val inset = floatArrayOf(0f, 0.5f, 1.5f)
+        val rects = rows.flatMapIndexed { r, row -> row.indices.flatMap { listOf((it + 0.5f + inset[r]) / 10f, (r + 0.5f) / 3f, 0.09f, 0.3f) } }.toFloatArray()
+        val chars = rows.joinToString("")
+        e.setLayout(chars, rects)
+        word.forEachIndexed { i, c -> chars.indexOf(c).let { e.pushTap(rects[it * 4], rects[it * 4 + 1], 100L * i, 0.1f, 0.1f, 0f, LetterCase.LOWER) } }
+        assertTrue(e.commitWord(2000).autocorrected)
+        e.revertAndLearn()
+        e.flushPendingObs()
+    }
+
     private fun learned() = NativeEngine().use { e ->
         assertTrue(e.loadBrain(brainFile.readBytes()))
         e.brainInspector().learned.map { it.word }.toSet()
     }
 
-    private fun Activity.views(): List<View> {
-        fun walk(v: View): List<View> =
-            listOf(v) + ((v as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { walk(g.getChildAt(it)) } }.orEmpty())
-        return walk(window.decorView)
-    }
+    private fun settings(vararg path: String): SettingsActivity =
+        Robolectric.buildActivity(SettingsActivity::class.java).setup().get().apply {
+            settle()
+            path.forEach(::tap)
+        }
 
-    private fun Activity.text() = views().filterIsInstance<TextView>().joinToString("\n") { it.text }
-
-    private fun Activity.click(label: String) =
-        views().filterIsInstance<TextView>().first { it.text.toString() == label }.performClick()
-
-    /** Hands the picked document to Settings and returns the message it shows. */
-    private fun SettingsActivity.pick(request: Int): String {
-        SettingsActivity::class.java
-            .getDeclaredMethod("onActivityResult", Int::class.java, Int::class.java, Intent::class.java)
-            .apply { isAccessible = true }
-            .invoke(this, request, Activity.RESULT_OK, Intent().setData(uri))
-        val f = SettingsActivity::class.java.getDeclaredField("bgExecutor").apply { isAccessible = true }
-        (f.get(this) as ExecutorService).submit {}.get()
-        shadowOf(Looper.getMainLooper()).idle()
-        return ShadowToast.getTextOfLatestToast()
-    }
-
-    @Test fun `settings show the model's origin and the correction switch`() {
-        val a = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
-        assertTrue("unofficial fine-tune of FUTO" in a.text())
-        assertTrue("non-commercial" in a.text())
-        a.click("View License")
+    @Test fun `the model page states where the model is from`() {
+        val a = settings("Language model")
+        assertTrue("unofficial fine-tune of FUTO" in a.shownText())
+        assertTrue("non-commercial" in a.shownText())
+        a.tap("License")
         assertEquals(PinnedModel.FUTO_LICENSE_PAGE, shadowOf(a).nextStartedActivity.dataString)
+        a.tap("Model page")
+        assertEquals(PinnedModel.FUTO_ENGLISH_TAP_PAGE, shadowOf(a).nextStartedActivity.dataString)
+    }
 
-        val title = a.views().filterIsInstance<TextView>().first { it.text == "Autocorrect even where apps ask not to" }
-        val row = title.parent.parent as ViewGroup
-        val switch = (0 until row.childCount).map { row.getChildAt(it) }.filterIsInstance<Switch>().single()
-        assertFalse(switch.isChecked)
-        switch.performClick()
+    @Test fun `correcting where apps ask not to is off until switched on`() {
+        val a = settings("Typing")
+        assertFalse((a.find("Correct everywhere") as Switch).isChecked)
+        a.tap("Correct everywhere")
         assertTrue(FluxPrefs(app).correctEverywhere)
     }
 
     @Test fun `settings reject a damaged backup and import a good one`() {
         brainFile.writeBytes(brainWith("mine"))
-        val a = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
+        val a = settings("Backup")
         val good = brainWith("theirs")
 
         shadowOf(app.contentResolver).registerInputStream(uri, good.copyOf(good.size / 2).inputStream())
-        assertTrue(a.pick(102).startsWith("Not imported"))
+        a.picked(102, uri)
+        assertTrue("Not imported" in a.shownText())
         assertEquals(setOf("mine"), learned())
 
         shadowOf(app.contentResolver).registerInputStream(uri, good.inputStream())
-        assertEquals("Imported FluxKey Brain!", a.pick(102))
+        a.picked(102, uri)
+        assertTrue("Backup imported" in a.shownText())
+        assertFalse("Not imported" in a.shownText())
         assertEquals(setOf("theirs"), learned())
 
         val out = ByteArrayOutputStream()
         shadowOf(app.contentResolver).registerOutputStream(uri, out)
-        assertEquals("Exported FluxKey Brain!", a.pick(101))
+        a.picked(101, uri)
+        assertTrue("Backup saved" in a.shownText())
         assertArrayEquals(good, out.toByteArray())
     }
 
     @Test fun `settings reject a model that does not load`() {
         val model = File(app.filesDir, "semantic_lm.gguf").apply { writeText("working model") }
-        val a = Robolectric.buildActivity(SettingsActivity::class.java).setup().get()
+        FluxPrefs(app).ggufModelPath = model.path
+        val a = settings("Language model")
         shadowOf(app.contentResolver).registerInputStream(uri, ("GGUF" + "x".repeat(2_000_000)).byteInputStream())
-        assertTrue(a.pick(103).startsWith("Not imported"))
+        a.picked(103, uri)
+        assertTrue("Not imported" in a.shownText())
         assertEquals("working model", model.readText())
+        assertEquals(model.path, FluxPrefs(app).ggufModelPath)
     }
 
-    @Test fun `inspector edits keep what the keyboard saved meanwhile`() {
+    @Test fun `removing a word keeps what the keyboard saved meanwhile`() {
         brainFile.writeBytes(brainWith("wrongword"))
-        val a = Robolectric.buildActivity(BrainInspectorActivity::class.java).setup().get()
+        val a = settings("Your words")
         NativeEngine().use { e ->
             BrainStore.get(app).openSession(e).update { e.learnWord("newword") }
         }
-        a.click("Forget")
+        a.tap("Remove wrongword")
+        assertNull(a.find("wrongword"))
+        a.tap("Undo")
+        assertNotNull(a.find("wrongword"))
+        assertEquals(setOf("newword", "wrongword"), learned())
+
+        val other = a.find("Remove newword")
+        a.tap("Remove wrongword")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(60))
+        a.settle()
+        assertNotNull("there is no hurry", a.find("Undo"))
+        assertSame("the other words stay where they are", other, a.find("Remove newword"))
+        assertEquals(setOf("newword", "wrongword"), learned())
+        a.tap("Back")
+        a.settle()
         assertEquals(setOf("newword"), learned())
-        assertTrue("newword" in a.text())
+        a.tap("Your words")
+        assertNull(a.find("wrongword"))
+        assertNull("it can no longer be undone", a.find("Undo"))
+        assertNotNull(a.find("newword"))
+    }
+
+    @Test fun `removed words are gone for good once the settings are left`() {
+        brainFile.writeBytes(brainWith("one", "two", "three"))
+        val c = Robolectric.buildActivity(SettingsActivity::class.java).setup()
+        val a = c.get()
+        a.settle()
+        a.tap("Your words")
+        a.tap("Remove one")
+        a.tap("Remove two")
+        assertNull(a.find("one"))
+        a.settle()
+        assertEquals("one can be brought back, the one before it cannot", setOf("two", "three"), learned())
+        c.pause()
+        a.settle()
+        assertEquals(setOf("three"), learned())
+        c.stop().destroy()
+    }
+
+    @Test fun `words that are never corrected are listed apart and can be brought back`() {
+        brainFile.writeBytes(NativeEngine().use { e ->
+            e.learnWord("aoife")
+            turnDown(e, "taht")
+            e.saveBrain()
+        })
+        val a = settings("Your words")
+        val text = a.shownText()
+        assertTrue(text.indexOf("Learned") < text.indexOf("aoife"))
+        assertTrue(text.indexOf("aoife") < text.indexOf("Never corrected"))
+        assertTrue(text.indexOf("Never corrected") < text.indexOf("taht"))
+        assertEquals("each word is listed once", 1, Regex("taht").findAll(text).count())
+        assertTrue("to that" in text)
+
+        fun blocked() = NativeEngine().use { e -> e.loadBrain(brainFile.readBytes()); e.brainInspector().anti.map { it.raw } }
+        a.tap("Correct taht again")
+        assertNull(a.find("taht"))
+        a.tap("Undo")
+        assertNotNull(a.find("taht"))
+        assertEquals(listOf("taht"), blocked())
+        a.tap("Correct taht again")
+        a.tap("Back")
+        a.settle()
+        assertEquals(emptyList<String>(), blocked())
+        a.tap("Your words")
+        assertNull(a.find("Never corrected"))
+    }
+
+    @Test fun `an import goes on through a restart of the activity`() {
+        val c = Robolectric.buildActivity(SettingsActivity::class.java).setup()
+        var a = c.get()
+        a.settle()
+        a.tap("Language model")
+        val gate = CountDownLatch(1)
+        shadowOf(app.contentResolver).registerInputStream(uri, object : InputStream() {
+            override fun read(): Int {
+                gate.await(10, TimeUnit.SECONDS)
+                return -1
+            }
+        })
+        a.picked(103, uri, wait = false)
+        assertNotNull(a.find("Checking the file"))
+        assertFalse(a.find("Download, 38 MB")!!.isEnabled)
+        c.recreate()
+        a = c.get()
+        assertEquals("Language model", a.title.toString())
+        assertNotNull(a.find("Checking the file"))
+        gate.countDown()
+        val until = System.currentTimeMillis() + 10_000
+        while ("Not imported" !in a.shownText() && System.currentTimeMillis() < until) {
+            Thread.sleep(20)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        assertTrue("Not imported" in a.shownText())
+        assertTrue(a.find("Download, 38 MB")!!.isEnabled)
+        c.pause().stop().destroy()
+    }
+
+    @Test fun `calibration goes on where it was after a restart of the activity`() {
+        fun calibrated(restart: Boolean): List<GaussianOverlayPoint> {
+            brainFile.writeBytes(brainWith("before"))
+            BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
+            val c = Robolectric.buildActivity(CalibrationActivity::class.java).setup()
+            val words = "the quick brown fox jumps over the lazy dog".split(' ')
+            for ((i, word) in words.withIndex()) {
+                if (i == 4 && restart) c.recreate()
+                assertNotNull("word $i", c.get().find("Type $word"))
+                for (ch in word) c.get().onLetterTap(0.5f, 0.5f, 100L, 60f, 50f, 0f, ch)
+                c.get().onSpaceTap(200L)
+            }
+            c.get().tap("Done")
+            c.pause().stop().destroy()
+            return NativeEngine().use { e -> e.loadBrain(brainFile.readBytes()); e.debugGaussians() }
+        }
+        val whole = calibrated(restart = false)
+        val interrupted = calibrated(restart = true)
+        assertTrue(whole.sumOf { it.samples } > 0)
+        assertEquals(emptyList<Any>(), whole.zip(interrupted).filter { (a, b) -> a != b })
     }
 
     @Test fun `calibration trains on top of what the keyboard saved meanwhile`() {
@@ -134,7 +255,7 @@ class ActivitiesTest {
         NativeEngine().use { e ->
             BrainStore.get(app).openSession(e).update { e.learnWord("meanwhile") }
         }
-        a.click("Save & Exit")
+        a.tap("Done")
         assertEquals(setOf("before", "meanwhile"), learned())
         c.pause().stop().destroy()
     }
