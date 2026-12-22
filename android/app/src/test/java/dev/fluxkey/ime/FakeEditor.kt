@@ -54,8 +54,11 @@ const val CAP_SENTENCES = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
 const val CAP_WORDS = InputType.TYPE_TEXT_FLAG_CAP_WORDS
 const val CAP_CHARACTERS = InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
 
-fun field(type: Int, pkg: String = "com.example.app", options: Int = 0) = EditorInfo().apply {
-    inputType = type
-    packageName = pkg
-    imeOptions = options
-}
+fun field(type: Int, pkg: String = "com.example.app", options: Int = 0, hint: String? = null, id: Int = View.NO_ID) =
+    EditorInfo().apply {
+        inputType = type
+        packageName = pkg
+        imeOptions = options
+        hintText = hint
+        fieldId = id
+    }

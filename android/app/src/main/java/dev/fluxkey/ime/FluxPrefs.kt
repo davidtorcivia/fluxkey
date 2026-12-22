@@ -387,6 +387,28 @@ class FluxPrefs(context: Context) {
         get() = sp.getBoolean("correct_everywhere", false)
         set(v) = sp.edit().putBoolean("correct_everywhere", v).apply()
 
+    /**
+     * Fields with that flag where the user typed sentences ([FieldFacts.storageKey]), newest first. A `!` in front
+     * marks one where the user took the corrections back. Never leaves the device: the exported backup holds only
+     * the brain and the snippets.
+     */
+    val proseFields: List<String>
+        get() = sp.getString("prose_fields", null)?.split('\n').orEmpty()
+
+    /** Null if nothing is known about the field. */
+    fun wantsCorrections(key: String): Boolean? = proseFields.let { if (key in it) true else if ("!$key" in it) false else null }
+
+    /** @param wanted what [wantsCorrections] says from now on. */
+    fun rememberField(key: String, wanted: Boolean?) {
+        val others = proseFields - setOf(key, "!$key")
+        saveProseFields(if (wanted == null) others else listOf(if (wanted) key else "!$key") + others)
+    }
+
+    private fun saveProseFields(keys: List<String>) {
+        // An old one that drops out only has to be learned again.
+        sp.edit().putString("prose_fields", keys.take(100).joinToString("\n").ifEmpty { null }).apply()
+    }
+
     var hapticsEnabled: Boolean
         get() = sp.getBoolean("haptics", true)
         set(v) = sp.edit().putBoolean("haptics", v).apply()

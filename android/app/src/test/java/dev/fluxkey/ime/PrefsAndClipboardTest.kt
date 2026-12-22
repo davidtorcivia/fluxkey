@@ -31,6 +31,27 @@ class PrefsAndClipboardTest {
         assertEquals(mapOf("@@" to "me@example.com"), prefs.getSnippets())
     }
 
+    @Test fun `prose fields are few, newest first, and not in the backup`() {
+        val prefs = FluxPrefs(app)
+        assertEquals(emptyList<String>(), prefs.proseFields)
+        for (i in 1..120) prefs.rememberField("com.example.app #$i 80001", true)
+        prefs.rememberField("com.example.app #50 80001", true)
+        assertEquals(100, prefs.proseFields.size)
+        assertEquals(listOf("com.example.app #50 80001", "com.example.app #120 80001"), prefs.proseFields.take(2))
+        assertEquals(true, prefs.wantsCorrections("com.example.app #50 80001"))
+        prefs.rememberField("com.example.app #50 80001", false)
+        assertEquals(false, prefs.wantsCorrections("com.example.app #50 80001"))
+        assertEquals(100, prefs.proseFields.size)
+        prefs.rememberField("com.example.app #50 80001", null)
+        assertEquals(null, prefs.wantsCorrections("com.example.app #50 80001"))
+        assertEquals("com.example.app #120 80001", prefs.proseFields.first())
+        prefs.putSnippet("omw", "on my way")
+        val backup = BrainStore.get(app).export()
+        assertFalse(backup?.toString(Charsets.ISO_8859_1).orEmpty().contains("com.example.app"))
+        for (key in prefs.proseFields) prefs.rememberField(key, null)
+        assertEquals(emptyList<String>(), prefs.proseFields)
+    }
+
     @Test fun `snippets of older versions are still read`() {
         app.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE).edit()
             .putString("snippets", "@@\tme@example.com\nbrb\tbe right back").commit()

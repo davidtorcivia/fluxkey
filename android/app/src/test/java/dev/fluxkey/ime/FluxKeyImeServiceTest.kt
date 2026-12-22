@@ -9,6 +9,7 @@ import android.text.InputType
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
+import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
 import androidx.autofill.inline.Renderer
 import dev.fluxkey.ime.autofill.RemoteChip
@@ -116,13 +117,13 @@ class FluxKeyImeServiceTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") {
+    private fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") =
+        open(field(type, pkg).apply { fieldId = id }, text)
+
+    private fun open(info: EditorInfo, text: String = "") {
         ed = FakeEditor(app, text)
-        val info = field(type, pkg).apply {
-            fieldId = id
-            initialSelStart = ed.selStart
-            initialSelEnd = ed.selEnd
-        }
+        info.initialSelStart = ed.selStart
+        info.initialSelEnd = ed.selEnd
         ime.onCreateInputMethodInterface().startInput(ed.ic, info)
         ime.onStartInputView(info, false)
         settle()
@@ -355,7 +356,7 @@ class FluxKeyImeServiceTest {
             TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             TEXT or NO_SUGGESTIONS,
         )) {
-            open(type)
+            open(username(type))
             repeat(2) { type("pAss4wOrD zOrbLe ") }
             assertEquals("pAss4wOrD zOrbLe pAss4wOrD zOrbLe |", ed.toString())
             ime.onShiftDoubleTap()
@@ -498,8 +499,11 @@ class FluxKeyImeServiceTest {
 
     // --- Literal mode
 
+    /** Nothing typed here can make it look like prose. */
+    private fun username(type: Int = TEXT or NO_SUGGESTIONS) = field(type, hint = "Username")
+
     @Test fun `literal field gets exactly the typed letters`() {
-        open(TEXT or NO_SUGGESTIONS)
+        open(username())
         assertEquals(ShiftMode.LOWER, kv.shiftMode)
         type("teh wolrd.foo  x")
         assertEquals("teh wolrd.foo  x|", ed.toString())
@@ -512,7 +516,7 @@ class FluxKeyImeServiceTest {
         ime.onFinishInputView(true); settle()
         val before = NativeEngine().use { it.loadBrain(brainFile.readBytes()); it.brainInspector() }
 
-        open(TEXT or NO_SUGGESTIONS, "hello world ")
+        open(username(), "hello world ")
         type("zorbl qux ")
         // Swiping up learns the last word elsewhere, swiping down cycles and records a rejection.
         ime.onSwipeUpUndoOrLearn(null)
@@ -570,6 +574,439 @@ class FluxKeyImeServiceTest {
             type("teh wolrd dont work  see you tomorow ")
             assertEquals("The world don't work. See you tomorrow |", ed.toString())
         }
+    }
+
+    // --- Apps that ask for no suggestions where people write sentences
+
+    private val noSuggestions = TEXT or NO_SUGGESTIONS
+    private val messageBox = 0x7f0a0123
+
+    @Test fun `Instagram messages are corrected from the first word`() {
+        for (pkg in listOf("com.instagram.android", "com.whatsapp", "com.Slack")) {
+            open(field(noSuggestions, pkg))
+            assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+            type("teh wolrd dont work  see you tomorow ")
+            assertEquals("The world don't work. See you tomorrow |", ed.toString())
+            assertTrue(FluxPrefs(app).proseFields.isEmpty())
+        }
+        open(field(noSuggestions, "com.instagram.android", hint = "Username"))
+        type("teh wolrd ")
+        assertEquals("teh wolrd |", ed.toString())
+    }
+
+    @Test fun `an unknown app is learned from the second word on`() {
+        val box = { field(noSuggestions, id = messageBox) }
+        open(box())
+        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        type("teh")
+        assertEquals(-1, ed.composingStart)
+        type(" w")
+        // The first letter of the second word is already part of it.
+        assertEquals(4, ed.composingStart)
+        type("olrd dont work  see you tomorow.its fine ")
+        assertEquals("teh world don't work. See you tomorrow. It's fine |", ed.toString())
+        // Deleting back into the words from before the switch.
+        repeat(11) { ime.onSwipeLeftDeleteWord() }
+        assertEquals("|", ed.toString())
+        // From the first word next time, also after the keyboard was restarted.
+        stopService(); startService()
+        open(box())
+        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        type("teh wolrd ")
+        assertEquals("The world |", ed.toString())
+        // Other fields of that app are not affected.
+        for (other in listOf(field(noSuggestions, id = messageBox + 1), field(noSuggestions, "com.example.b", id = messageBox))) {
+            open(other)
+            type("teh ")
+            assertEquals("teh |", ed.toString())
+        }
+    }
+
+    @Test fun `the switch works for an editor that reports every change`() {
+        open(field(noSuggestions, id = messageBox))
+        for (c in "teh wolrd dont") report { type(c.toString()) }
+        assertEquals("teh world dont|", ed.toString())
+        report { type(" ") }
+        later(1000)
+        report(400) { type("wokr ") }
+        assertEquals("teh world don't work |", ed.toString())
+        // Swipes work on corrected words as usual.
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("teh world don't wokr |", ed.toString())
+    }
+
+    private fun restart(info: EditorInfo) {
+        ime.onStartInput(info, true)
+        ime.onStartInputView(info, true)
+    }
+
+    @Test fun `what was learned lasts until the user leaves the field`() {
+        // Nothing tells this field from others, so it is not remembered.
+        open(field(noSuggestions))
+        type("teh wolrd ")
+        assertEquals("teh world |", ed.toString())
+        assertTrue(FluxPrefs(app).proseFields.isEmpty())
+        // The app restarts the input, also with another Enter key.
+        restart(field(noSuggestions))
+        restart(field(noSuggestions, options = EditorInfo.IME_ACTION_NONE))
+        type("freind ")
+        assertEquals("teh world friend |", ed.toString())
+        // Another field of the same view, as in Compose: the text is not the one from before.
+        for (text in listOf("", "wokr ")) {
+            ed.set(text)
+            restart(field(noSuggestions))
+            type("jonh")
+            assertEquals("${text}jonh|", ed.toString())
+            type(" teh ")
+            assertEquals("${text}jonh the |", ed.toString())
+        }
+        // A field that can be told from others keeps it.
+        open(field(noSuggestions, id = messageBox))
+        type("teh wolrd ")
+        ed.set("")
+        restart(field(noSuggestions, id = messageBox))
+        type("teh ")
+        assertEquals("The |", ed.toString())
+        // The app turns the same field into a password.
+        ed.set("")
+        restart(field(noSuggestions or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, id = messageBox))
+        type("teh wolrd x")
+        assertEquals("teh wolrd x|", ed.toString())
+        open(field(noSuggestions))
+        type("teh ")
+        assertEquals("teh |", ed.toString())
+    }
+
+    @Test fun `usernames, codes, names and passwords stay as typed`() {
+        val prefs = FluxPrefs(app)
+        for ((info, text) in listOf(
+            username() to "teh wolrd helo ",
+            field(noSuggestions, id = messageBox) to "teh_wolrd99 ",
+            field(noSuggestions, id = messageBox) to "teh.wolrd ",
+            field(noSuggestions, hint = "Enter code") to "teh wolrd ",
+            field(noSuggestions, id = messageBox) to "AB12 cdef GH34 ",
+            field(noSuggestions, id = messageBox) to "Jnae Deo ",
+            field(noSuggestions or InputType.TYPE_TEXT_VARIATION_PERSON_NAME, id = messageBox) to "jnae deo ",
+            field(noSuggestions or InputType.TYPE_TEXT_VARIATION_PASSWORD, "com.instagram.android") to "teh wolrd helo ",
+            field(noSuggestions or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, id = messageBox) to "teh wolrd helo ",
+            field(noSuggestions, "com.instagram.android", hint = "Password") to "teh wolrd helo ",
+            field(InputType.TYPE_NULL, "com.instagram.android") to "teh wolrd ",
+        )) {
+            open(info)
+            type(text)
+            assertEquals("$text|", ed.toString())
+            assertEquals("$text", emptyList<String>(), prefs.proseFields)
+        }
+        assertEquals(emptyList<String>(), learnedWords())
+    }
+
+    @Test fun `accounts and secrets in chat apps are neither corrected nor learned`() {
+        val next = EditorInfo.IME_ACTION_NEXT
+        val fields = listOf(
+            // Telegram's proxy fields: the hint is drawn by the app and never reaches the keyboard.
+            { field(noSuggestions, "org.telegram.messenger", next) },
+            { field(noSuggestions, hint = "Message password") },
+            { field(noSuggestions, "com.samsung.android.app.notes", hint = "Enter note password") },
+            { field(noSuggestions, "com.whatsapp", hint = "Chat PIN") },
+            { field(noSuggestions, "com.instagram.android", hint = "PassWord") },
+            { field(noSuggestions, "com.instagram.android", EditorInfo.IME_ACTION_SEARCH, "Search") },
+            { field(noSuggestions, "com.instagram.android", EditorInfo.IME_ACTION_GO, "Find people by username") },
+            { field(noSuggestions or CAP_CHARACTERS, "ch.threema.app", hint = "Enter Threema ID") },
+        )
+        for (f in fields) repeat(3) {
+            open(f())
+            ime.onShiftDoubleTap(); ime.onShiftTap()
+            type("jonh")
+            type("\n")
+            assertEquals("jonh|", ed.toString().trim())
+            open(f())
+            ime.onShiftDoubleTap(); ime.onShiftTap()
+            type("zorblfrq\n")
+        }
+        assertEquals(emptyList<String>(), learnedWords())
+        open(field(noSuggestions, "com.wallet", hint = "Enter your recovery phrase", id = messageBox))
+        type("abandon abilty abuot ")
+        assertEquals("abandon abilty abuot |", ed.toString())
+        assertEquals(emptyList<String>(), FluxPrefs(app).proseFields)
+    }
+
+    @Test fun `one learned field says nothing about others with its id`() {
+        // Every settings dialog has this id.
+        open(field(noSuggestions, id = android.R.id.edit))
+        type("sent from my phone ")
+        open(field(noSuggestions, id = android.R.id.edit))
+        type("jonh ")
+        assertEquals("jonh |", ed.toString())
+        // Rows of a form, in a language the hint rules do not know.
+        open(field(noSuggestions, id = messageBox, hint = "Nachricht"))
+        type("teh wolrd ")
+        assertEquals("teh world |", ed.toString())
+        for (hint in listOf("Benutzername", "Passwort")) {
+            open(field(noSuggestions, id = messageBox, hint = hint))
+            type("jonh ")
+            assertEquals("jonh |", ed.toString())
+        }
+        open(field(noSuggestions, id = messageBox, hint = "Nachricht"))
+        type("teh ")
+        assertEquals("The |", ed.toString())
+    }
+
+    @Test fun `program code ends what was learned`() {
+        val prefs = FluxPrefs(app)
+        val box = { field(noSuggestions, id = messageBox) }
+        fun learn() {
+            open(box())
+            type("import teh ")
+            assertEquals("import the |", ed.toString())
+            assertEquals(1, prefs.proseFields.size)
+        }
+        // While typing. The word before the symbol is left alone.
+        for ((code, expected) in listOf(
+            "public static void mian() { retrun teh; " to "public static void mian() { retrun teh; ",
+            "let counter = teh; " to "let counter = teh; ",
+            "so mian{teh " to "so mian{teh ",
+            "call teh;\nretrun teh " to null,
+        )) {
+            learn()
+            open(box(), "x ")
+            type(code)
+            if (expected != null) assertEquals("x $expected|", ed.toString())
+            else assertTrue(ed.toString(), ed.toString().endsWith("retrun teh |"))
+            assertEquals(code, emptyList<String>(), prefs.proseFields)
+        }
+        // When a file is opened.
+        learn()
+        open(box(), "fn main() { let x = 1; }\n")
+        type("retrun teh vlaue ")
+        assertTrue(ed.toString(), ed.toString().endsWith("\nretrun teh vlaue |"))
+        assertEquals(emptyList<String>(), prefs.proseFields)
+        // A wink is no code.
+        learn()
+        open(box(), "teh ;) ")
+        type("wolrd (teh) ")
+        assertEquals("teh ;) world (the) |", ed.toString())
+        // Where the app wants corrections symbols change nothing.
+        open(text = "a = {")
+        type("teh ")
+        assertEquals("a = {the |", ed.toString().replace("The", "the"))
+    }
+
+    @Test fun `program code stays as typed`() {
+        // A known editor, however much is written there.
+        open(field(noSuggestions or InputType.TYPE_TEXT_FLAG_MULTI_LINE, "com.foxdebug.acode"))
+        type("retrun teh vlaue ")
+        assertEquals("retrun teh vlaue |", ed.toString())
+        // An unknown one, by the symbols.
+        for (code in listOf("x = teh vlaue ", "fn(teh vlaue ", "{ teh vlaue ")) {
+            open(field(noSuggestions, id = messageBox))
+            type(code)
+            assertEquals("$code|", ed.toString())
+        }
+        open(field(noSuggestions, id = messageBox), "|; }")
+        type("retrun teh vlaue ")
+        assertEquals("retrun teh vlaue |; }", ed.toString())
+        assertEquals(emptyList<String>(), FluxPrefs(app).proseFields)
+    }
+
+    @Test fun `a private field is corrected but not remembered`() {
+        open(field(noSuggestions, options = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING, id = messageBox))
+        type("teh wolrd zorble ")
+        assertTrue(ed.toString(), ed.toString().startsWith("teh world "))
+        assertEquals(emptyList<String>(), FluxPrefs(app).proseFields)
+        assertEquals(emptyList<String>(), learnedWords())
+    }
+
+    @Test fun `taking back three corrections in a row ends it`() {
+        val prefs = FluxPrefs(app)
+        val box = { field(noSuggestions, id = messageBox) }
+        prefs.rememberField("com.example.app #7f0a0123 80001", true)
+        fun takeBack(word: String, trail: String = " ") {
+            type("$word$trail")
+            assertFalse(ed.toString(), ed.toString().endsWith("$word$trail|"))
+            ime.onSwipeUpUndoOrLearn(null)
+            assertTrue(ed.toString(), "$word$trail|" in ed.toString() || "$word$trail |" in ed.toString())
+        }
+        open(box(), "so ")
+        takeBack("wolrd"); takeBack("tomorow")
+        type("teh ")
+        assertEquals("so wolrd tomorow the |", ed.toString())
+        takeBack("wokr"); takeBack("becuase", ",")
+        assertEquals(1, prefs.proseFields.size)
+        takeBack("freind")
+        assertEquals("Autocorrect off here | ", hud())
+        // It stays off, now and on later visits.
+        type("peopel thier ")
+        assertTrue(ed.toString(), ed.toString().endsWith(" freind peopel thier |"))
+        for (visit in 1..2) {
+            open(box())
+            type("peopel thier ")
+            assertEquals("peopel thier |", ed.toString())
+        }
+        assertEquals(listOf("!com.example.app #7f0a0123 80001"), prefs.proseFields)
+
+        // Where the app wants corrections this changes nothing.
+        open(text = "so ")
+        for (w in listOf("recieve", "wierd", "untill")) takeBack(w)
+        type("teh ")
+        assertTrue(ed.toString(), ed.toString().endsWith(" the |"))
+    }
+
+    // --- The space the keyboard adds after punctuation
+
+    @Test fun `a space pressed out of habit after punctuation is not doubled`() {
+        for (mark in listOf(".", ",", "!", "?", ";", ":")) for (swipe in listOf(false, true)) {
+            fun space() = if (swipe) ime.onSwipeRightSpace(SystemClock.uptimeMillis()) else type(" ")
+            open(text = "so ")
+            type("hello$mark")
+            assertEquals("so hello$mark |", ed.toString())
+            val shift = kv.shiftMode
+            space()
+            assertEquals("so hello$mark |", ed.toString())
+            assertEquals(shift, kv.shiftMode)
+            // The next one is meant.
+            space()
+            assertEquals("so hello$mark  |", ed.toString())
+            space()
+            assertEquals("so hello$mark   |", ed.toString())
+        }
+        open()
+        type("hello. teh wolrd, ok ")
+        assertEquals("Hello. The world, ok |", ed.toString())
+        // Late reports from the editor do not matter.
+        open()
+        type("hello")
+        later(1000)
+        report(400) { type(".") }
+        report(400) { type(" ") }
+        assertEquals("Hello. |", ed.toString())
+    }
+
+    @Test fun `only the keyboard's own space is swallowed`() {
+        fun check(expected: String, start: String = "", keys: String, between: () -> Unit) {
+            open(text = start)
+            type(keys)
+            between()
+            type(" ")
+            assertEquals(expected, ed.toString())
+        }
+        check("at 10. |", "at 10", ".") {}
+        check("at 10.30 |", "at 10", ".30") {}
+        check("Hello.X |", keys = "hello.") { ime.onBackspaceTap(); type("x") }
+        check("Hello. |", keys = "hello.") { ime.onBackspaceTap() }
+        // The user looked elsewhere and came back.
+        check("Hello.  |", keys = "hello.") {
+            later(1000); report(400) { ed.ic.setSelection(2, 2) }
+            later(1000); report(400) { ed.ic.setSelection(7, 7) }
+        }
+        check("Bye |", keys = "hello.") { later(1000); report(400) { ed.set("Bye") } }
+        // The app changed the text without a word.
+        check("Hello.\u200b |", keys = "hello.") { ed.set("Hello.\u200b") }
+        check("Hello. \ud83d\ude00. |", keys = "hello.") { ime.onHudEmojiTap("\ud83d\ude00") }
+        // Undone correction.
+        check("so teh.  |", "so ", "teh.") { ime.onSwipeUpUndoOrLearn(null) }
+        // Another field.
+        open(); type("hello.")
+        open(text = "Hello. ")
+        type(" ")
+        assertEquals("Hello.  |", ed.toString())
+        // Raw fields never get one.
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        type("a.  b")
+        assertEquals("a.  b|", ed.toString())
+    }
+
+    @Test fun `a space in the middle of the text is not doubled either`() {
+        for (delay in listOf(5L, 100L, 300L, 700L)) {
+            open(text = "hello| world")
+            report(delay) { type(",") }
+            later(1000)
+            report(delay) { type(" ") }
+            assertEquals("reported after $delay ms", "hello, |world", ed.toString())
+            report(delay) { type(" ") }
+            assertEquals("hello,  |world", ed.toString())
+        }
+    }
+
+    @Test fun `a tap to a similar place is no habit`() {
+        fun check(start: String, keys: String, cursor: Int, expected: String) {
+            for (reported in listOf(true, false)) {
+                open(text = start)
+                later(1000)
+                for (c in keys) report { type(c.toString()) }
+                later(1000)
+                if (reported) report { ed.ic.setSelection(cursor, cursor) } else ed.ic.setSelection(cursor, cursor)
+                later(1000)
+                val before = ed.toString()
+                type(" ")
+                // Without a report the press may still make a double-space period.
+                if (reported) assertEquals(expected, ed.toString()) else assertFalse(ed.toString(), ed.toString() == before)
+            }
+        }
+        check("Yes! 5|", "!", 5, "Yes!  |5! ")
+        check("1) 2 |", ")", 3, "1)  |2) ")
+        check("Fine| Thanks. ", ".", 14, "Fine. Thanks.  |")
+    }
+
+    @Test fun `gestures still work after the swallowed space`() {
+        for (keys in listOf("teh.", "teh. ")) {
+            open(text = "so ")
+            type(keys)
+            ime.onSwipeDownCycle()
+            assertEquals("so the, |", ed.toString())
+            open(text = "so ")
+            type(keys)
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("so teh. |", ed.toString())
+            engine.forgetWord("teh")
+            engine.removeAntiCorrection("teh", "the")
+        }
+        // Cycling first: the space is still the keyboard's own.
+        open()
+        type("hello.")
+        ime.onSwipeDownCycle()
+        type(" ")
+        assertEquals("Hello, |", ed.toString())
+    }
+
+    @Test fun `spaces never make a second period`() {
+        for ((keys, expected) in listOf(
+            "hello  " to "Hello. |",
+            "hello   " to "Hello. |",
+            "hello    " to "Hello.  |",
+            "hello  ." to "Hello. |",
+            "hello  . " to "Hello. |",
+            "hello   ." to "Hello. |",
+            "hello  ..." to "Hello... |",
+            "hello   . " to "Hello. |",
+            "hello   .  " to "Hello.  |",
+            "hello. ." to "Hello. |",
+            "hello. . " to "Hello. |",
+            "hello. . . ." to "Hello. |",
+            "hello. ..." to "Hello... |",
+            "hello..." to "Hello... |",
+            "hello    ." to "Hello.  |",
+            "hello?  ." to "Hello?  . |",
+            "hello.  " to "Hello.  |",
+            "hello.   you" to "Hello.   You|",
+            // The space after a closing bracket is the keyboard's as well.
+            "(hello ) " to "(Hello) |",
+            "(hello ) yes" to "(Hello) yes|",
+        )) {
+            open()
+            type(keys)
+            assertEquals(keys, expected, ed.toString())
+        }
+        // Typing over selected text is something else.
+        open(text = "Hello.  |x|")
+        type(".")
+        assertEquals("Hello.  . |", ed.toString())
+        open()
+        type("hello  ")
+        type(" ")
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("Hello |", ed.toString())
+        type(" ")
+        assertEquals("Hello  |", ed.toString())
     }
 
     @Test fun `caps flags in corrected fields`() {
@@ -711,6 +1148,18 @@ class FluxKeyImeServiceTest {
             type("teh ")
             assertEquals("teh wolrds the |", ed.toString())
         }
+    }
+
+    @Test fun `a filled login with a space in it does not make its field one for sentences`() {
+        val login = { field(noSuggestions, id = messageBox) }
+        open(login())
+        fill("jane doe")
+        type(" teh wolrd ")
+        assertEquals("jane doe teh wolrd |", ed.toString())
+        // Nor on the next visit.
+        open(login())
+        type("teh ")
+        assertEquals("teh |", ed.toString())
     }
 
     @Test fun `gestures leave filled text alone`() {

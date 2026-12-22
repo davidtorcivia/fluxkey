@@ -76,7 +76,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             var cycleIdx: Int,
             val isFromDoubleSpace: Boolean,
             val priorAutocorrectedWord: CommittedWord? = null,
+            /** If the keyboard put a space after it by itself: the text up to there, see [InputConnectionBridge.readPlace]. */
+            var ownSpace: String? = null,
+            /** The user has pressed Space since. */
+            var spaceSwallowed: Boolean = false,
         ) : LastAction()
+        /** The user typed a space in a literal field. */
+        data object LiteralSpace : LastAction()
+        /** The keyboard put a space after this closing bracket, quote or percent sign by itself. */
+        data class OwnSpace(val place: String) : LastAction()
     }
 
     private var lastAction: LastAction = LastAction.None
@@ -206,7 +214,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         withInternalEdit { currentInputConnection?.finishComposingText() }
-        icBridge.onStartInput(attribute, prefs.correctEverywhere)
+        startField(attribute, sameVisit = restarting)
         if (!restarting) autofill?.onFieldChanged()
         filledText.onInputStarted(attribute, icBridge.isPasswordField, restarting, lastTrackedCursor, currentInputConnection)
         engine.flushPendingObs()
@@ -241,9 +249,19 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
     }
 
+    private fun startField(info: EditorInfo?, sameVisit: Boolean) {
+        icBridge.onStartInput(info, prefs.correctEverywhere, sameVisit, prefs::wantsCorrections)
+        if (icBridge.recheckLearnedProse(currentInputConnection)) rememberField(null)
+    }
+
+    /** Never for private fields: they have no key. */
+    private fun rememberField(wantsCorrections: Boolean?) {
+        icBridge.fieldKey?.let { prefs.rememberField(it, wantsCorrections) }
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        icBridge.onStartInput(info, prefs.correctEverywhere)
+        startField(info, sameVisit = true)
         haptics.enabled = prefs.hapticsEnabled
         autofill?.applyTheme()
 
@@ -357,7 +375,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 !fieldClearedToStart &&
                 activeRawWord.isEmpty() &&
                 !composingBroken &&
-                !afterWordChar &&
+                // In front of a word, only the exact place tells our own space from a tap.
+                (!afterWordChar || ownSpace() != null) &&
                 (lastTrackedCursor < 0 || cursorDelta in -4..32) &&
                 isEchoOfLastAction(before)
             ) {
@@ -389,13 +408,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     private fun isEchoOfLastAction(before: String): Boolean {
         if (before.isEmpty()) return false
+        ownSpace()?.let { return icBridge.isPlace(before, it) }
         return when (val act = lastAction) {
             is LastAction.CommittedWord ->
                 icBridge.endsWithSpaceAware(before, act.currentWord + act.trailing)
             is LastAction.Punctuation ->
                 icBridge.endsWithSpaceAware(before, "${act.currentPunct} ") ||
                     icBridge.endsWithSpaceAware(before, act.currentPunct)
-            LastAction.None -> false
+            LastAction.LiteralSpace -> icBridge.endsWithSpaceAware(before, " ")
+            else -> false
         }
     }
 
@@ -469,6 +490,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     ) {
         val ic = currentInputConnection ?: return
         val kv = keyboardView ?: return
+        // Two capitalized words can be a name.
+        if (lastAction == LastAction.LiteralSpace && kv.shiftMode == ShiftMode.LOWER) startCorrectingProse(ic)
         lastAction = LastAction.None
         deletedWordStack.clear()
         suppressDoubleSpaceOnce = false
@@ -540,6 +563,83 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
     }
 
+    /** Turns correction on in a literal field once the user is clearly writing a sentence, and remembers that. */
+    private fun startCorrectingProse(ic: InputConnection) {
+        // A field that a password manager fills is for a login, even if there is a space in it.
+        if (filledText.isActive) return
+        val before = icBridge.switchToProse(ic) ?: return
+        engine.clearWord()
+        engine.discardPendingObs()
+        setContext(before.takeLast(96))
+        prewarmNeuralAsync(showNextWordChip = false)
+        rememberField(true)
+    }
+
+    /** The user took a correction back. In a field that was only guessed to be prose, too many of those end it. */
+    private fun noteReverted() {
+        if (!icBridge.reverts.reverted() || !icBridge.isLearnedProse) return
+        rememberField(false)
+        icBridge.switchToLiteral()
+        refreshAutoShift()
+        keyboardView?.showGhostHud("Autocorrect off here", "", null, 1800L)
+    }
+
+    /**
+     * For a field that was only guessed to be prose: the user is about to type something that belongs to program code.
+     * The word before it stays as it is.
+     */
+    private fun stopCorrectingCode(ic: InputConnection) {
+        withInternalEdit { ic.finishComposingText() }
+        activeRawWord.clear()
+        engine.clearWord()
+        engine.discardPendingObs()
+        rememberField(null)
+        icBridge.forgetProse()
+        refreshAutoShift()
+    }
+
+    /** Where the cursor stood after a space that the keyboard added by itself, if that was the last thing to happen. */
+    private fun ownSpace(): String? = when (val act = lastAction) {
+        is LastAction.Punctuation -> act.ownSpace
+        is LastAction.OwnSpace -> act.place
+        else -> null
+    }
+
+    /**
+     * Many people press Space after a punctuation mark out of habit, but the keyboard has already put one there.
+     * Returns true if this press is that one. The press after it counts again.
+     */
+    private fun swallowHabitSpace(ic: InputConnection): Boolean {
+        val place = ownSpace() ?: return false
+        val act = lastAction as? LastAction.Punctuation
+        if (act?.spaceSwallowed == true) return false
+        // The mark itself stays the last action, for Swipe Down and Swipe Up.
+        if (act != null) act.spaceSwallowed = true else lastAction = LastAction.None
+        // [lastAction] says what the user did last. The app may have changed the text or moved the cursor all the same.
+        return icBridge.isAtPlace(ic, place)
+    }
+
+    /** True for a "." that follows a period and a space or two. It would make ".." or ". .". */
+    private fun isSecondPeriod(ic: InputConnection): Boolean {
+        if (activeRawWord.isNotEmpty() || icBridge.isRawField) return false
+        val act = lastAction as? LastAction.Punctuation
+        val place = act?.ownSpace
+        if (act != null && place != null && act.currentPunct == "." && (act.isFromDoubleSpace || act.spaceSwallowed) &&
+            icBridge.isAtPlace(ic, place)
+        ) {
+            // This period counts as typed by hand now, so one more makes "..".
+            lastAction = act.copy(isFromDoubleSpace = false, spaceSwallowed = false)
+            return true
+        }
+        if (lastAction != LastAction.None) return false
+        val snap = icBridge.getSurroundingSnapshot(ic, 3, 0)
+        if (snap?.hasSelection == false && icBridge.endsWithSpaceAware(snap.before, ".  ")) {
+            lastAction = LastAction.Punctuation(".", 0, isFromDoubleSpace = false)
+            return true
+        }
+        return false
+    }
+
     override fun onSpaceTap(timestampMs: Long) {
         handleCommitSpaceOrDoubleSpace(timestampMs)
     }
@@ -550,6 +650,12 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     private fun handleCommitSpaceOrDoubleSpace(timestampMs: Long) {
         val ic = currentInputConnection ?: return
+
+        if (swallowHabitSpace(ic)) {
+            suppressDoubleSpaceOnce = false
+            returnToQwertyIfInSymbols()
+            return
+        }
 
         if (midWordRawEdit) {
             midWordRawEdit = false
@@ -603,7 +709,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 suppressDoubleSpaceOnce = false
                 knownAtCleanWordBoundary = true
                 deletedWordStack.clear()
-                lastAction = LastAction.Punctuation(".", 0, isFromDoubleSpace = true)
+                lastAction = LastAction.Punctuation(".", 0, isFromDoubleSpace = true, ownSpace = icBridge.readPlace(ic))
                 currentHudAction = HudAction.CycleCandidate
                 contextEpoch++
                 setAutoShiftKnown(true)
@@ -617,7 +723,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         deletedWordStack.clear()
         suppressDoubleSpaceOnce = false
         knownAtCleanWordBoundary = true
-        lastAction = LastAction.None
+        lastAction = if (icBridge.isLiteralField) LastAction.LiteralSpace else LastAction.None
         contextEpoch++
         // The space may complete a sentence end (`at 10.`) or start a word in a title-case field.
         refreshAutoShift()
@@ -679,6 +785,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
 
         if (res.autocorrected || appliedRetroNew != null) {
+            icBridge.reverts.corrected()
             haptics.autocorrect()
         }
 
@@ -754,6 +861,12 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         val nowMs = SystemClock.uptimeMillis()
 
+        if (text == "." && isSecondPeriod(ic)) {
+            returnToQwertyIfInSymbols()
+            return
+        }
+        if (text in CODE_MARKS && icBridge.isLearnedProse) stopCorrectingCode(ic)
+
         // First-class mid-word apostrophe (`don` + `'` + `t` -> `don't`, `David` + `'` + `s` -> `David's`):
         // never splits composing or mangles the trailing letter into a separate word!
         if (text == "'" && !icBridge.isRawField && !midWordRawEdit) {
@@ -803,9 +916,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         engine.noteTextBefore(text)
         if (isSmartSpaceSymbol) {
-            withInternalEdit {
+            val addedSpace = withInternalEdit {
                 icBridge.commitSmartPunctuation(ic, text, autoSpaceAfter = !icBridge.isRawField)
             }
+            val ownSpace = if (addedSpace) icBridge.readPlace(ic) else null
             if (isClausePunct) {
                 val idx = PUNCT_CYCLE.indexOf(text).coerceAtLeast(0)
                 lastAction = LastAction.Punctuation(
@@ -813,6 +927,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     cycleIdx = idx,
                     isFromDoubleSpace = false,
                     priorAutocorrectedWord = priorCommitted?.takeIf { it.wasAutocorrected },
+                    ownSpace = ownSpace,
                 )
                 currentHudAction = HudAction.CycleCandidate
                 val endsSentence = isSentenceEnd && !prevWasDigit && !icBridge.isRawField
@@ -822,7 +937,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 knownAtCleanWordBoundary = !wasMidWordEdit && !icBridge.isRawField && !(prevWasDigit && text in setOf(".", ":", ","))
                 setAutoShiftKnown(endsSentence) // Zero-IPC!
             } else {
-                lastAction = LastAction.None
+                lastAction = ownSpace?.let(LastAction::OwnSpace) ?: LastAction.None
                 currentHudAction = HudAction.None
                 knownAtCleanWordBoundary = false
                 setAutoShiftKnown(false)
@@ -1003,6 +1118,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 if (ok) {
                     haptics.tap()
                     act.currentPunct = nextPunct
+                    if (act.ownSpace != null) act.ownSpace = icBridge.readPlace(ic)
                     act.cycleIdx = nextIdx
                     setAutoShiftKnown(nextPunct in setOf(".", "!", "?"))
                     currentHudAction = HudAction.CycleCandidate
@@ -1072,6 +1188,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                         engine.revertRetroactive(act.retroOld)
                         haptics.learnOrUndo()
                         keyboardView?.showGhostHud("Reverted -> ${act.retroOld}", "", null, 1400L)
+                        noteReverted()
                     }
                     lastAction = LastAction.None
                     return
@@ -1098,6 +1215,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     lastAction = LastAction.None
                     currentHudAction = HudAction.None
                     contextEpoch++
+                    if (act.wasAutocorrected) noteReverted()
                     return
                 }
             }
@@ -1116,6 +1234,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                             keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1600L)
                         }
                         lastAction = LastAction.None
+                        noteReverted()
                         return
                     }
                 }
@@ -1134,7 +1253,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     return
                 }
             }
-            LastAction.None -> {}
+            else -> {}
         }
 
         // 4. Quick-Flick Number on Q..P when no undo/learn action was active!
@@ -1152,6 +1271,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (activeRawWord.isNotEmpty()) {
             commitCurrentWord(appendSpace = false, trailing = "", nowMs = SystemClock.uptimeMillis())
         }
+        if (icBridge.isLearnedProse && icBridge.readContextBeforeCursor(ic, 8).trimEnd(' ').endsWith(';')) stopCorrectingCode(ic)
         withInternalEdit { icBridge.performEnterOrAction(ic) }
         engine.resetSentence()
         lastAction = LastAction.None

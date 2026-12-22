@@ -3,6 +3,7 @@ package dev.fluxkey.ime
 import android.os.Build
 import android.text.InputType
 import android.view.KeyEvent
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 
@@ -14,62 +15,6 @@ enum class FieldKind {
     URI,
     EMAIL,
 }
-
-/** How far the keyboard may change what is typed. */
-internal enum class TypingMode {
-    /** Correction, learning and smart punctuation. */
-    CORRECTED,
-
-    /** Exactly as typed, because the app asked for it. The user can overrule this. */
-    LITERAL,
-
-    /** Exactly as typed, whatever the user prefers. */
-    RAW,
-}
-
-/**
- * Decides from the field's `inputType` whether typing is corrected.
- *
- * `TYPE_TEXT_FLAG_NO_SUGGESTIONS` alone does not say that much: browsers set it for every web field with
- * `autocomplete="off"`, SearchView sets it when it shows its own suggestions, and some chat apps set it
- * on the message box. So it only counts in a single-line native field with no other sign of ordinary
- * text. Apps use exactly that for usernames and codes.
- *
- * @param sendsMessage the field's action key is Send.
- */
-internal fun typingModeFor(inputType: Int, isTerminal: Boolean, sendsMessage: Boolean = false): TypingMode {
-    if (isTerminal || inputType and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return TypingMode.RAW
-    val variation = inputType and InputType.TYPE_MASK_VARIATION
-    return when {
-        variation in RAW_VARIATIONS -> TypingMode.RAW
-        inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS == 0 -> TypingMode.CORRECTED
-        inputType and PROSE_FLAGS != 0 -> TypingMode.CORRECTED
-        variation in PROSE_VARIATIONS || sendsMessage -> TypingMode.CORRECTED
-        else -> TypingMode.LITERAL
-    }
-}
-
-private val RAW_VARIATIONS = setOf(
-    InputType.TYPE_TEXT_VARIATION_PASSWORD,
-    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-    InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-    InputType.TYPE_TEXT_VARIATION_URI,
-    InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
-    InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
-    InputType.TYPE_TEXT_VARIATION_FILTER,
-)
-
-private val PROSE_VARIATIONS = setOf(
-    InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT,
-    InputType.TYPE_TEXT_VARIATION_SHORT_MESSAGE,
-    InputType.TYPE_TEXT_VARIATION_LONG_MESSAGE,
-    InputType.TYPE_TEXT_VARIATION_EMAIL_SUBJECT,
-)
-
-private const val PROSE_FLAGS = InputType.TYPE_TEXT_FLAG_AUTO_CORRECT or
-    InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE or
-    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
 
 /** Single-IPC snapshot of text surrounding the cursor (before, after, selection flag). */
 data class SurroundingSnapshot(
@@ -118,6 +63,26 @@ class InputConnectionBridge {
         private set
     private var isEditableText = false
 
+    // What the typing mode depends on; see [updateTypingMode].
+    private var facts = FieldFacts(InputType.TYPE_CLASS_TEXT)
+    private var correctEverywhere = false
+    private var requestedCaps = 0
+    /** What the user showed here on earlier visits, see [FluxPrefs.wantsCorrections]. */
+    private var proseBefore: Boolean? = null
+    /** What the typing in this visit showed. Null if nothing yet, false if the user wants no corrections. */
+    private var proseThisVisit: Boolean? = null
+    /** The text before the cursor when [proseThisVisit] became true. */
+    private var proseText = ""
+
+    internal val reverts = RevertCounter()
+
+    /** For [FluxPrefs.wantsCorrections]. Null if the field cannot be recognized later or is private. */
+    val fieldKey: String? get() = if (isIncognitoField) null else facts.storageKey()
+
+    /** Corrected only because the user typed sentences here, not because of anything the app said. */
+    val isLearnedProse: Boolean
+        get() = !isRawField && !correctEverywhere && typingModeFor(facts.copy(isProseByUse = false)) == TypingMode.LITERAL
+
     /** True in all-caps fields, where auto-shift stays on from letter to letter. */
     val capsEveryLetter: Boolean get() = capFlags and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS != 0
 
@@ -125,20 +90,47 @@ class InputConnectionBridge {
     val hasPlainSentenceCaps: Boolean
         get() = capFlags == InputType.TYPE_TEXT_FLAG_CAP_SENTENCES && !isRawField
 
-    /** @param correctEverywhere the user wants corrections even where the app asks for no suggestions. */
-    fun onStartInput(info: EditorInfo?, correctEverywhere: Boolean = false) {
+    /**
+     * @param correctEverywhere the user wants corrections even where the app asks for no suggestions.
+     * @param sameVisit the user may still be in the same field, so what was found out about it stays.
+     * @param wantsCorrections looks a [fieldKey] up, see [FluxPrefs.wantsCorrections].
+     */
+    fun onStartInput(
+        info: EditorInfo?,
+        correctEverywhere: Boolean = false,
+        sameVisit: Boolean = false,
+        wantsCorrections: (String) -> Boolean? = { null },
+    ) {
         currentPackage = info?.packageName ?: ""
         val inputType = info?.inputType ?: InputType.TYPE_CLASS_TEXT
         val cls = inputType and InputType.TYPE_MASK_CLASS
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         val flags = inputType and InputType.TYPE_MASK_FLAGS
 
+        val pkgLower = currentPackage.lowercase()
+        val isTerminal = pkgLower.contains("termux") || pkgLower.contains("ssh") || pkgLower.contains("connectbot")
+        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        val newFacts = FieldFacts(
+            inputType = inputType,
+            action = action,
+            packageName = currentPackage,
+            texts = listOfNotNull(info?.hintText?.toString(), info?.label?.toString(), info?.fieldName),
+            isTerminal = isTerminal,
+            fieldId = info?.fieldId ?: View.NO_ID,
+        )
+        // Apps change the Enter key of a field while someone types in it.
+        if (!sameVisit || newFacts != facts.copy(action = action)) {
+            proseThisVisit = null
+            reverts.reset()
+        }
+        facts = newFacts
+
         isTextMasked = (cls == InputType.TYPE_CLASS_TEXT && (
             variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
             )) || (cls == InputType.TYPE_CLASS_NUMBER &&
             variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-        isPasswordField = isTextMasked ||
+        isPasswordField = isTextMasked || newFacts.isPasswordByHint ||
             (cls == InputType.TYPE_CLASS_TEXT && variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
 
         val noPersonalized = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
@@ -159,23 +151,12 @@ class InputConnectionBridge {
             else -> FieldKind.TEXT
         }
 
-        val pkgLower = currentPackage.lowercase()
-        val isTerminal = pkgLower.contains("termux") || pkgLower.contains("ssh") || pkgLower.contains("connectbot")
         isEditableText = cls == InputType.TYPE_CLASS_TEXT && !isTerminal
 
-        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-        val typing = typingModeFor(inputType, isTerminal, sendsMessage = action == EditorInfo.IME_ACTION_SEND)
-        isLiteralField = typing == TypingMode.LITERAL && !correctEverywhere
-        isRawField = typing == TypingMode.RAW || isLiteralField
-        val neverCaps = isPasswordField || isUrlOrEmail || isTerminal || cls != InputType.TYPE_CLASS_TEXT
-        val requestedCaps = flags and CAP_FLAGS
-        capFlags = when {
-            neverCaps -> 0
-            requestedCaps != 0 -> requestedCaps
-            // Many apps forget the flag, so ordinary text fields get sentence caps without it.
-            isRawField -> 0
-            else -> InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        }
+        this.correctEverywhere = correctEverywhere
+        proseBefore = fieldKey?.let(wantsCorrections)
+        requestedCaps = flags and CAP_FLAGS
+        updateTypingMode()
 
         val noEnterAction = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
         imeActionId = if (noEnterAction) EditorInfo.IME_ACTION_NONE else action
@@ -187,6 +168,65 @@ class InputConnectionBridge {
             EditorInfo.IME_ACTION_DONE -> "DONE"
             else -> "RETURN"
         }
+    }
+
+    private fun updateTypingMode() {
+        val typing = typingModeFor(facts.copy(isProseByUse = (proseThisVisit ?: proseBefore) == true))
+        isLiteralField = typing == TypingMode.LITERAL && !correctEverywhere
+        isRawField = typing == TypingMode.RAW || isLiteralField
+        val neverCaps = isPasswordField || isUrlOrEmail || !isEditableText
+        capFlags = when {
+            neverCaps -> 0
+            requestedCaps != 0 -> requestedCaps
+            // Many apps forget the flag, so ordinary text fields get sentence caps without it.
+            isRawField -> 0
+            else -> InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
+    }
+
+    /**
+     * For a literal field where the user just typed a space and now a letter. If that makes it a sentence, the
+     * field is corrected from here on. Returns the text before the cursor then, otherwise null.
+     */
+    fun switchToProse(ic: InputConnection?): String? {
+        if (!isLiteralField || (proseThisVisit ?: proseBefore) == false) return null
+        if (typingModeFor(facts.copy(isProseByUse = true)) != TypingMode.CORRECTED) return null
+        val snap = getSurroundingSnapshot(ic, 512, 128) ?: return null
+        if (snap.hasSelection || !startsAnotherWord(snap.before, snap.after)) return null
+        proseThisVisit = true
+        proseText = snap.before.takeLast(96)
+        updateTypingMode()
+        return snap.before
+    }
+
+    /**
+     * Compares what was learned about a field with the text it holds when the input starts. Returns true if that is
+     * program code: then nothing typed here earlier counts any more.
+     */
+    fun recheckLearnedProse(ic: InputConnection?): Boolean {
+        if (!isLearnedProse) return false
+        val snap = getSurroundingSnapshot(ic, 512, 128) ?: return false
+        val text = snap.before + snap.after
+        if (looksLikeCode(text)) {
+            forgetProse()
+            return true
+        }
+        // In Compose all fields are one view, and moving to the next one looks like a restart of the same field.
+        if (facts.storageKey() == null && proseText !in text) forgetProse()
+        return false
+    }
+
+    /** Nothing is known about the field any more. The next sentence can change that. */
+    fun forgetProse() {
+        proseThisVisit = null
+        proseBefore = null
+        updateTypingMode()
+    }
+
+    /** The user does not want corrections here after all. */
+    fun switchToLiteral() {
+        proseThisVisit = false
+        updateTypingMode()
     }
 
     /**
@@ -616,9 +656,11 @@ class InputConnectionBridge {
      * - Automatically removes a preceding single space/NBSP before attaching punctuation (`. , ! ? ; : ...`),
      *   closing brackets (`) ] }`), percent (`%`), and closing quotes (`"`).
      * - Preserves numeric formats (`3.14`, `1,000`, `10:30`) without inserting unwanted spaces.
+     *
+     * Returns whether it put a space after [punct].
      */
-    fun commitSmartPunctuation(ic: InputConnection?, punct: String, autoSpaceAfter: Boolean) {
-        ic ?: return
+    fun commitSmartPunctuation(ic: InputConnection?, punct: String, autoSpaceAfter: Boolean): Boolean {
+        ic ?: return false
         ic.beginBatchEdit()
         try {
             ic.finishComposingText()
@@ -654,9 +696,23 @@ class InputConnectionBridge {
             }
             val out = if (addTrailingSpace) "$punct " else punct
             ic.commitText(out, 1)
+            return addTrailingSpace
         } finally {
             ic.endBatchEdit()
         }
+    }
+
+    /** Enough text before the cursor to know the place again. */
+    fun readPlace(ic: InputConnection?): String = readContextBeforeCursor(ic, PLACE_CHARS)
+
+    /** True if [before], at least [PLACE_CHARS] + 1 characters unless the text is shorter, ends at [place]. */
+    fun isPlace(before: String, place: String): Boolean =
+        endsWithSpaceAware(before, place) && (place.length >= PLACE_CHARS || before.length == place.length)
+
+    /** True if the cursor stands at [place], with nothing selected. */
+    fun isAtPlace(ic: InputConnection?, place: String): Boolean {
+        val snap = getSurroundingSnapshot(ic, PLACE_CHARS + 1, 0) ?: return false
+        return !snap.hasSelection && isPlace(snap.before, place)
     }
 
     /** Move cursor left/right by `steps` characters (spacebar or 2-finger cursor scrubbing). */
@@ -717,5 +773,6 @@ class InputConnectionBridge {
         const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
             InputType.TYPE_TEXT_FLAG_CAP_WORDS or
             InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+        const val PLACE_CHARS = 64
     }
 }

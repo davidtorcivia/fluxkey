@@ -75,8 +75,8 @@ class InputConnectionBridgeTest {
         for ((fields, mode) in listOf(
             corrected to TypingMode.CORRECTED, literal to TypingMode.LITERAL, raw to TypingMode.RAW,
         )) for ((name, type) in fields) {
-            assertEquals(name, mode, typingModeFor(type, isTerminal = false))
-            assertEquals("$name in a terminal", TypingMode.RAW, typingModeFor(type, isTerminal = true))
+            assertEquals(name, mode, typingModeFor(FieldFacts(type)))
+            assertEquals("$name in a terminal", TypingMode.RAW, typingModeFor(FieldFacts(type, isTerminal = true)))
             assertEquals(name, mode != TypingMode.CORRECTED, on(type).isRawField)
             assertEquals(name, mode == TypingMode.LITERAL, on(type).isLiteralField)
             // The preference only overrules the app's wish.
@@ -91,6 +91,162 @@ class InputConnectionBridgeTest {
         assertTrue(sends(text(InputType.TYPE_TEXT_VARIATION_PASSWORD, NO_SUGGESTIONS)).isRawField)
         assertTrue(on(TEXT, pkg = "com.termux").isRawField)
         assertFalse(on(TEXT, pkg = "com.termux").isLiteralField)
+    }
+
+    @Test fun `apps, hints and earlier typing decide what the flag is worth`() {
+        val plain = TEXT or NO_SUGGESTIONS
+        val chat = FieldFacts(plain, packageName = "com.instagram.android")
+        val unknown = FieldFacts(plain, packageName = "com.example.app")
+        val learned = unknown.copy(isProseByUse = true)
+        fun FieldFacts.type(flags: Int) = copy(inputType = inputType or flags)
+        fun FieldFacts.hint(vararg texts: String) = copy(texts = texts.toList())
+        val table = listOf(
+            "Instagram message" to chat to TypingMode.CORRECTED,
+            "Slack" to chat.copy(packageName = "com.Slack") to TypingMode.CORRECTED,
+            "only the exact package counts" to chat.copy(packageName = "com.instagram.android.fake") to TypingMode.LITERAL,
+            "Instagram message, Next key" to chat.copy(action = EditorInfo.IME_ACTION_NEXT) to TypingMode.CORRECTED,
+            "Instagram login" to chat.hint("Username, email or mobile number") to TypingMode.LITERAL,
+            "Instagram code" to chat.hint("Confirmation code") to TypingMode.LITERAL,
+            "login by field name" to chat.hint("", "loginName") to TypingMode.LITERAL,
+            "hint and label disagree" to chat.hint("Message", "Username") to TypingMode.LITERAL,
+            "login beats Send" to unknown.copy(action = EditorInfo.IME_ACTION_SEND).hint("Coupon") to TypingMode.LITERAL,
+            "unknown app" to unknown to TypingMode.LITERAL,
+            "unknown app, Send key" to unknown.copy(action = EditorInfo.IME_ACTION_SEND) to TypingMode.CORRECTED,
+            "unknown app, learned" to learned to TypingMode.CORRECTED,
+            "learned, but says username" to learned.hint("Enter your user name") to TypingMode.LITERAL,
+            "learned, but a name" to learned.type(InputType.TYPE_TEXT_VARIATION_PERSON_NAME) to TypingMode.LITERAL,
+            "learned, but a voucher" to learned.type(CAP_CHARACTERS) to TypingMode.LITERAL,
+            "learned, but a title-case field" to learned.type(CAP_WORDS) to TypingMode.LITERAL,
+            "code editor" to learned.copy(packageName = "com.foxdebug.acode").type(MULTI_LINE) to TypingMode.LITERAL,
+            // Nothing makes these anything else.
+            "password in a chat app" to chat.type(InputType.TYPE_TEXT_VARIATION_PASSWORD).copy(isProseByUse = true)
+                .hint("Message") to TypingMode.RAW,
+            "shown password in a chat app" to chat.type(InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD).copy(isProseByUse = true)
+                to TypingMode.RAW,
+            "password by hint only" to chat.copy(isProseByUse = true).hint("Password") to TypingMode.RAW,
+            "voucher in a chat app" to chat.type(CAP_CHARACTERS) to TypingMode.LITERAL,
+            "person's name in a chat app" to chat.type(InputType.TYPE_TEXT_VARIATION_PERSON_NAME) to TypingMode.LITERAL,
+            // Telegram tells nothing about its proxy fields, and its message box needs no help.
+            "Telegram proxy user" to chat.copy(packageName = "org.telegram.messenger", action = EditorInfo.IME_ACTION_NEXT)
+                to TypingMode.LITERAL,
+            "Telegram message" to chat.copy(packageName = "org.telegram.messenger").type(CAP_SENTENCES or MULTI_LINE)
+                to TypingMode.CORRECTED,
+            "Instagram search" to chat.copy(action = EditorInfo.IME_ACTION_SEARCH) to TypingMode.LITERAL,
+            "password by hint only, several lines" to chat.type(MULTI_LINE).hint("Login or password") to TypingMode.RAW,
+            "address bar" to learned.type(InputType.TYPE_TEXT_VARIATION_URI) to TypingMode.RAW,
+            "filter" to learned.type(InputType.TYPE_TEXT_VARIATION_FILTER) to TypingMode.RAW,
+            "terminal" to learned.copy(isTerminal = true) to TypingMode.RAW,
+            "no text class" to chat.copy(inputType = InputType.TYPE_NULL) to TypingMode.RAW,
+            // Without the flag nothing changes.
+            "username without the flag" to unknown.copy(inputType = TEXT).hint("Username") to TypingMode.CORRECTED,
+        )
+        for ((case, mode) in table) assertEquals(case.first, mode, typingModeFor(case.second))
+
+        // In an unknown app a hint can turn correction on, in a known one off.
+        fun modes(hint: String) = typingModeFor(unknown.hint(hint)) to typingModeFor(chat.hint(hint))
+        for (hint in listOf(
+            "Type a message", "Message", "Message…", "Reply", "Add a comment...", "Add a caption", "Say something",
+            "Message #code-review", "Reply to login_help", "Comment on this code", "Write a message to Pin",
+            "Write something or paste a link", "Ask anything or paste a link", "Tell everyone what your Pin is about",
+            "What's on your mind?", "Secret message", "Got a promo? Tell your followers",
+        )) assertEquals(hint, TypingMode.CORRECTED to TypingMode.CORRECTED, modes(hint))
+        for (hint in listOf(
+            "Username", "user_name", "Handle", "Login", "Log in", "Enter the 6-digit code from the message", "OTP", "PIN",
+            "Coupon code", "Serial number", "Phone, e-mail or username", "First name", "Post code",
+            // The word for the place does not make it a message.
+            "Chat PIN", "Chat username", "DM username", "Post URL", "Review code", "Message to username", "@username",
+            "Search username", "Find people by username", "Usernames", "User", "Account", "ID", "Tenant ID", "Display name",
+            "E-mail", "2FA key", "OTPCode", "Pincode", "Promocode", "Zipcode", "User IDs", "PINs",
+        )) assertEquals(hint, TypingMode.LITERAL to TypingMode.LITERAL, modes(hint))
+        for (hint in listOf(
+            "Password", "Message password", "Enter note password", "Post password", "Comment or password", "PassWord",
+            "Pass word", "Passwords", "Pwd", "Secret", "Secret key", "Message secret", "Recovery key", "Recovery code",
+            "Security key", "CVV", "Enter your recovery phrase", "Mnemonic", "Seed",
+        )) assertEquals(hint, TypingMode.RAW to TypingMode.RAW, modes(hint))
+        // Parts of words say nothing.
+        for (hint in listOf("", "Decode", "Pinned", "Opinion", "Aa", "Nachricht", "Text or link", "Keyboard")) {
+            assertEquals(hint, TypingMode.LITERAL to TypingMode.CORRECTED, modes(hint))
+        }
+        // The app list is about writing, not about looking for people.
+        for (hint in listOf("Search", "Search messages", "Find a chat")) {
+            assertEquals(hint, TypingMode.LITERAL to TypingMode.LITERAL, modes(hint))
+        }
+        // A field made for sentences can talk about logins and codes. Only a short hint names what belongs there.
+        val lines = unknown.type(MULTI_LINE)
+        val send = unknown.type(CAP_SENTENCES).copy(action = EditorInfo.IME_ACTION_SEND)
+        for (field in listOf(lines, send)) {
+            for (hint in listOf(
+                "What went wrong with your login?", "Tell us why you can't sign in", "Got a promo? Tell your followers",
+                "Write something or paste a link", "Tell everyone what your Pin is about", "Text or link", "Message login",
+            )) assertEquals(hint, TypingMode.CORRECTED, typingModeFor(field.hint(hint)))
+            for (hint in listOf("Username", "Login", "Enter promo code")) {
+                assertEquals(hint, TypingMode.LITERAL, typingModeFor(field.hint(hint)))
+            }
+            assertEquals(TypingMode.RAW, typingModeFor(field.hint("Tell us your old password and the new one")))
+        }
+        // "Your pin" on a board, and other text about codes.
+        assertEquals(TypingMode.CORRECTED, typingModeFor(chat.type(MULTI_LINE).hint("What is your Pin about?")))
+    }
+
+    @Test fun `a password known only by its hint is private`() {
+        for (everywhere in listOf(false, true)) {
+            val b = InputConnectionBridge()
+            b.onStartInput(field(TEXT or NO_SUGGESTIONS, "com.whatsapp", hint = "Chat passcode"), everywhere) { true }
+            assertTrue(b.isRawField && b.isPasswordField && b.isIncognitoField)
+            assertFalse(b.isTextMasked || b.isLiteralField)
+            assertNull(b.fieldKey)
+            ed.set("hunter |")
+            assertNull(b.switchToProse(ic))
+        }
+    }
+
+    @Test fun `only fields that can be found again have a key`() {
+        val type = TEXT or NO_SUGGESTIONS
+        fun key(id: Int, hint: String = "", pkg: String = "com.example.app", inputType: Int = type) =
+            FieldFacts(inputType, packageName = pkg, texts = listOf(hint), fieldId = id).storageKey()
+        val message = 0x7f0a0123
+        assertEquals("com.example.app #7f0a0123 80001", key(message))
+        assertTrue("a form can use one id for every row", key(message, "Nachricht") != key(message, "Benutzername"))
+        assertEquals(4, setOf(key(message), key(message + 1), key(message, pkg = "a.b"), key(message, inputType = TEXT)).size)
+        // No id, or one that was made up at run time, or the one of every settings dialog.
+        for (id in listOf(-1, 0, 7, 0xF1F2, android.R.id.edit)) {
+            assertNull(key(id))
+            val byHint = key(id, "Write to Anna")!!
+            assertFalse(byHint, "Anna" in byHint)
+            assertTrue(byHint != key(id, "Write to Bob"))
+        }
+        assertNull("usernames are searched for as well", key(message, "Search"))
+        // All pages of a browser share one view.
+        assertNull(key(message, pkg = "org.mozilla.firefox"))
+        fun bridge(options: Int) = InputConnectionBridge().apply { onStartInput(field(type, options = options, id = message)) }
+        assertEquals(key(message), bridge(0).fieldKey)
+        assertNull(bridge(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING).fieldKey)
+    }
+
+    @Test fun `what counts as the second word of a sentence`() {
+        for (text in listOf("hello ", "so hi ", "ok, then ", "don't ", "Hi! ", "at 5 we ", "hello  ", "\u00e9t\u00e9 ")) {
+            assertTrue(text, startsAnotherWord(text, ""))
+        }
+        for (text in listOf(
+            "", " ", "hello", "a ", "user_1 ", "john99 ", "foo.bar ", "@anna ", "XKCD ", "12 ", "- ", "'' ",
+            "x = foo ", "int f() ", "if (a ", "end; begin ", "<b> text ",
+        )) assertFalse(text, startsAnotherWord(text, ""))
+        assertFalse(startsAnotherWord("return ", "x; }"))
+    }
+
+    @Test fun `what counts as program code in a field that was taken for prose`() {
+        for (text in listOf("fn main() {", "x = 1", "return x;\nnext", "return x; \n")) assertTrue(text, looksLikeCode(text))
+        for (text in listOf("", "see you ;)", "ok (maybe) :-)", "yes; no", "a <3 b\nc")) assertFalse(text, looksLikeCode(text))
+    }
+
+    @Test fun `three corrections in a row taken back`() {
+        val c = RevertCounter()
+        repeat(2) { c.corrected(); assertFalse(c.reverted()) }
+        // One that stays starts the count again.
+        c.corrected(); c.corrected()
+        assertFalse(c.reverted())
+        c.corrected(); assertFalse(c.reverted())
+        c.corrected(); assertTrue(c.reverted())
     }
 
     @Test fun `a shown password is private but not masked`() {
@@ -237,8 +393,18 @@ class InputConnectionBridgeTest {
 
     @Test fun `punctuation at the end of the text`() {
         ed.set("hello |")
-        bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true)
+        assertTrue(bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true))
         assertEquals("hello, |", ed.toString())
+        val place = bridge.readPlace(ic)
+        assertTrue(bridge.isAtPlace(ic, place))
+        for (other in listOf("hello, |x|", "oh hello, |", "hello,|", "hello, , |")) {
+            ed.set(other)
+            assertFalse(other, bridge.isAtPlace(ic, place))
+        }
+        // In a long text the end of it is enough.
+        ed.set("a".repeat(300) + ". |")
+        val far = bridge.readPlace(ic)
+        assertTrue(bridge.isAtPlace(ic, far))
     }
 
     @Test fun `punctuation in the middle does not double the space`() {
@@ -251,7 +417,7 @@ class InputConnectionBridgeTest {
 
     @Test fun `punctuation in numbers and raw fields adds no space`() {
         ed.set("3|")
-        bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true)
+        assertFalse(bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true))
         assertEquals("3.|", ed.toString())
         val literal = on(TEXT or NO_SUGGESTIONS)
         ed.set("foo |")
