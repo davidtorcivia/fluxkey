@@ -126,6 +126,25 @@ fn context_scores_are_kept_while_typing() {
     assert_eq!(results.epoch, e.model.shared.epoch.load(Ordering::Relaxed));
 }
 
+/// The model has limits. Going beyond them must not look like a failure, which would unload it. In place, a
+/// failure is a panic.
+#[test]
+fn long_words_and_texts_are_no_failure() {
+    let mut e = FluxKeyEngine::new();
+    e.use_model_in_place(tiny_tap_model(), Inline { when: When::AtCommit, ..Inline::default() });
+    e.model.shared.set_next_word_wanted(true);
+    for text in ["x".repeat(600), "hello in ".repeat(60), "\u{1F600} caf\u{e9} ".repeat(50), "\n\n".into()] {
+        for letters in ["computer".repeat(10), "q".repeat(45)] {
+            e.set_context_text(&text);
+            e.work_in_place();
+            type_word(&mut e, &letters);
+            e.work_in_place();
+            assert_eq!(e.model.scored(), (true, true));
+            e.clear_current_word();
+        }
+    }
+}
+
 fn waiting(typical: Duration) -> FluxKeyEngine {
     let e = in_place(Inline { rounds: 0, ..Inline::default() });
     let s = &e.model.shared;
@@ -269,7 +288,7 @@ fn a_panic_unloads_the_model_and_a_new_one_can_be_loaded() {
     wait_for_scores(&engine);
 }
 
-/// Each layer takes 30 ms here. Nobody waits for more than one.
+/// Each layer takes 200 ms here.
 #[test]
 fn unloading_and_closing_do_not_wait_for_a_pass() {
     let engine = with_model();
@@ -277,9 +296,9 @@ fn unloading_and_closing_do_not_wait_for_a_pass() {
     let quick = |f: &mut dyn FnMut()| {
         let start = Instant::now();
         f();
-        assert!(start.elapsed() < Duration::from_millis(15), "{:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(100), "{:?}", start.elapsed());
     };
-    s.trouble.store(30_000, Ordering::Relaxed);
+    s.trouble.store(200_000, Ordering::Relaxed);
     engine.run(|e| type_word(e, "the"));
     wait_until("busy", || lock(&s.results).since.is_some());
     quick(&mut || engine.unload_model());

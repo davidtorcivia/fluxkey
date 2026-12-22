@@ -10,7 +10,7 @@ use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
 use crate::model_worker::{Inline, Job, ModelLink, When};
 use crate::spatial::SpatialModel;
-use crate::tap_lm::{context_window, Capitals, TapDecoder, SHARPNESS};
+use crate::tap_lm::{Capitals, TapDecoder, SHARPNESS};
 use crate::text_before::TextBefore;
 use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, LetterCase, Posture, TapPoint};
 
@@ -224,13 +224,12 @@ impl FluxKeyEngine {
 
     /// Call this after every change of the word being typed or of the text before it.
     fn post(&mut self, opened: bool) {
-        let (revision, window) = if self.is_shown() {
-            (self.decoder.revision, context_window(self.before.as_str(), self.model.window()))
-        } else {
+        let shown = self.is_shown();
+        if !shown {
             self.before.set("");
-            (0, String::new())
-        };
-        if !self.model.note(revision, window, opened) {
+        }
+        let revision = if shown { self.decoder.revision } else { 0 };
+        if !self.model.note(revision, self.before.as_str(), opened) {
             return;
         }
         if self.model.in_place().is_some_and(|m| m.when == When::EachTap) {

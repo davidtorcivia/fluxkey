@@ -423,9 +423,7 @@ impl GgufTransformerLm {
             }
         }
 
-        // The embedded SentencePiece model is authoritative: its ids are what the network saw. If it
-        // cannot be read, context re-ranking still works on `tokenizer.ggml.tokens`; only tap
-        // decoding needs the exact ids.
+        // The ids of the embedded SentencePiece model are what the network saw.
         let spm = match kv_str.get("keyboardlm.ext_tokenizer_type").map(String::as_str) {
             Some("sentencepiece") => spm_proto
                 .ok_or_else(|| "missing keyboardlm.ext_tokenizer_data".to_string())

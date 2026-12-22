@@ -27,7 +27,7 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use crate::gguf_lm::{CharMix, Halt};
-use crate::tap_lm::{Capitals, ScoreOptions, Stop, TapDecoder, WordScore};
+use crate::tap_lm::{context_window, Capitals, ScoreOptions, Stop, TapDecoder, WordScore};
 
 mod boost;
 #[cfg(test)]
@@ -607,6 +607,7 @@ pub struct ModelLink {
     in_place: Option<Box<InPlace>>,
     /// The taps and the text that `epoch` and `context` stand for.
     revision: u64,
+    text: String,
     window: String,
     posted_at: Instant,
 }
@@ -617,6 +618,7 @@ impl Default for ModelLink {
             shared: Arc::new(Shared::new()),
             in_place: None,
             revision: 0,
+            text: String::new(),
             window: String::new(),
             posted_at: Instant::now(),
         }
@@ -643,10 +645,14 @@ impl ModelLink {
         self.in_place.as_ref().map(|p| p.opts)
     }
 
-    /// The word is at `revision` now, after the text `window` shows. False if that is nothing new. With
-    /// `opened`, a keyboard that was away for long prepares anyway.
-    pub(crate) fn note(&mut self, revision: u64, window: String, opened: bool) -> bool {
-        let new_text = Some(window).filter(|w| *w != self.window);
+    /// The word is at `revision` now, after `text`. False if that is nothing new. With `opened`, a keyboard
+    /// that was away for long prepares anyway.
+    pub(crate) fn note(&mut self, revision: u64, text: &str, opened: bool) -> bool {
+        let mut new_text = None;
+        if text != self.text {
+            self.text = text.into();
+            new_text = Some(context_window(text, &self.window)).filter(|w| *w != self.window);
+        }
         let now = Instant::now();
         let cold = opened && now - self.posted_at > COLD_AFTER;
         if new_text.is_none() && revision == self.revision && !cold {
@@ -662,6 +668,7 @@ impl ModelLink {
         true
     }
 
+    #[cfg(test)]
     pub(crate) fn window(&self) -> &str {
         &self.window
     }
