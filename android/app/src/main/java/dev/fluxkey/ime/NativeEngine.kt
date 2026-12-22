@@ -138,7 +138,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeClearSnippets(handle: Long)
         @JvmStatic private external fun nativeSnippetsJson(handle: Long): String
         @JvmStatic private external fun nativeExpandSnippet(handle: Long, trigger: String): String
-        @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String)
+        @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String, byUser: Boolean)
         @JvmStatic private external fun nativeSeedPrefix(
             handle: Long,
             prefix: String,
@@ -352,7 +352,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
         val res = nativeExpandSnippet(it, trigger)
         res.ifEmpty { null }
     }
-    fun revertRetroactive(restoredPrev: String) = withHandle(Unit) { nativeRevertRetroactive(it, restoredPrev) }
+    fun revertRetroactive(restoredPrev: String, byUser: Boolean) =
+        withHandle(Unit) { nativeRevertRetroactive(it, restoredPrev, byUser) }
     fun seedPrefix(prefix: String, precedingContext: String, nowMs: Long) =
         withHandle(Unit) { nativeSeedPrefix(it, prefix, precedingContext, nowMs) }
     fun discardPendingObs() = withHandle(Unit) { nativeDiscardPendingObs(it) }

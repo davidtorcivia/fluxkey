@@ -744,9 +744,10 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeRevertRetr
     _cls: jclass,
     handle: jlong,
     restored_prev: jstring,
+    by_user: jboolean,
 ) {
     let w = from_jstring(env, restored_prev);
-    with_engine(handle, (), |eng| eng.revert_retroactive_in_lattice(&w));
+    with_engine(handle, (), |eng| eng.revert_retroactive_in_lattice(&w, by_user));
 }
 
 #[no_mangle]

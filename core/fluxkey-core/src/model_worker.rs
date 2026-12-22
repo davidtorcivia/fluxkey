@@ -45,8 +45,10 @@ pub const SPACE_WAIT: Duration = Duration::from_millis(6);
 /// If one scoring call typically takes longer than this, the model is left alone: most answers would come
 /// after Space, and the work would never end.
 const IDLE_ABOVE: Duration = Duration::from_millis(150);
-/// A device can be slow for a while only. Measure again after this long.
-const TRY_AGAIN: Duration = Duration::from_secs(60);
+/// A device can be slow for a while only, such as while it starts an app. Measure again after this long, and
+/// each time it is still slow after twice as long, up to a limit.
+const TRY_AGAIN: Duration = Duration::from_secs(5);
+const TRY_AGAIN_MAX: Duration = Duration::from_secs(60);
 /// The typical time is the median of so many calls.
 const CALLS: usize = 15;
 const FIRST_CALLS: usize = 3;
@@ -322,10 +324,17 @@ impl Shared {
 }
 
 /// Median time of the recent scoring calls and what follows from it.
-#[derive(Default)]
 struct Pace {
     recent: VecDeque<Duration>,
     idle_since: Option<Instant>,
+    /// How long to leave the model alone if it is too slow.
+    pause: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { recent: VecDeque::new(), idle_since: None, pause: TRY_AGAIN }
+    }
 }
 
 impl Pace {
@@ -351,13 +360,15 @@ impl Pace {
     }
 
     fn is_too_slow(&mut self, now: Instant) -> bool {
-        if self.typical().is_none_or(|t| t <= IDLE_ABOVE) {
+        let Some(typical) = self.typical() else { return false };
+        if typical <= IDLE_ABOVE {
+            self.pause = TRY_AGAIN;
             return false;
         }
         let since = *self.idle_since.get_or_insert(now);
-        let try_again = now.duration_since(since) >= TRY_AGAIN;
+        let try_again = now.duration_since(since) >= self.pause;
         if try_again {
-            *self = Self::default();
+            *self = Self { pause: (self.pause * 2).min(TRY_AGAIN_MAX), ..Self::default() };
         }
         !try_again
     }

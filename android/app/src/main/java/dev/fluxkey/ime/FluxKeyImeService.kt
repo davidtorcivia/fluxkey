@@ -814,7 +814,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         if (res.retroOld != null && appliedRetroOld == null) {
             // The word is not there as the engine knows it. Tell it what is.
-            engine.revertRetroactive(res.retroOld)
+            engine.revertRetroactive(res.retroOld, byUser = false)
             rereadContext()
         }
 
@@ -1248,15 +1248,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     currentHudAction = HudAction.None
                     contextEpoch++
                     if (act.wasAutocorrected) noteReverted()
-                    return
                 }
+                return
             }
             is LastAction.Punctuation -> {
                 val prior = act.priorCorrected
                 if (prior?.retroNew != null) {
                     val trail = if (act.ownSpace != null) "${act.currentPunct} " else act.currentPunct
                     val left = undoChangeOfPrev(ic, prior, trail)
-                    if (act.currentPunct in SENTENCE_ENDS) engine.resetSentence()
                     lastAction = act.copy(priorCorrected = left, ownSpace = act.ownSpace?.let { icBridge.readPlace(ic) })
                     return
                 }
@@ -1274,8 +1273,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                         }
                         lastAction = LastAction.None
                         noteReverted()
-                        return
                     }
+                    return
                 }
                 if (act.isFromDoubleSpace && act.currentPunct == "." &&
                     withInternalEdit { icBridge.revertDoubleSpacePeriod(ic) }
@@ -1313,8 +1312,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             keyboardView?.clearGhostHud()
             return null
         }
-        engine.revertRetroactive(old)
-        rereadContext()
+        engine.revertRetroactive(old, byUser = true)
         contextEpoch++
         haptics.learnOrUndo()
         val left = if (act.wasAutocorrected) act.copy(retroOld = null, retroNew = null) else null

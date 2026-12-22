@@ -571,6 +571,20 @@ fn slow_devices_are_not_asked() {
     let mut slow = at(400);
     assert!(slow.is_too_slow(now) && slow.is_too_slow(now + TRY_AGAIN / 2));
     assert!(!slow.is_too_slow(now + TRY_AGAIN), "it may be faster by now");
+    // If it is not, it gets longer pauses, up to a limit.
+    let (mut now, mut pauses) = (now, Vec::new());
+    for _ in 0..6 {
+        (0..FIRST_CALLS).for_each(|_| slow.finished(Duration::from_millis(400)));
+        let start = now;
+        while slow.is_too_slow(now) {
+            now += Duration::from_secs(1);
+        }
+        pauses.push((now - start).as_secs());
+    }
+    assert_eq!(pauses, [10, 20, 40, 60, 60, 60]);
+    (0..FIRST_CALLS).for_each(|_| slow.finished(Duration::from_millis(5)));
+    assert!(!slow.is_too_slow(now));
+    assert_eq!(slow.pause, TRY_AGAIN);
 
     // One slow call does not count, and neither does an unfinished one that says nothing new.
     let mut p = at(5);
@@ -749,7 +763,7 @@ fn a_change_of_the_word_before_can_be_undone() {
     let (mut e, _) = if_the(OF_THE);
     let commits = |e: &FluxKeyEngine, w: &str| e.brain.session_cache.contains_key(w);
     assert!(!commits(&e, "of") && !commits(&e, "if"), "nothing is certain yet");
-    e.revert_retroactive_in_lattice("if");
+    e.revert_retroactive_in_lattice("if", true);
     assert_eq!(e.model.window().trim_end(), "if the");
     type_off(&mut e, "thing", 0.0);
     assert!(commits(&e, "if") && !commits(&e, "of"));
@@ -775,7 +789,7 @@ fn a_change_can_be_undone_as_long_as_both_words_are_last() {
     assert_eq!(changed(&e), of);
     e.cycle_next_candidate().unwrap();
     assert_eq!(changed(&e), of);
-    e.revert_retroactive_in_lattice("if");
+    e.revert_retroactive_in_lattice("if", true);
     assert_eq!(changed(&e), None);
     type_off(&mut e, "thing", 0.0);
     assert!(e.brain.session_cache.contains_key("if") && !e.brain.session_cache.contains_key("of"));
@@ -790,6 +804,82 @@ fn a_change_can_be_undone_as_long_as_both_words_are_last() {
     e.cycle_next_candidate().unwrap();
     commit_with(&mut e, "the", 0.0, THE, &[]);
     assert_eq!(changed(&e), None);
+}
+
+/// `needthe` is one commit, but two words in the text.
+#[test]
+fn a_change_before_a_split_word_can_be_undone() {
+    let typed = |before: &str| {
+        let mut e = FluxKeyEngine::new();
+        e.set_context_text(before);
+        assert_eq!(commit_with(&mut e, "if", 0.45, &[], &[]).committed, "if");
+        let act = commit_with(&mut e, "needthe", 0.0, &[("need the", -8.0, true)], &[("of", "need the", -1.0, true)]);
+        assert_eq!((act.committed.as_str(), change(&act)), ("need the", Some(("if", "of"))));
+        e
+    };
+    let state = |e: &FluxKeyEngine| (e.decoder.sentence_words.join(" "), e.model.window().trim_end().to_string());
+    let both = |text: &str| (text.to_string(), text.to_string());
+
+    // Nor does it matter whether the text is read again in between.
+    for reread in [false, true] {
+        let mut e = typed("what ");
+        assert_eq!(state(&e), both("what of need the"));
+        e.revert_retroactive_in_lattice("if", true);
+        assert_eq!(state(&e), both("what if need the"));
+        if reread {
+            e.set_context_text("what if need the ");
+        }
+        assert_eq!(e.revert_and_learn_last(), Some(("need the".into(), "needthe".into(), true)));
+        assert_eq!(state(&e), both("what if needthe"));
+        type_off(&mut e, "thing", 0.0);
+        assert!(e.brain.session_cache.contains_key("if") && !e.brain.session_cache.contains_key("of"));
+    }
+
+    // It is still there when the space after the two words is deleted.
+    let mut e = typed("what ");
+    e.on_char_deleted("what of need the");
+    assert_eq!(e.peek_last_slot().map(|s| s.word), Some("need the".into()));
+    e.revert_retroactive_in_lattice("if", true);
+    type_off(&mut e, "thing", 0.0);
+    assert!(e.brain.session_cache.contains_key("if"));
+
+    // Once the sentence is over, the model still sees it.
+    let mut e = typed("what ");
+    e.note_text_before(".", true);
+    e.reset_sentence();
+    e.revert_retroactive_in_lattice("if", true);
+    assert_eq!(e.model.window().trim_end(), "what if need the.");
+}
+
+#[test]
+fn a_change_that_was_undone_does_not_come_back() {
+    let rejected = |e: &FluxKeyEngine| e.brain.is_anti_corrected("if", "of", None);
+    let (mut e, _) = if_the(OF_THE);
+    e.revert_retroactive_in_lattice("if", true);
+    assert!(rejected(&e));
+    e.set_context_text("");
+    commit_with(&mut e, "if", 0.45, &[], &[]);
+    assert_eq!(change(&commit_with(&mut e, "the", 0.0, THE, OF_THE)), None);
+
+    // The app refused it, which says nothing about what the user wants.
+    let (mut e, _) = if_the(OF_THE);
+    e.revert_retroactive_in_lattice("if", false);
+    assert!(!rejected(&e));
+    // Private fields leave no trace.
+    let (mut e, _) = if_the(OF_THE);
+    e.set_incognito(true);
+    e.revert_retroactive_in_lattice("if", true);
+    assert!(!rejected(&e));
+}
+
+/// The user may be on the way to repair it.
+#[test]
+fn a_change_is_not_learned_if_the_cursor_moves_away() {
+    let (mut e, _) = if_the(OF_THE);
+    e.discard_pending_observation();
+    e.set_context_text("");
+    type_off(&mut e, "thing", 0.0);
+    assert!(!e.brain.session_cache.contains_key("of") && !e.brain.session_cache.contains_key("if"));
 }
 
 /// The app would not find the word there.

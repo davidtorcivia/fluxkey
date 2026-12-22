@@ -24,7 +24,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`.
     - It helps to choose between the likely words where the keyboard hesitates, which is about one word in six. It can correct the previous word once the next one is there, and it suggests the next word.
     - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
-    - On 50,102 simulated test words, 96.46% came out right instead of 95.35%, and 0.30% instead of 0.45% were right as typed and then changed. These are simulated taps, all left uncorrected, with the model always ready in time. Speed and battery use on real phones have not been measured yet.
+    - On 83,984 simulated test words, 96.57% came out right instead of 95.48%, and 0.28% instead of 0.44% were right as typed and then changed. These are simulated taps, all left uncorrected, with the model always ready in time. Speed and battery use on real phones have not been measured yet.
   - Portable local backup (`brain.flb`) of learned words, shortcuts and touch calibration, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install

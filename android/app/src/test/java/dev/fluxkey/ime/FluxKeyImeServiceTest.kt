@@ -1220,6 +1220,25 @@ class FluxKeyImeServiceTest {
         assertEquals("When u lvoe, |", ed.toString())
     }
 
+    @Test fun `a word that became two can be taken back after the text was read again`() {
+        for (deleted in listOf(0, 1)) {
+            startClean()
+            open()
+            type("i needthe ")
+            assertEquals("I need the |", ed.toString())
+            repeat(deleted) { ime.onBackspaceTap(false) }
+            ime.onSwipeUpUndoOrLearn("5")
+            assertEquals(if (deleted == 0) "I needthe |" else "I needthe|", ed.toString())
+        }
+        startClean()
+        open()
+        type("i needthe,")
+        ime.onSwipeDownCycle()
+        assertEquals("I need the? |", ed.toString())
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("I needthe? |", ed.toString())
+    }
+
     @Test fun `another choice for the last word leaves the change before it undoable`() {
         whenU("love ")
         ime.onSwipeDownCycle()
