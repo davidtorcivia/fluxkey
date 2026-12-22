@@ -1,0 +1,177 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # adds -o pipefail, which the default shell does not set
+
+jobs:
+  rust:
+    name: Rust core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+      # Floors, not targets: raise them when accuracy improves. Depends on the corpus being used.
+      EVAL_GATES: --min-top1 90 --max-broken 3 --max-learning-loss 0.5
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          echo "RUST_VERSION=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            core/target
+          key: rust-host-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('core/Cargo.lock') }}
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      # Without -D warnings only clippy's deny-by-default (correctness) lints fail the build; the
+      # code still has a few dozen style warnings.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Release build
+        run: cargo build --workspace --release --locked
+
+      - name: Synthetic benchmark
+        run: |
+          assets=../android/app/src/main/assets
+          {
+            echo '### fluxkey-bench bench'
+            echo '```'
+            ./target/release/fluxkey-bench bench "$assets/lexicon.flx" "$assets/ngram.fln"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Held-out accuracy gate
+        run: |
+          shopt -s nullglob
+          corpora=(fluxkey-bench/data/*.txt)
+          if [[ ${#corpora[@]} -eq 0 ]]; then
+            echo "::notice::No corpus in core/fluxkey-bench/data; accuracy gate skipped."
+            exit 0
+          fi
+          read -ra gates <<< "$EVAL_GATES"
+          for corpus in "${corpora[@]}"; do
+            {
+              echo "### fluxkey-bench eval $corpus"
+              echo '```'
+              ./target/release/fluxkey-bench eval "$corpus" "${gates[@]}" && status=0 || status=$?
+              echo '```'
+              exit "$status"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
+  android:
+    name: Android app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_NDK_VERSION: 4.1.2
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android
+          echo "RUST_VERSION=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_ENV"
+
+      # The Gradle plugin installs the platform and build-tools it needs by itself once the licences
+      # are accepted, but cargo-ndk runs before Gradle and needs the NDK already in place.
+      - name: Install NDK
+        run: |
+          version="$(sed -n 's/^ *ndkVersion *= *"\([^"]*\)".*/\1/p' android/app/build.gradle.kts)"
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          "$sdkmanager" --install "ndk;$version"
+
+      - name: Cache cargo-ndk
+        id: cargo-ndk
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/bin/cargo-ndk*
+          key: cargo-ndk-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$CARGO_NDK_VERSION" cargo-ndk
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            core/target
+          key: rust-android-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('core/Cargo.lock') }}
+
+      # Robolectric downloads its Android framework jars at test time, outside Gradle's cache.
+      - uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: robolectric-${{ runner.os }}-
+
+      - name: Build the engine for the test JVM
+        working-directory: core
+        run: cargo build --release --locked -p fluxkey-ffi
+
+      - name: Unit tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Build native library and APKs
+        run: ./build.sh
+
+      - name: Upload test report
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: unit-test-report
+          path: android/app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # Named for its key on purpose: every CI run signs with a different throwaway debug key, so
+      # these APKs cannot update each other or a locally built install.
+      - name: Upload APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: fluxkey-release-throwaway-key
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
