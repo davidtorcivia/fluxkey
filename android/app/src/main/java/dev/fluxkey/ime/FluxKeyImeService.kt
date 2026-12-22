@@ -7,9 +7,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import java.io.File
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * FluxKey InputMethodService:
@@ -33,7 +33,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private var activeRawWord = StringBuilder()
     private var midWordRawEdit = false
     private var assetsLoaded = false
-    @Volatile private var loadedBrainGen = -1L
+    private lateinit var brainStore: BrainStore
+    private lateinit var brain: BrainStore.Session
     @Volatile private var loadedGgufGen = -1L
 
     private var internalEditDepth = 0
@@ -101,21 +102,22 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         prefs = FluxPrefs(this)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
         clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
+        brainStore = BrainStore.get(this)
+        brain = brainStore.openSession(engine)
+        brainStore.attachLive(brain) { loadBrainAsync() }
         loadEngineAssetsAsync()
     }
 
     override fun onDestroy() {
         clipboardMonitor.stop()
-        val canSaveBrain = loadedBrainGen == prefs.brainImportGen
-        runCatching {
-            ioExecutor.submit {
-                engine.flushPendingObs()
-                if (canSaveBrain) saveBrainSync()
-            }
-            ioExecutor.shutdown()
-            ioExecutor.awaitTermination(1500L, TimeUnit.MILLISECONDS)
-        }
-        engine.close()
+        mainHandler.removeCallbacksAndMessages(null)
+        // Saved right here: a job queued behind a model load could run too late.
+        engine.flushPendingObs()
+        brain.save()
+        brainStore.detachLive(brain)
+        // Closing waits for running native calls, so it goes last on the thread that makes the long ones.
+        ioExecutor.execute { engine.close() }
+        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -148,7 +150,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         withInternalEdit { currentInputConnection?.finishComposingText() }
-        icBridge.onStartInput(attribute)
+        icBridge.onStartInput(attribute, prefs.correctEverywhere)
         engine.flushPendingObs()
         engine.setAppPackage(icBridge.currentPackage)
         engine.setIncognito(icBridge.isIncognitoField)
@@ -172,7 +174,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         keyboardView?.let { kv ->
             kv.setActiveAppPackage(icBridge.currentPackage)
-            kv.setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField)
+            kv.setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField, icBridge.isPasswordField)
             kv.enterLabel = icBridge.actionLabel
             if (kv.mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
                 kv.setMode(wantMode)
@@ -183,7 +185,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        icBridge.onStartInput(info)
+        icBridge.onStartInput(info, prefs.correctEverywhere)
         haptics.enabled = prefs.hapticsEnabled
 
         engine.flushPendingObs()
@@ -192,7 +194,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         engine.setLandscape(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
         engine.setOneHandedMode(prefs.oneHandedMode)
         syncSnippetsToEngine()
-        reloadImportedBrainOrGgufIfNeeded()
+        reloadGgufIfNeeded()
+        if (brain.needsLoad) loadBrainAsync()
 
         val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
         engine.setContextText(ctx)
@@ -216,7 +219,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         keyboardView?.apply {
             applyPrefs()
             setActiveAppPackage(icBridge.currentPackage)
-            setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField)
+            setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField, icBridge.isPasswordField)
             enterLabel = icBridge.actionLabel
             if (!restarting || mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
                 setMode(wantMode)
@@ -250,8 +253,16 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         val now = SystemClock.uptimeMillis()
 
-        val fieldClearedToStart = newSelStart == 0 && newSelEnd == 0 && oldSelStart > 0 && activeRawWord.isEmpty()
-        if (!fieldClearedToStart && (internalEditDepth > 0 || (now - lastInternalEditMs) < 240L)) {
+        val mayBeOurEdit = internalEditDepth > 0 || (now - lastInternalEditMs) < 240L
+        val fieldClearedToStart = newSelStart == 0 && newSelEnd == 0 && oldSelStart > 0 && when {
+            // The app emptied the field (Send) while a word was composing. Read it to be sure that this is
+            // not the late echo of an earlier edit.
+            activeRawWord.isNotEmpty() ->
+                candidatesStart < 0 && icBridge.readContextBeforeCursor(currentInputConnection, 1).isEmpty()
+            // Swipe Left deleted the first word: keep it on the undo stack.
+            else -> !(mayBeOurEdit && deletedWordStack.isNotEmpty())
+        }
+        if (!fieldClearedToStart && mayBeOurEdit) {
             lastTrackedCursor = newSelStart
             return
         }
@@ -259,8 +270,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val composingIntact = activeRawWord.isNotEmpty() &&
             candidatesStart >= 0 &&
             newSelStart == newSelEnd &&
-            newSelStart >= candidatesStart &&
-            newSelEnd <= candidatesEnd
+            // Anywhere else in the word, the next letter has to go to the cursor, not to the end.
+            newSelEnd == candidatesEnd
         if (composingIntact) {
             lastTrackedCursor = newSelStart
             return
@@ -343,9 +354,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         midWordRawEdit = false
         knownAtCleanWordBoundary = false
-        if (loadedBrainGen == prefs.brainImportGen) {
-            saveBrainAsync()
-        }
+        // The last word has survived once the keyboard closes: learn it before saving.
+        engine.flushPendingObs()
+        runCatching { ioExecutor.execute { brain.save() } }
         super.onFinishInputView(finishingInput)
     }
 
@@ -403,7 +414,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             knownAtCleanWordBoundary = false
             val ch = if (kv.shiftMode != ShiftMode.LOWER) fallbackChar.uppercaseChar() else fallbackChar
             withInternalEdit { ic.commitText(ch.toString(), 1) }
-            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+            consumeOneShotShift(kv)
             return
         }
 
@@ -420,12 +431,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 if (reattached != null) {
                     val (prefix, precedingContext) = reattached
                     engine.seedPrefix(prefix, precedingContext, timestampMs)
-                    val letters = prefix.filter { it.isLetter() }
-                    currentWordForceUpper = letters.length > 1 && letters.all { it.isUpperCase() }
-                    currentWordStartAutoCap = !currentWordForceUpper && letters.firstOrNull()?.isUpperCase() == true
+                    setWordCaseFromPrefix(prefix, kv.shiftMode)
                     activeRawWord.setLength(0)
                     activeRawWord.append(prefix)
-                    if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+                    consumeOneShotShift(kv)
                 }
             }
         }
@@ -435,17 +444,28 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (midWordRawEdit) {
             val ch = if (kv.shiftMode != ShiftMode.LOWER) fallbackChar.uppercaseChar() else fallbackChar
             withInternalEdit { ic.commitText(ch.toString(), 1) }
-            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+            consumeOneShotShift(kv)
             return
         }
 
         if (activeRawWord.isEmpty()) {
-            currentWordStartAutoCap = kv.shiftMode == ShiftMode.ONE_SHOT
-            currentWordForceUpper = kv.shiftMode == ShiftMode.CAPS_LOCK
-            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+            currentWordForceUpper = kv.shiftMode == ShiftMode.CAPS_LOCK ||
+                (kv.shiftMode == ShiftMode.ONE_SHOT && icBridge.capsEveryLetter)
+            currentWordStartAutoCap = kv.shiftMode == ShiftMode.ONE_SHOT && !currentWordForceUpper
+            consumeOneShotShift(kv)
         }
 
         val (raw, _) = engine.pushTap(normX, normY, timestampMs, touchMajor, touchMinor, orientation)
+        if (raw.isEmpty()) {
+            // The engine is unusable. Keep the keyboard typing.
+            val upper = currentWordForceUpper || (activeRawWord.isEmpty() && currentWordStartAutoCap)
+            activeRawWord.clear()
+            withInternalEdit {
+                ic.finishComposingText()
+                ic.commitText((if (upper) fallbackChar.uppercaseChar() else fallbackChar).toString(), 1)
+            }
+            return
+        }
         activeRawWord.setLength(0)
         activeRawWord.append(applyDisplayCase(raw, currentWordStartAutoCap, currentWordForceUpper))
         withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
@@ -484,7 +504,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             return
         }
 
-        if (hasUserSnippets && !knownAtCleanWordBoundary) {
+        if (hasUserSnippets && !knownAtCleanWordBoundary && !icBridge.isPasswordField) {
             val snippetHit = withInternalEdit {
                 icBridge.tryExpandTrailingSnippet(ic) { engine.expandSnippet(it) }
             }
@@ -517,7 +537,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 lastAction = LastAction.Punctuation(".", 0, isFromDoubleSpace = true)
                 currentHudAction = HudAction.CycleCandidate
                 contextEpoch++
-                setAutoShiftKnown(!icBridge.isRawField)
+                setAutoShiftKnown(true)
                 keyboardView?.showGhostHud(". ", "Down , ? !  |  Up undo", null, 1300L)
                 returnToQwertyIfInSymbols()
                 return
@@ -530,6 +550,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         knownAtCleanWordBoundary = true
         lastAction = LastAction.None
         contextEpoch++
+        // The space may complete a sentence end (`at 10.`) or start a word in a title-case field.
+        refreshAutoShift()
         returnToQwertyIfInSymbols()
     }
 
@@ -547,16 +569,24 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         deletedWordStack.clear()
 
         if (res.committed.isEmpty()) {
-            if (appendSpace) withInternalEdit { ic.commitText(" ", 1) }
+            withInternalEdit {
+                // Without this the space would replace the word that is still composing.
+                ic.finishComposingText()
+                if (appendSpace) ic.commitText(" ", 1)
+            }
             return null
         }
 
-        withInternalEdit {
-            if (res.merged && res.mergedOld.isNotEmpty()) {
+        if (res.merged && res.mergedOld.isNotEmpty()) {
+            val merged = withInternalEdit {
                 icBridge.commitMergeWithPrev(ic, res.mergedOld, res.committed, appendSpace)
-            } else {
-                icBridge.commitWord(ic, res.committed, appendSpace)
             }
+            if (!merged) {
+                commitUnmerged(ic, res, appendSpace)
+                return null
+            }
+        } else {
+            withInternalEdit { icBridge.commitWord(ic, res.committed, appendSpace) }
         }
 
         var appliedRetroOld: String? = null
@@ -624,6 +654,24 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         return if (res.snippet) null else committedAction
     }
 
+    /**
+     * The engine merged this word into the previous one, but something it did not see (a number, a paste)
+     * stands between them. Commits the word alone and tells the engine what the text really is.
+     */
+    private fun commitUnmerged(ic: InputConnection, res: CommitResult, appendSpace: Boolean) {
+        val pair = res.candidates.firstOrNull { it.word.startsWith("${res.mergedOld} ", ignoreCase = true) }
+        val word = pair?.word?.substring(res.mergedOld.length + 1)
+            ?: applyDisplayCase(res.raw, currentWordStartAutoCap, currentWordForceUpper)
+        withInternalEdit { icBridge.commitWord(ic, word, appendSpace) }
+        engine.discardPendingObs()
+        engine.setContextText(icBridge.readContextBeforeCursor(ic, 96))
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        contextEpoch++
+        knownAtCleanWordBoundary = appendSpace
+        if (appendSpace) setAutoShiftKnown(false)
+    }
+
     override fun onSymbolTap(text: String) {
         val ic = currentInputConnection ?: return
         suppressDoubleSpaceOnce = false
@@ -640,9 +688,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 if (reattached != null) {
                     val (prefix, precedingContext) = reattached
                     engine.seedPrefix(prefix, precedingContext, nowMs)
-                    val letters = prefix.filter { it.isLetter() }
-                    currentWordForceUpper = letters.length > 1 && letters.all { it.isUpperCase() }
-                    currentWordStartAutoCap = !currentWordForceUpper && letters.firstOrNull()?.isUpperCase() == true
+                    setWordCaseFromPrefix(prefix, keyboardView?.shiftMode ?: ShiftMode.LOWER)
                     activeRawWord.setLength(0)
                     activeRawWord.append(prefix)
                 }
@@ -764,7 +810,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
      * string (ZERO extra Binder IPCs!) so Swipe Down immediately cycles saved autocorrect options!
      */
     private fun syncLastActionFromText(before: String, showHud: Boolean) {
-        if (activeRawWord.isNotEmpty()) return
+        // Raw fields have nothing to cycle or learn, even if a word matches one typed elsewhere.
+        if (activeRawWord.isNotEmpty() || icBridge.isRawField) return
         val slot = engine.peekLastSlot() ?: return
         val (trailing, matchLen) = when {
             icBridge.endsWithSpaceAware(before, "${slot.word} ") -> " " to (slot.word.length + 1)
@@ -787,8 +834,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
     }
 
-    private fun syncLastActionFromLattice(ic: android.view.inputmethod.InputConnection?, showHud: Boolean) {
-        if (activeRawWord.isNotEmpty()) return
+    private fun syncLastActionFromLattice(ic: InputConnection?, showHud: Boolean) {
+        if (activeRawWord.isNotEmpty() || icBridge.isRawField) return
         val slot = engine.peekLastSlot() ?: return
         val before = ic?.getTextBeforeCursor(slot.word.length + 4, 0)?.toString() ?: return
         syncLastActionFromText(before, showHud)
@@ -831,6 +878,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 engine.discardPendingObs()
             }
             pushUndoWord(deleted)
+            // Slow editors report the new position after the echo window; it must not look like a jump.
+            if (lastTrackedCursor >= deleted.length) lastTrackedCursor -= deleted.length
             syncLastActionFromText(remainingBefore, showHud = false)
             val savedAlts = (lastAction as? LastAction.CommittedWord)?.let {
                 engine.peekLastSlot()?.alts?.take(2)?.joinToString(" / ")
@@ -881,7 +930,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     haptics.tap()
                     act.currentPunct = nextPunct
                     act.cycleIdx = nextIdx
-                    setAutoShiftKnown(nextPunct in setOf(".", "!", "?") && !icBridge.isRawField)
+                    setAutoShiftKnown(nextPunct in setOf(".", "!", "?"))
                     currentHudAction = HudAction.CycleCandidate
                     keyboardView?.showGhostHud(nextPunct, "Down cycle", null, 1200L)
                 }
@@ -1034,7 +1083,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         currentHudAction = HudAction.None
         knownAtCleanWordBoundary = false
         contextEpoch++
-        setAutoShiftKnown(!icBridge.isRawField)
+        // The editor may not have processed the key event yet, so don't read the text back.
+        setAutoShift(icBridge.capFlags != 0)
     }
 
     override fun onShiftTap() {
@@ -1143,21 +1193,36 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         engine.setLayout(chars, rects)
     }
 
-    private fun setAutoShiftKnown(autoCap: Boolean) {
+    private fun setAutoShift(autoCap: Boolean) {
         val kv = keyboardView ?: return
         if (kv.shiftMode == ShiftMode.CAPS_LOCK) return
         kv.setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
+    }
+
+    /** For callers that know whether a sentence just ended. Other caps rules have to look at the text. */
+    private fun setAutoShiftKnown(sentenceEnded: Boolean) {
+        if (icBridge.hasPlainSentenceCaps) setAutoShift(sentenceEnded) else refreshAutoShift()
     }
 
     private fun setAutoShiftFromText(before: String) {
-        setAutoShiftKnown(icBridge.shouldAutoCapitalizeFromText(before))
+        setAutoShift(icBridge.shouldAutoCapitalizeFromText(before))
     }
 
     private fun refreshAutoShift() {
-        val kv = keyboardView ?: return
-        if (kv.shiftMode == ShiftMode.CAPS_LOCK) return
-        val autoCap = icBridge.shouldAutoCapitalize(currentInputConnection)
-        kv.setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
+        if (keyboardView?.shiftMode == ShiftMode.CAPS_LOCK) return
+        setAutoShift(icBridge.shouldAutoCapitalize(currentInputConnection))
+    }
+
+    /** A one-shot shift ends with the letter it was used for, except in all-caps fields. */
+    private fun consumeOneShotShift(kv: KeyboardCanvasView) {
+        if (kv.shiftMode == ShiftMode.ONE_SHOT && !icBridge.capsEveryLetter) kv.setShift(ShiftMode.LOWER)
+    }
+
+    private fun setWordCaseFromPrefix(prefix: String, shift: ShiftMode) {
+        val letters = prefix.filter { it.isLetter() }
+        val allCaps = letters.length > 1 || (icBridge.capsEveryLetter && shift != ShiftMode.LOWER)
+        currentWordForceUpper = allCaps && letters.isNotEmpty() && letters.all { it.isUpperCase() }
+        currentWordStartAutoCap = !currentWordForceUpper && letters.firstOrNull()?.isUpperCase() == true
     }
 
     private fun applyDisplayCase(raw: String, autoCap: Boolean, allUpper: Boolean): String {
@@ -1166,8 +1231,6 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (!autoCap) return raw
         return raw[0].uppercaseChar() + raw.substring(1)
     }
-
-    private fun brainFile(): File = File(filesDir, "brain.flb")
 
     private fun prewarmNeuralAsync(showNextWordChip: Boolean) {
         val epoch = contextEpoch
@@ -1193,7 +1256,6 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private fun loadEngineAssetsAsync() {
         if (assetsLoaded) return
         assetsLoaded = true
-        val targetBrainGen = prefs.brainImportGen
         val targetGgufGen = prefs.ggufImportGen
         ioExecutor.execute {
             // Zero-copy mmap directly from uncompressed APK AssetFileDescriptors (0 JVM ByteArray / JNI copy!),
@@ -1215,12 +1277,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             if (!ngLoaded) {
                 runCatching { assets.open("ngram.fln").use { engine.loadNgram(it.readBytes()) } }
             }
-            runCatching {
-                val bf = brainFile()
-                if (bf.exists()) engine.loadBrain(bf.readBytes())
-                loadedBrainGen = targetBrainGen
-            }
-            syncSnippetsToEngine()
+            loadBrainIfNeeded()
             val ggufPath = prefs.ggufModelPath
             if (ggufPath.isNotEmpty() && File(ggufPath).exists()) {
                 runCatching { engine.loadGgufFile(ggufPath) }
@@ -1229,18 +1286,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
     }
 
-    private fun reloadImportedBrainOrGgufIfNeeded() {
-        val wantBrainGen = prefs.brainImportGen
+    private fun loadBrainAsync() {
+        runCatching { ioExecutor.execute { loadBrainIfNeeded() } }
+    }
+
+    /** Runs on [ioExecutor]. An earlier queued job may already have done the work. */
+    private fun loadBrainIfNeeded() {
+        if (!brain.needsLoad) return
+        brain.load()
+        // The file has its own copy of the snippets, which can be older than the one in the settings.
+        syncSnippetsToEngine()
+    }
+
+    private fun reloadGgufIfNeeded() {
         val wantGgufGen = prefs.ggufImportGen
-        if (wantBrainGen != loadedBrainGen) {
-            ioExecutor.execute {
-                runCatching {
-                    val bf = brainFile()
-                    if (bf.exists()) engine.loadBrain(bf.readBytes())
-                    loadedBrainGen = wantBrainGen
-                }
-            }
-        }
         if (wantGgufGen != loadedGgufGen) {
             val ggufPath = prefs.ggufModelPath
             ioExecutor.execute {
@@ -1260,21 +1319,6 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         engine.clearSnippets()
         for ((trig, exp) in map) {
             engine.setSnippet(trig, exp)
-        }
-    }
-
-    private fun saveBrainAsync() {
-        runCatching { ioExecutor.execute { saveBrainSync() } }
-    }
-
-    private fun saveBrainSync() {
-        runCatching {
-            val bytes = engine.saveBrain()
-            if (bytes.isNotEmpty()) {
-                val tmp = File(filesDir, "brain.flb.tmp")
-                tmp.writeBytes(bytes)
-                tmp.renameTo(brainFile())
-            }
         }
     }
 }

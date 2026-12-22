@@ -67,7 +67,7 @@ data class BrainInspectorData(
  * Thread-safe Kotlin wrapper around `libfluxkey.so` (42 verified JNI methods).
  * Uses ReentrantReadWriteLock so `close()` can never free native memory during an active call.
  */
-class NativeEngine : AutoCloseable {
+class NativeEngine : BrainCodec, AutoCloseable {
     companion object {
         init {
             System.loadLibrary("fluxkey")
@@ -156,8 +156,9 @@ class NativeEngine : AutoCloseable {
         withHandle(false) { nativeLoadNgramFd(it, fd, offset, length) }
     fun loadGgufFile(path: String): Int = withHandle(-1) { nativeLoadGgufFile(it, path) }
     fun unloadGguf() = withHandle(Unit) { nativeUnloadGguf(it) }
-    fun loadBrain(data: ByteArray): Boolean = withHandle(false) { nativeLoadBrain(it, data) }
-    fun saveBrain(): ByteArray = withHandle(ByteArray(0)) { nativeSaveBrain(it) }
+    override val isOpen: Boolean get() = lock.read { handle != 0L }
+    override fun loadBrain(data: ByteArray): Boolean = withHandle(false) { nativeLoadBrain(it, data) }
+    override fun saveBrain(): ByteArray = withHandle(ByteArray(0)) { nativeSaveBrain(it) }
 
     fun setLayout(chars: String, rects: FloatArray) = withHandle(Unit) { nativeSetLayout(it, chars, rects) }
     fun setLandscape(landscape: Boolean) = withHandle(Unit) { nativeSetLandscape(it, landscape) }

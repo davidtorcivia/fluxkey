@@ -23,8 +23,6 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 
 /**
@@ -38,35 +36,27 @@ class SettingsActivity : Activity() {
     private lateinit var downloadBtn: Button
     private lateinit var downloadProgress: ProgressBar
     private val bgExecutor = Executors.newSingleThreadExecutor()
-    private var myDownloadListener: ((Boolean, Int, String, String?) -> Unit)? = null
+    private val downloadListener: (ModelDownloader.State, String?) -> Unit = { state, msg ->
+        runOnUiThread {
+            showDownload(state)
+            msg?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        }
+    }
 
     companion object {
         private const val REQ_EXPORT_BRAIN = 101
         private const val REQ_IMPORT_BRAIN = 102
         private const val REQ_IMPORT_GGUF = 103
-        private const val DEFAULT_GGUF_URL =
-            "https://huggingface.co/trevon/futo-english-tap/resolve/main/futo-english-tap-v4b-q8_0.gguf"
-
-        // Process-scoped single-flight downloader so rotating SettingsActivity mid-download
-        // never spawns overlapping downloads or corrupts `semantic_lm.gguf.tmp`.
-        private val downloadExecutor = Executors.newSingleThreadExecutor()
-        @Volatile private var downloadingModel = false
-        @Volatile private var downloadPct = -1
-        @Volatile private var downloadStatusText = ""
-        @Volatile private var activeListener: ((Boolean, Int, String, String?) -> Unit)? = null
+        private const val DOWNLOAD_LABEL = "Download Neural Model (38 MB)"
     }
 
     override fun onPause() {
-        if (activeListener === myDownloadListener) {
-            activeListener = null
-        }
+        // The next instance may already have registered its own.
+        if (ModelDownloader.listener === downloadListener) ModelDownloader.listener = null
         super.onPause()
     }
 
     override fun onDestroy() {
-        if (activeListener === myDownloadListener) {
-            activeListener = null
-        }
         bgExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -220,7 +210,7 @@ class SettingsActivity : Activity() {
         col.addView(toolsRow)
 
         // Semantic Neural LM (1-Click Auto-Download!).
-        col.addView(sectionTitle("SEMANTIC AI MODEL (36M Q8_0 TRANSFORMER)"))
+        col.addView(sectionTitle("NEURAL LANGUAGE MODEL (OPTIONAL)"))
         modelStatusView = TextView(this).apply {
             textSize = 13f
             setTextColor(Color.parseColor("#C2CAD8"))
@@ -239,8 +229,32 @@ class SettingsActivity : Activity() {
         }
         col.addView(downloadProgress)
 
-        downloadBtn = styledButton("Download Semantic AI Model (38 MB)", "#252C3D", "#FFFFFF") {
-            startAutoDownloadGguf()
+        col.addView(TextView(this).apply {
+            text = "The download is an unofficial fine-tune of FUTO's English keyboard model, published by a " +
+                "third party. FUTO did not make or endorse it. It is licensed under the FUTO Source First " +
+                "License 1.1-kb: non-commercial use only."
+            textSize = 12f
+            setTextColor(Color.parseColor("#9BA5B8"))
+            setPadding(0, 0, 0, 6.dp())
+        })
+        val linkRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 8.dp())
+        }
+        listOf(
+            "View License" to PinnedModel.FUTO_LICENSE_PAGE,
+            "Model Page" to PinnedModel.FUTO_ENGLISH_TAP_PAGE,
+        ).forEachIndexed { idx, (label, url) ->
+            linkRow.addView(styledButton(label, "#171B24", "#5CE1E6") { openLink(url) }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx == 0) marginEnd = 8.dp()
+                }
+            })
+        }
+        col.addView(linkRow)
+
+        downloadBtn = styledButton(DOWNLOAD_LABEL, "#252C3D", "#FFFFFF") {
+            if (ModelDownloader.state.active) ModelDownloader.cancel() else ModelDownloader.start(this)
         }
         col.addView(downloadBtn)
 
@@ -260,6 +274,7 @@ class SettingsActivity : Activity() {
             }
         })
         modelAltRow.addView(styledButton("Remove Model", "#171B24", "#B5C0D4") {
+            if (ModelDownloader.state.active) ModelDownloader.cancel()
             val f = File(filesDir, "semantic_lm.gguf")
             if (f.exists()) f.delete()
             prefs.ggufModelPath = ""
@@ -318,6 +333,9 @@ class SettingsActivity : Activity() {
         })
         col.addView(toggleRow("Double Space for Period", "Double-tap Space or double Swipe Right -> '. '", prefs.doubleSpacePeriod) {
             prefs.doubleSpacePeriod = it
+        })
+        col.addView(toggleRow("Autocorrect even where apps ask not to", "Off: username, code and similar fields keep exactly what you type", prefs.correctEverywhere) {
+            prefs.correctEverywhere = it
         })
         col.addView(toggleRow("Ghost Micro-HUD", "Subtle auto-fading pill for autocorrect, next-word & clipboard chips", prefs.showGhostHud) {
             prefs.showGhostHud = it
@@ -494,153 +512,42 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val listener: (Boolean, Int, String, String?) -> Unit = { active, pct, label, toastMsg ->
-            runOnUiThread {
-                downloadBtn.isEnabled = !active
-                downloadProgress.visibility = if (active) View.VISIBLE else View.GONE
-                if (active) {
-                    downloadProgress.isIndeterminate = pct < 0
-                    if (pct >= 0) downloadProgress.progress = pct
-                    downloadBtn.text = label
-                } else {
-                    refreshStats()
-                    if (label.isNotEmpty() && !File(filesDir, "semantic_lm.gguf").exists()) {
-                        downloadBtn.text = label
-                    }
-                }
-                toastMsg?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
-            }
-        }
-        myDownloadListener = listener
-        activeListener = listener
-        if (downloadingModel) {
-            downloadBtn.isEnabled = false
-            downloadProgress.visibility = View.VISIBLE
-            downloadProgress.isIndeterminate = downloadPct < 0
-            if (downloadPct >= 0) downloadProgress.progress = downloadPct
-            if (downloadStatusText.isNotEmpty()) downloadBtn.text = downloadStatusText
-        }
-        refreshStats()
+        ModelDownloader.listener = downloadListener
+        showDownload(ModelDownloader.state)
     }
 
-    private fun startAutoDownloadGguf() {
-        if (downloadingModel) return
-        downloadingModel = true
-        downloadPct = -1
-        downloadStatusText = "Connecting..."
-        activeListener?.invoke(true, -1, downloadStatusText, null)
+    private fun showDownload(state: ModelDownloader.State) {
+        downloadProgress.visibility = if (state.active) View.VISIBLE else View.GONE
+        downloadProgress.isIndeterminate = state.percent < 0
+        if (state.percent >= 0) downloadProgress.progress = state.percent
+        refreshStats()
+        if (state.active) downloadBtn.text = state.label
+    }
 
-        val appCtx = applicationContext
-        val appFilesDir = appCtx.filesDir
-        val appPrefs = FluxPrefs(appCtx)
-
-        downloadExecutor.execute {
-            val dest = File(appFilesDir, "semantic_lm.gguf")
-            val tmp = File(appFilesDir, "semantic_lm.gguf.tmp")
-            var conn: HttpURLConnection? = null
-            try {
-                var currentUrl = DEFAULT_GGUF_URL
-                var redirects = 0
-                while (redirects < 8) {
-                    conn?.disconnect()
-                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = false
-                        connectTimeout = 15_000
-                        readTimeout = 30_000
-                        setRequestProperty("User-Agent", "FluxKey/1.7 Android")
-                    }
-                    val code = c.responseCode
-                    if (code in setOf(301, 302, 303, 307, 308)) {
-                        val loc = c.getHeaderField("Location") ?: throw IllegalStateException("Redirect without Location")
-                        currentUrl = URL(URL(currentUrl), loc).toString()
-                        c.disconnect()
-                        redirects++
-                        continue
-                    }
-                    if (code != 200) {
-                        throw IllegalStateException("HTTP $code downloading model")
-                    }
-                    conn = c
-                    break
-                }
-                val activeConn = conn ?: throw IllegalStateException("Too many redirects")
-                val expectedLen = activeConn.contentLengthLong
-                val displayTotal = if (expectedLen > 0L) expectedLen else 39_500_000L
-
-                var downloaded = 0L
-                activeConn.inputStream.use { inp ->
-                    tmp.outputStream().use { out ->
-                        val buf = ByteArray(32 * 1024)
-                        var lastUiUpdate = 0L
-                        while (true) {
-                            val n = inp.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            downloaded += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate >= 120L) {
-                                lastUiUpdate = now
-                                val pct = ((downloaded * 100L) / displayTotal).toInt().coerceIn(0, 100)
-                                val mbDone = downloaded / (1024.0 * 1024.0)
-                                val mbTot = displayTotal / (1024.0 * 1024.0)
-                                downloadPct = pct
-                                downloadStatusText = String.format("Downloading %.1f / %.1f MB (%d%%)", mbDone, mbTot, pct)
-                                activeListener?.invoke(true, pct, downloadStatusText, null)
-                            }
-                        }
-                    }
-                }
-
-                // Exact length + GGUF header verification (prevents accepting truncated files!).
-                if (expectedLen > 0L && downloaded != expectedLen) {
-                    tmp.delete()
-                    throw IllegalStateException("Incomplete download ($downloaded / $expectedLen bytes)")
-                }
-                val magic = ByteArray(4)
-                tmp.inputStream().use { it.read(magic) }
-                if (String(magic) != "GGUF" || tmp.length() < 10_000_000L) {
-                    tmp.delete()
-                    throw IllegalStateException("Downloaded file failed GGUF verification")
-                }
-
-                if (!tmp.renameTo(dest)) {
-                    throw IllegalStateException("Could not save model file")
-                }
-
-                appPrefs.ggufModelPath = dest.absolutePath
-                appPrefs.ggufImportGen = System.currentTimeMillis()
-                downloadingModel = false
-                downloadPct = 100
-                activeListener?.invoke(false, 100, "", "Semantic AI model installed & active!")
-            } catch (e: Exception) {
-                tmp.delete()
-                downloadingModel = false
-                downloadPct = -1
-                activeListener?.invoke(
-                    false,
-                    -1,
-                    "Retry Download Semantic AI Model (38 MB)",
-                    "Download failed: ${e.message}",
-                )
-            } finally {
-                conn?.disconnect()
-            }
-        }
+    private fun openLink(url: String) {
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+            .onFailure { Toast.makeText(this, url, Toast.LENGTH_LONG).show() }
     }
 
     private fun refreshStats() {
-        val bf = File(filesDir, "brain.flb")
-        val brainKb = if (bf.exists()) String.format("%.1f KB", bf.length() / 1024.0) else "not saved yet"
-        statsView.text = "Local Brain vault: $brainKb · Snippets: ${prefs.getSnippets().size}"
-        val gp = prefs.ggufModelPath
-        if (gp.isNotEmpty() && File(gp).exists()) {
-            val mb = String.format("%.1f MB", File(gp).length() / (1024.0 * 1024.0))
-            modelStatusView.text = "Active: 36M Q8_0 English Tap Transformer ($mb) · KV-cached"
-            if (!downloadingModel) downloadBtn.text = "Re-download Semantic AI Model (38 MB)"
+        val brain = BrainStore.get(this)
+        val size = brain.sizeBytes()
+        val brainKb = if (size > 0L) String.format("%.1f KB", size / 1024.0) else "not saved yet"
+        val damaged = if (brain.hasDamagedFiles()) "\nA damaged brain file was found earlier and set aside." else ""
+        statsView.text = "Local Brain vault: $brainKb · Snippets: ${prefs.getSnippets().size}$damaged"
+
+        val download = ModelDownloader.state
+        val model = prefs.ggufModelPath.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.exists() }
+        val status = if (model != null) {
+            val mb = String.format("%.1f MB", model.length() / (1024.0 * 1024.0))
+            // Both sources end up in the same file. The size tells them apart well enough for a label.
+            val name = if (model.length() == PinnedModel.FUTO_ENGLISH_TAP.sizeBytes) "FUTO English fine-tune" else "Imported model"
+            "Active: $name ($mb)"
         } else {
-            modelStatusView.text = "Built-in 47k Lexicon + 108k Bigram Semantic LM active.\nTap below to auto-download the 36M Q8_0 neural Transformer:"
-            if (!downloadingModel) downloadBtn.text = "Download Semantic AI Model (38 MB)"
+            "Not installed. The built-in lexicon and n-gram model are active."
         }
+        modelStatusView.text = if (download.error.isEmpty()) status else "$status\n${download.error}"
+        if (!download.active) downloadBtn.text = if (model != null) "Download Again (38 MB)" else DOWNLOAD_LABEL
     }
 
     @Deprecated("Uses framework activity result for zero-dependency APK")
@@ -650,93 +557,63 @@ class SettingsActivity : Activity() {
         val uri: Uri = data?.data ?: return
 
         when (requestCode) {
-            REQ_EXPORT_BRAIN -> {
-                val bf = File(filesDir, "brain.flb")
-                if (!bf.exists()) {
-                    Toast.makeText(this, "Type a few words first to initialize your brain!", Toast.LENGTH_SHORT).show()
-                    return
-                }
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    bf.inputStream().use { it.copyTo(out) }
-                }
-                Toast.makeText(this, "Exported FluxKey Brain!", Toast.LENGTH_SHORT).show()
+            REQ_EXPORT_BRAIN -> runInBackground {
+                val bytes = BrainStore.get(this).export()
+                    ?: return@runInBackground "Type a few words first to initialize your brain!"
+                // "wt" because plain "w" may leave the tail of a longer file that is being replaced.
+                val out = runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+                    ?: contentResolver.openOutputStream(uri)
+                    ?: return@runInBackground "Could not write to the selected file."
+                out.use { it.write(bytes) }
+                "Exported FluxKey Brain!"
             }
-            REQ_IMPORT_BRAIN -> {
-                Toast.makeText(this, "Importing FluxKey Brain...", Toast.LENGTH_SHORT).show()
-                bgExecutor.execute {
-                    val tmp = File(filesDir, "brain_import.tmp")
-                    val dest = File(filesDir, "brain.flb")
-                    val errMsg: String? = runCatching {
-                        contentResolver.openInputStream(uri)?.use { inp ->
-                            tmp.outputStream().use { inp.copyTo(it) }
-                        } ?: return@runCatching "Could not read selected file."
-                        val magic = ByteArray(4)
-                        val n = tmp.inputStream().use { it.read(magic) }
-                        val hdr = if (n == 4) String(magic) else ""
-                        if (hdr != "FLB1" && hdr != "FLB2" && hdr != "FLB3" && hdr != "FLB4") {
-                            tmp.delete()
-                            return@runCatching "Invalid FluxKey Brain file (expected FLB1–FLB4)."
-                        }
-                        if (!tmp.renameTo(dest)) {
-                            tmp.delete()
-                            return@runCatching "Could not save Brain file."
-                        }
-                        null
-                    }.getOrElse {
-                        tmp.delete()
-                        "Failed to import Brain file."
-                    }
-                    runOnUiThread {
-                        if (errMsg == null) {
-                            prefs.brainImportGen = System.currentTimeMillis()
-                            Toast.makeText(this, "Imported FluxKey Brain! Applied automatically.", Toast.LENGTH_SHORT).show()
-                            refreshStats()
-                        } else {
-                            Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
-                        }
-                    }
+            REQ_IMPORT_BRAIN -> runInBackground {
+                val input = contentResolver.openInputStream(uri)
+                    ?: return@runInBackground "Could not read the selected file."
+                when (input.use { BrainStore.get(this).importFrom(it) }) {
+                    BrainImport.IMPORTED -> "Imported FluxKey Brain!"
+                    BrainImport.NOT_A_BRAIN, BrainImport.TOO_LARGE ->
+                        "Not imported: this file is damaged or not a FluxKey brain. Your current brain is unchanged."
+                    BrainImport.SAVE_FAILED -> "Not imported: could not save the file."
                 }
             }
             REQ_IMPORT_GGUF -> {
-                if (downloadingModel) {
+                if (ModelDownloader.state.active) {
                     Toast.makeText(this, "Wait for active model download to finish first.", Toast.LENGTH_SHORT).show()
                     return
                 }
-                Toast.makeText(this, "Copying Semantic LM (.gguf) in background...", Toast.LENGTH_SHORT).show()
-                bgExecutor.execute {
-                    val tmp = File(filesDir, "semantic_lm_import.gguf.tmp")
-                    val dest = File(filesDir, "semantic_lm.gguf")
-                    val errMsg: String? = runCatching {
-                        contentResolver.openInputStream(uri)?.use { inp ->
-                            tmp.outputStream().use { inp.copyTo(it) }
-                        } ?: return@runCatching "Could not read selected file."
-                        val magic = ByteArray(4)
-                        val n = tmp.inputStream().use { it.read(magic) }
-                        val hdr = if (n == 4) String(magic) else ""
-                        if (hdr != "GGUF" || tmp.length() < 1_000_000L) {
-                            tmp.delete()
-                            return@runCatching "Invalid GGUF model file."
-                        }
-                        if (!tmp.renameTo(dest)) {
-                            tmp.delete()
-                            return@runCatching "Could not save GGUF model."
-                        }
-                        null
-                    }.getOrElse {
-                        tmp.delete()
-                        "Failed to import GGUF model."
-                    }
-                    runOnUiThread {
-                        if (errMsg == null) {
-                            prefs.ggufModelPath = dest.absolutePath
-                            prefs.ggufImportGen = System.currentTimeMillis()
-                            Toast.makeText(this, "Semantic LM imported! Activating on next keyboard open.", Toast.LENGTH_LONG).show()
-                            refreshStats()
-                        } else {
-                            Toast.makeText(this, errMsg, Toast.LENGTH_LONG).show()
-                        }
-                    }
-                }
+                Toast.makeText(this, "Checking the model...", Toast.LENGTH_SHORT).show()
+                runInBackground { importGguf(uri) }
+            }
+        }
+    }
+
+    private fun importGguf(uri: Uri): String {
+        val tmp = File(filesDir, "semantic_lm_import.gguf.tmp")
+        val dest = File(filesDir, "semantic_lm.gguf")
+        try {
+            val input = contentResolver.openInputStream(uri) ?: return "Could not read the selected file."
+            input.use { inp -> tmp.outputStream().use { inp.copyTo(it) } }
+            // Try it before replacing a model that works.
+            if (NativeEngine().use { it.loadGgufFile(tmp.path) } <= 0) {
+                return "Not imported: this is not a GGUF model FluxKey can run."
+            }
+            if (!tmp.renameTo(dest)) return "Could not save the model."
+            prefs.ggufModelPath = dest.absolutePath
+            prefs.ggufImportGen = System.currentTimeMillis()
+            return "Model imported. It activates when the keyboard opens next."
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Runs [job] off the main thread, then shows the message it returns. */
+    private fun runInBackground(job: () -> String) {
+        bgExecutor.execute {
+            val msg = runCatching(job).getOrElse { "Failed: ${it.message ?: it.javaClass.simpleName}" }
+            runOnUiThread {
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                if (!isDestroyed) refreshStats()
             }
         }
     }

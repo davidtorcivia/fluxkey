@@ -270,6 +270,51 @@ object EmojiCatalog {
         "🔄" to "refresh sync repeat",
     )
 
+    /** Names for emoji whose Unicode character names are misleading or that join several characters. */
+    private val NAMES = mapOf(
+        "❤️" to "red heart",
+        "❤️‍🔥" to "heart on fire",
+        "❤️‍🩹" to "mending heart",
+        "❣️" to "heart exclamation",
+        "😮‍💨" to "face exhaling",
+        "🧑‍💻" to "person at laptop",
+        "🙏" to "folded hands",
+        "☝️" to "index finger pointing up",
+        "👆" to "finger pointing up",
+        "👇" to "finger pointing down",
+        "👈" to "finger pointing left",
+        "👉" to "finger pointing right",
+        "☀️" to "sun",
+        "⭐" to "star",
+        "🌟" to "glowing star",
+        "✅" to "check mark",
+        "❗" to "exclamation mark",
+        "❓" to "question mark",
+        "♻️" to "recycling",
+        "➡️" to "right arrow",
+        "⬅️" to "left arrow",
+        "⬆️" to "up arrow",
+        "⬇️" to "down arrow",
+        "➕" to "plus",
+        "➖" to "minus",
+    )
+
+    /** Name for a screen reader, e.g. "face with tears of joy". */
+    fun spokenName(emoji: String): String = NAMES[emoji] ?: buildString {
+        var i = 0
+        while (i < emoji.length) {
+            val cp = emoji.codePointAt(i)
+            i += Character.charCount(cp)
+            if (cp == ZERO_WIDTH_JOINER || cp == EMOJI_VARIATION) continue
+            val name = Character.getName(cp) ?: continue
+            if (isNotEmpty()) append(", ")
+            append(name.lowercase().removeSuffix(" sign").removeSuffix(" symbol"))
+        }
+    }.ifEmpty { "emoji" }
+
+    private const val ZERO_WIDTH_JOINER = 0x200D
+    private const val EMOJI_VARIATION = 0xFE0F
+
     /** Live prefix/substring search over keywords (returns up to 24 matching emojis). */
     fun search(query: String): List<String> {
         val q = query.trim().lowercase()

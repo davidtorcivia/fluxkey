@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
+import org.json.JSONObject
 
 data class KeyboardTheme(
     val name: String,
@@ -337,6 +338,11 @@ class FluxPrefs(context: Context) {
         get() = sp.getBoolean("double_space_period", true)
         set(v) = sp.edit().putBoolean("double_space_period", v).apply()
 
+    /** Correct and learn even in fields whose app set `TYPE_TEXT_FLAG_NO_SUGGESTIONS`. */
+    var correctEverywhere: Boolean
+        get() = sp.getBoolean("correct_everywhere", false)
+        set(v) = sp.edit().putBoolean("correct_everywhere", v).apply()
+
     var hapticsEnabled: Boolean
         get() = sp.getBoolean("haptics", true)
         set(v) = sp.edit().putBoolean("haptics", v).apply()
@@ -365,10 +371,6 @@ class FluxPrefs(context: Context) {
         get() = sp.getString("gguf_path", "") ?: ""
         set(v) = sp.edit().putString("gguf_path", v).apply()
 
-    var brainImportGen: Long
-        get() = sp.getLong("brain_import_gen", 0L)
-        set(v) = sp.edit().putLong("brain_import_gen", v).apply()
-
     var ggufImportGen: Long
         get() = sp.getLong("gguf_import_gen", 0L)
         set(v) = sp.edit().putLong("gguf_import_gen", v).apply()
@@ -388,6 +390,17 @@ class FluxPrefs(context: Context) {
     }
 
     fun getSnippets(): Map<String, String> {
+        val json = sp.getString("snippets_json", null) ?: return legacySnippets()
+        val out = LinkedHashMap<String, String>()
+        runCatching {
+            val o = JSONObject(json)
+            for (trigger in o.keys()) out[trigger] = o.getString(trigger)
+        }
+        return out
+    }
+
+    /** Snippets saved up to 1.7.0. That format cut an expansion off at its first line break. */
+    private fun legacySnippets(): Map<String, String> {
         val raw = sp.getString("snippets", "") ?: ""
         if (raw.isEmpty()) return emptyMap()
         val out = LinkedHashMap<String, String>()
@@ -403,7 +416,6 @@ class FluxPrefs(context: Context) {
     fun putSnippet(trigger: String, expansion: String) {
         val map = getSnippets().toMutableMap()
         if (expansion.isEmpty()) map.remove(trigger) else map[trigger] = expansion
-        val encoded = map.entries.joinToString("\n") { "${it.key}\t${it.value}" }
-        sp.edit().putString("snippets", encoded).apply()
+        sp.edit().putString("snippets_json", JSONObject(map.toMap()).toString()).remove("snippets").apply()
     }
 }

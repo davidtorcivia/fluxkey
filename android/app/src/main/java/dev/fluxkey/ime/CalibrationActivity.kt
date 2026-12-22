@@ -18,7 +18,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
-import java.io.File
 
 /**
  * 1-Minute Blind Typing Calibration Mini-Game:
@@ -30,6 +29,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
     private lateinit var prefs: FluxPrefs
     private lateinit var haptics: HapticsEngine
     private val engine = NativeEngine()
+    private lateinit var brain: BrainStore.Session
 
     private lateinit var progressBar: ProgressBar
     private lateinit var metaView: TextView
@@ -54,9 +54,12 @@ class CalibrationActivity : Activity(), KeyboardListener {
     private var charsDone = 0
     private var startMs = 0L
     private var savedOnExit = false
+    private val trainedWords = ArrayList<TrainedWord>()
     private val curTaps = ArrayList<Float>(48) // packed [x, y, orientation]
     private val curTimestamps = ArrayList<Long>(16)
     private val curEcho = StringBuilder()
+
+    private class TrainedWord(val expected: String, val taps: FloatArray, val timestamps: LongArray)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,10 +69,8 @@ class CalibrationActivity : Activity(), KeyboardListener {
         fun Int.dp(): Int = (this * dp).toInt()
 
         // Load existing brain so calibration refines rather than overwrites existing learned words!
-        runCatching {
-            val bf = File(filesDir, "brain.flb")
-            if (bf.exists()) engine.loadBrain(bf.readBytes())
-        }
+        brain = BrainStore.get(this).openSession(engine)
+        brain.load()
         engine.setOneHandedMode(prefs.oneHandedMode)
 
         val root = LinearLayout(this).apply {
@@ -247,6 +248,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
         val arr = FloatArray(curTaps.size) { curTaps[it] }
         val tsArr = LongArray(curTimestamps.size) { curTimestamps[it] }
         engine.calibrateWord(expected, arr, tsArr)
+        trainedWords.add(TrainedWord(expected, arr, tsArr))
         charsDone += expected.length + 1
         wordsDone++
         curTaps.clear()
@@ -268,29 +270,24 @@ class CalibrationActivity : Activity(), KeyboardListener {
         renderSentence()
     }
 
-    private fun persistCalibrationSilently() {
-        if (savedOnExit || wordsDone <= 0) return
+    private fun persistCalibrationSilently(): Boolean {
+        if (savedOnExit || wordsDone <= 0) return false
         savedOnExit = true
-        runCatching {
-            val bytes = engine.saveBrain()
-            if (bytes.isNotEmpty()) {
-                val tmp = File(filesDir, "brain_cal.tmp")
-                val dest = File(filesDir, "brain.flb")
-                tmp.writeBytes(bytes)
-                if (tmp.renameTo(dest)) {
-                    prefs.brainImportGen = System.currentTimeMillis()
-                } else {
-                    tmp.delete()
-                }
-            }
+        return brain.update { reloaded ->
+            // The keyboard saved while we were calibrating: train on top of its newer data.
+            if (reloaded) trainedWords.forEach { engine.calibrateWord(it.expected, it.taps, it.timestamps) }
         }
     }
 
     private fun finishAndSave() {
         if (savedOnExit) return
         if (wordsDone > 0) {
-            persistCalibrationSilently()
-            Toast.makeText(this, "Thumb calibration saved ($wordsDone words trained)!", Toast.LENGTH_LONG).show()
+            val msg = if (persistCalibrationSilently()) {
+                "Thumb calibration saved ($wordsDone words trained)!"
+            } else {
+                "Could not save the calibration."
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         } else {
             savedOnExit = true
         }

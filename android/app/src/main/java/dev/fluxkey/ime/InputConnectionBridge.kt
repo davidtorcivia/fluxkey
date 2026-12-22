@@ -29,7 +29,20 @@ data class SurroundingSnapshot(
 class InputConnectionBridge {
     var fieldKind: FieldKind = FieldKind.TEXT
         private set
+    /**
+     * Text goes in exactly as typed: no composing, correction, learning, smart spaces or double-space
+     * period. True for passwords, URLs, emails, terminals, non-text fields and [isLiteralField].
+     */
     var isRawField: Boolean = false
+        private set
+    /**
+     * Raw only because the app asked for no suggestions (usernames, codes, code editors). Unlike the
+     * other raw fields it still follows the app's `TYPE_TEXT_FLAG_CAP_*` flags.
+     */
+    var isLiteralField: Boolean = false
+        private set
+    /** The `InputType.TYPE_TEXT_FLAG_CAP_*` flags to apply; 0 turns auto-capitalization off. */
+    var capFlags: Int = 0
         private set
     var isPasswordField: Boolean = false
         private set
@@ -43,8 +56,17 @@ class InputConnectionBridge {
         private set
     var currentPackage: String = ""
         private set
+    private var isEditableText = false
 
-    fun onStartInput(info: EditorInfo?) {
+    /** True in all-caps fields, where auto-shift stays on from letter to letter. */
+    val capsEveryLetter: Boolean get() = capFlags and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS != 0
+
+    /** True if auto-shift only ever depends on whether a sentence just ended. */
+    val hasPlainSentenceCaps: Boolean
+        get() = capFlags == InputType.TYPE_TEXT_FLAG_CAP_SENTENCES && !isRawField
+
+    /** @param correctEverywhere the user wants corrections even where the app asks for no suggestions. */
+    fun onStartInput(info: EditorInfo?, correctEverywhere: Boolean = false) {
         currentPackage = info?.packageName ?: ""
         val inputType = info?.inputType ?: InputType.TYPE_CLASS_TEXT
         val cls = inputType and InputType.TYPE_MASK_CLASS
@@ -78,11 +100,23 @@ class InputConnectionBridge {
 
         val pkgLower = currentPackage.lowercase()
         val isTerminal = pkgLower.contains("termux") || pkgLower.contains("ssh") || pkgLower.contains("connectbot")
-        val noSuggestions = (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
+        isEditableText = cls == InputType.TYPE_CLASS_TEXT && !isTerminal
+        val noSuggestions = cls == InputType.TYPE_CLASS_TEXT &&
+            (flags and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0
 
-        isRawField = isPasswordField || isUrlOrEmail || isTerminal ||
-            cls != InputType.TYPE_CLASS_TEXT ||
-            (noSuggestions && variation == InputType.TYPE_TEXT_VARIATION_FILTER)
+        val neverCaps = isPasswordField || isUrlOrEmail || isTerminal || cls != InputType.TYPE_CLASS_TEXT
+        val alwaysRaw = neverCaps || (noSuggestions && variation == InputType.TYPE_TEXT_VARIATION_FILTER)
+        isLiteralField = noSuggestions && !alwaysRaw && !correctEverywhere
+        isRawField = alwaysRaw || isLiteralField
+
+        val requestedCaps = flags and CAP_FLAGS
+        capFlags = when {
+            neverCaps -> 0
+            requestedCaps != 0 -> requestedCaps
+            // Many apps forget the flag, so ordinary text fields get sentence caps without it.
+            isRawField -> 0
+            else -> InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        }
 
         val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
         val noEnterAction = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
@@ -218,6 +252,13 @@ class InputConnectionBridge {
         return true
     }
 
+    /** Like [endsWithSpaceAware], but [needle] must not be the tail of a longer word (`über` / `ber`). */
+    private fun endsWithWord(haystack: String, needle: String): Boolean {
+        if (!endsWithSpaceAware(haystack, needle)) return false
+        val i = haystack.length - needle.length
+        return i == 0 || !haystack[i - 1].isLetterOrDigit()
+    }
+
     fun isPrecededByDigit(ic: InputConnection?): Boolean {
         val ch = getCharBeforeCursor(ic) ?: return false
         return ch.isDigit()
@@ -235,25 +276,31 @@ class InputConnectionBridge {
         ic.commitText(out, 1)
     }
 
+    /**
+     * Replaces the previous word and the composing word with [mergedWord]. Returns false with the
+     * composing word removed if the editor does not have [oldPrevWord] there (something else was
+     * inserted since); the caller then commits the unmerged word.
+     */
     fun commitMergeWithPrev(
         ic: InputConnection?,
         oldPrevWord: String,
         mergedWord: String,
         appendSpace: Boolean,
-    ) {
-        ic ?: return
+    ): Boolean {
+        ic ?: return false
         ic.beginBatchEdit()
         try {
             ic.setComposingText("", 1)
             val before = ic.getTextBeforeCursor(oldPrevWord.length + 4, 0)?.toString() ?: ""
-            val expectedWithSpace = "$oldPrevWord "
-            if (endsWithSpaceAware(before, expectedWithSpace)) {
-                ic.deleteSurroundingText(expectedWithSpace.length, 0)
-            } else if (endsWithSpaceAware(before, oldPrevWord)) {
-                ic.deleteSurroundingText(oldPrevWord.length, 0)
+            val replaced = when {
+                endsWithWord(before, "$oldPrevWord ") -> oldPrevWord.length + 1
+                endsWithWord(before, oldPrevWord) -> oldPrevWord.length
+                else -> return false
             }
+            ic.deleteSurroundingText(replaced, 0)
             val out = if (appendSpace) "$mergedWord " else mergedWord
             ic.commitText(out, 1)
+            return true
         } finally {
             ic.endBatchEdit()
         }
@@ -277,7 +324,7 @@ class InputConnectionBridge {
         ic.beginBatchEdit()
         try {
             val before = ic.getTextBeforeCursor(expectedTail.length + 4, 0)?.toString() ?: return false
-            if (!endsWithSpaceAware(before, expectedTail)) return false
+            if (!endsWithWord(before, expectedTail)) return false
             ic.deleteSurroundingText(expectedTail.length, 0)
             ic.commitText("$newPrevWord $suffix", 1)
             return true
@@ -366,6 +413,9 @@ class InputConnectionBridge {
                     start--
                 }
             }
+
+            // The 96-character window can cut an emoji in half.
+            if (start == 0 && before[0].isLowSurrogate()) start++
 
             val delLen = before.length - start
             val deleted = before.substring(start)
@@ -515,7 +565,8 @@ class InputConnectionBridge {
         try {
             ic.finishComposingText()
             val lookback = if (punct == "\"") 512 else 64
-            val before = ic.getTextBeforeCursor(lookback, 0)?.toString() ?: ""
+            val snap = getSurroundingSnapshot(ic, lookback, 1)
+            val before = snap?.before ?: ""
             val precededByDigit = before.isNotEmpty() && before.last().isDigit()
             val endsWithAttachableSpace = before.length >= 2 &&
                 isSpaceOrNbsp(before[before.length - 1]) &&
@@ -539,6 +590,10 @@ class InputConnectionBridge {
                 isCloserOrPercent || isClosingQuote -> autoSpaceAfter && retractedSpace
                 else -> false
             }
+            // Mid-sentence (`hello| world`) reuse the space that is already there.
+            if (addTrailingSpace && snap?.hasSelection == false && snap.after.firstOrNull()?.let(::isSpaceOrNbsp) == true) {
+                ic.deleteSurroundingText(0, 1)
+            }
             val out = if (addTrailingSpace) "$punct " else punct
             ic.commitText(out, 1)
         } finally {
@@ -551,7 +606,12 @@ class InputConnectionBridge {
         ic ?: return
         if (steps == 0) return
         val code = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-        val count = kotlin.math.abs(steps).coerceAtMost(8)
+        var count = kotlin.math.abs(steps).coerceAtMost(8)
+        if (isEditableText) {
+            // An arrow key at the edge of the text moves the focus to another view instead.
+            val text = if (steps > 0) ic.getTextAfterCursor(count * 2, 0) else ic.getTextBeforeCursor(count * 2, 0)
+            if (text != null) count = minOf(count, Character.codePointCount(text, 0, text.length))
+        }
         for (i in 0 until count) {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
@@ -572,20 +632,32 @@ class InputConnectionBridge {
 
     /** Zero-IPC in-memory auto-capitalization check from an already-read `before` string. */
     fun shouldAutoCapitalizeFromText(before: String): Boolean {
-        if (isRawField || isPasswordField || isUrlOrEmail) return false
-        if (before.isEmpty()) return true
+        if (capFlags == 0) return false
+        if (capsEveryLetter || before.isEmpty()) return true
+        if (capFlags and InputType.TYPE_TEXT_FLAG_CAP_WORDS != 0) {
+            val word = before.trimEnd { it in "([{\"'" }
+            return word.isEmpty() || isWhitespaceOrNbsp(word.last())
+        }
         val trimmedEnd = before.trimEnd { isSpaceOrNbsp(it) }
         if (trimmedEnd.isEmpty()) return true
+        // No smart space follows a period here, so `foo.bar` must not become `foo.Bar`.
+        if (isRawField && trimmedEnd.length == before.length && trimmedEnd.last() != '\n') return false
         val last = trimmedEnd.last()
         return last == '.' || last == '!' || last == '?' || last == '\n'
     }
 
     fun shouldAutoCapitalize(ic: InputConnection?): Boolean {
         ic ?: return false
-        if (isRawField || isPasswordField || isUrlOrEmail) return false
-        val before = ic.getTextBeforeCursor(4, 0)?.toString() ?: ""
-        return shouldAutoCapitalizeFromText(before)
+        if (capFlags == 0) return false
+        if (capsEveryLetter) return true
+        return shouldAutoCapitalizeFromText(readContextBeforeCursor(ic))
     }
 
     private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit() || c == '\'' || c == '_'
+
+    private companion object {
+        const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+            InputType.TYPE_TEXT_FLAG_CAP_WORDS or
+            InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+    }
 }

@@ -63,7 +63,12 @@ class SmartClipboardMonitor(
 
         // Check ClipDescription metadata BEFORE reading `primaryClip` to avoid triggering
         // Android 12–15 clipboard-access notifications on stale or already-checked clips!
-        val desc = runCatching { mgr.primaryClipDescription }.getOrNull() ?: return
+        val desc = runCatching { mgr.primaryClipDescription }.getOrNull()
+        if (desc == null) {
+            // Cleared, for example by a password manager: stop offering the old text.
+            forgetClip()
+            return
+        }
         val descTs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) desc.timestamp else 0L
         if (!fromCallback && descTs > 0L) {
             val age = now - descTs
@@ -73,12 +78,14 @@ class SmartClipboardMonitor(
         }
 
         val clip = runCatching { mgr.primaryClip }.getOrNull() ?: return
-        if (clip.itemCount == 0) return
-        val text = clip.getItemAt(0)?.text?.toString()?.trim() ?: return
-        if (text.isEmpty() || text.length > 2048) return
-
         val clipTs = if (descTs > 0L) descTs else now
         lastCheckedTs = clipTs
+        val text = if (clip.itemCount > 0) clip.getItemAt(0)?.text?.toString()?.trim().orEmpty() else ""
+        if (text.isEmpty() || text.length > 2048) {
+            // An image or a long text replaced the clip we knew.
+            forgetClip()
+            return
+        }
         val sensitive = isSensitiveDesc(clip.description ?: desc)
 
         if (clipTs > lastSeenMs || text != lastSeenRaw) {
@@ -89,6 +96,11 @@ class SmartClipboardMonitor(
                 consumedRaw = ""
             }
         }
+    }
+
+    private fun forgetClip() {
+        lastSeenRaw = ""
+        lastSeenSensitive = false
     }
 
     /** Returns a fresh ClipboardChip if something was copied in the last 60 seconds and not yet pasted. */

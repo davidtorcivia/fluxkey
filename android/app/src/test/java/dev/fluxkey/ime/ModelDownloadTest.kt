@@ -1,0 +1,94 @@
+package dev.fluxkey.ime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.UnknownHostException
+import java.security.MessageDigest
+
+class ModelDownloadTest {
+    @get:Rule val folder = TemporaryFolder()
+
+    private val data = ByteArray(200_000) { (it * 31).toByte() }
+    private val model = PinnedModel(
+        url = "https://example.com/m.gguf",
+        sizeBytes = data.size.toLong(),
+        sha256 = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) },
+    )
+    private lateinit var tmp: File
+    private lateinit var dest: File
+
+    @Before fun setUp() {
+        tmp = File(folder.root, "m.tmp")
+        dest = File(folder.root, "m.gguf").apply { writeText("working model") }
+    }
+
+    private fun assertRejected(type: Class<out Throwable>, input: InputStream, cancelled: () -> Boolean = { false }) {
+        assertThrows(type) { installPinned(input, model, tmp, dest, cancelled) }
+        assertEquals("working model", dest.readText())
+        assertFalse(tmp.exists())
+    }
+
+    @Test fun `matching file is installed`() {
+        var last = 0L
+        installPinned(data.inputStream(), model, tmp, dest) { last = it }
+        assertTrue(dest.readBytes().contentEquals(data))
+        assertEquals(model.sizeBytes, last)
+        assertFalse(tmp.exists())
+    }
+
+    @Test fun `one flipped bit is rejected`() {
+        val bad = data.copyOf().also { it[123_456] = (it[123_456].toInt() xor 1).toByte() }
+        assertRejected(ModelMismatch::class.java, bad.inputStream())
+    }
+
+    @Test fun `wrong size is rejected`() {
+        assertRejected(ModelMismatch::class.java, (data + 0).inputStream())
+        assertRejected(IOException::class.java, data.copyOf(data.size - 1).inputStream())
+    }
+
+    @Test fun `an endless stream stops at the pinned size`() {
+        var served = 0L
+        val endless = object : InputStream() {
+            override fun read() = 0
+            override fun read(b: ByteArray, off: Int, len: Int) = len.also { served += it }
+        }
+        assertRejected(ModelMismatch::class.java, endless)
+        assertTrue(served < model.sizeBytes + 100_000)
+    }
+
+    @Test fun `cancelling and connection errors clean up`() {
+        var calls = 0
+        assertRejected(DownloadCancelled::class.java, data.inputStream()) { ++calls > 2 }
+        val broken = object : InputStream() {
+            var n = 0
+            override fun read() = throw IOException("reset")
+            override fun read(b: ByteArray, off: Int, len: Int) = if (n++ < 2) len else throw IOException("reset")
+        }
+        assertRejected(IOException::class.java, broken)
+    }
+
+    @Test fun `errors are explained`() {
+        fun text(e: Exception) = ModelDownloader.describe(e)
+        assertTrue("internet" in text(UnknownHostException("huggingface.co")))
+        assertTrue("storage" in text(IOException("write failed", IOException("ENOSPC (No space left on device)"))))
+        assertTrue("not the model" in text(ModelMismatch("x")))
+        assertTrue("HTTP 503" in text(IOException("server answered HTTP 503")))
+    }
+
+    @Test fun `the shipped pin`() {
+        assertEquals(39_464_064L, PinnedModel.FUTO_ENGLISH_TAP.sizeBytes)
+        assertEquals(
+            "c8943241f994d039a9ea4e0b335a92e8b7e6580bd188d20e8d327a4f9130f625",
+            PinnedModel.FUTO_ENGLISH_TAP.sha256,
+        )
+    }
+}

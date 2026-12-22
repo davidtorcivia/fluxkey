@@ -33,8 +33,8 @@ android {
         applicationId = "dev.fluxkey.ime"
         minSdk = 29
         targetSdk = 36
-        versionCode = 9
-        versionName = "1.7.0"
+        versionCode = 10
+        versionName = "1.8.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -76,6 +76,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_21
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        // Lets JVM tests drive the real engine: build it for the host first with
+        // `cargo build --release -p fluxkey-ffi` in core/.
+        unitTests.all {
+            it.systemProperty("java.library.path", rootProject.file("../core/target/release").path)
+            it.systemProperty("fluxkey.assets", file("src/main/assets").path)
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -90,4 +100,31 @@ android {
 
 dependencies {
     // Pure Android framework + Kotlin stdlib: instant IME boot & tiny APK.
+    // Nothing below ships in the APK.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+}
+
+if (!hasReleaseSigning) {
+    val releasePackagingTasks = setOf("packageRelease", "packageReleaseBundle", "installRelease")
+    val reason = if (releaseStoreFile.exists()) {
+        "no store/key password configured for $releaseStoreFile"
+    } else {
+        "keystore not found: $releaseStoreFile"
+    }
+    gradle.taskGraph.whenReady {
+        if (allTasks.any { it.project == project && it.name in releasePackagingTasks }) {
+            logger.warn(
+                """
+                |
+                |WARNING: this release build is signed with the DEBUG key ($reason).
+                |  Android refuses to update an installed app whose signing key changed. Moving to a real key
+                |  (or building on another machine) later means uninstalling FluxKey, which deletes everything
+                |  it has learned unless you export a brain backup first. Create a release key before daily use;
+                |  see README.md.
+                |
+                """.trimMargin()
+            )
+        }
+    }
 }

@@ -13,7 +13,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import java.io.File
 
 /**
  * In-App Brain Inspector & Live Typing Stats Dashboard:
@@ -24,6 +23,7 @@ class BrainInspectorActivity : Activity() {
 
     private lateinit var prefs: FluxPrefs
     private val engine = NativeEngine()
+    private lateinit var brain: BrainStore.Session
     private lateinit var contentCol: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -32,9 +32,12 @@ class BrainInspectorActivity : Activity() {
         val dp = resources.displayMetrics.density
         fun Int.dp(): Int = (this * dp).toInt()
 
-        runCatching {
-            val bf = File(filesDir, "brain.flb")
-            if (bf.exists()) engine.loadBrain(bf.readBytes())
+        brain = BrainStore.get(this).openSession(engine)
+        when (brain.load()) {
+            BrainLoad.RECOVERED -> toast("The saved brain was damaged. Showing the previous version.")
+            BrainLoad.DAMAGED -> toast("The saved brain was damaged and has been set aside.")
+            BrainLoad.FAILED -> toast("Could not read the saved brain.")
+            BrainLoad.LOADED, BrainLoad.NO_FILE -> {}
         }
 
         val basePadH = 18.dp()
@@ -90,20 +93,16 @@ class BrainInspectorActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun saveBrainAndNotify() {
-        runCatching {
-            val bytes = engine.saveBrain()
-            if (bytes.isNotEmpty()) {
-                val tmp = File(filesDir, "brain_insp.tmp")
-                val dest = File(filesDir, "brain.flb")
-                tmp.writeBytes(bytes)
-                if (tmp.renameTo(dest)) {
-                    prefs.brainImportGen = System.currentTimeMillis()
-                } else {
-                    tmp.delete()
-                }
-            }
+    private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+    private fun edit(done: String?, change: () -> Unit) {
+        // The change is applied to a freshly loaded engine if the keyboard saved in the meantime.
+        if (brain.update { change() }) {
+            done?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+        } else {
+            toast("Could not save the change.")
         }
+        rebuildUi()
     }
 
     private fun rebuildUi() {
@@ -184,10 +183,7 @@ class BrainInspectorActivity : Activity() {
                     background = box("#231820", 7f * dp)
                     setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
                     setOnClickListener {
-                        engine.forgetWord(item.word)
-                        saveBrainAndNotify()
-                        Toast.makeText(this@BrainInspectorActivity, "Forgot \"${item.word}\"", Toast.LENGTH_SHORT).show()
-                        rebuildUi()
+                        edit("Forgot \"${item.word}\"") { engine.forgetWord(item.word) }
                     }
                 })
                 contentCol.addView(r)
@@ -224,9 +220,7 @@ class BrainInspectorActivity : Activity() {
                     background = box("#1F2433", 7f * dp)
                     setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
                     setOnClickListener {
-                        engine.removeAntiCorrection(item.raw, item.rejected)
-                        saveBrainAndNotify()
-                        rebuildUi()
+                        edit(null) { engine.removeAntiCorrection(item.raw, item.rejected) }
                     }
                 })
                 contentCol.addView(r)
