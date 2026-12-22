@@ -72,7 +72,7 @@ class SettingsActivity : Activity() {
         override fun onImport() = refresh()
         override fun say(text: String) = showMessage(text)
     }
-    private val downloadListener: (ModelDownloader.State, String?) -> Unit = { _, _ -> runOnUiThread { refresh() } }
+    private val downloadListener: (ModelDownloader.State) -> Unit = { runOnUiThread { refresh() } }
     private val keyboardObserver = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) = refresh()
     }
@@ -436,12 +436,13 @@ class SettingsActivity : Activity() {
 
     // ---- Files ----
 
-    internal fun modelFile(): File? = prefs.ggufModelPath.takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.exists() }
+    internal fun modelFile(): File? = ModelFile.installed(prefs)
 
     internal fun removeModel() {
-        File(filesDir, MODEL_FILE).delete()
         prefs.ggufModelPath = ""
-        prefs.ggufImportGen = System.currentTimeMillis()
+        // The keyboard may be loading it right now, and that takes a while.
+        val app = applicationContext
+        io.execute { ModelFile.deleteUnused(app) }
         FileWork.importStatus = ""
         ModelDownloader.clearError()
     }
@@ -526,7 +527,6 @@ class SettingsActivity : Activity() {
         private const val REQ_EXPORT_BACKUP = 101
         private const val REQ_IMPORT_BACKUP = 102
         private const val REQ_IMPORT_MODEL = 103
-        internal const val MODEL_FILE = "semantic_lm.gguf"
         private const val STATE_ROUTES = "routes"
         private const val STATE_ARGS = "args"
         private const val STATE_PAGE = "page"

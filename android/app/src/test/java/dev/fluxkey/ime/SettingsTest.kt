@@ -307,6 +307,21 @@ class SettingsTest {
         assertNotNull(a.find("Download, 38 MB"))
     }
 
+    @Test fun `the speed of the model is shown once it is known`() {
+        val file = File(app.filesDir, "semantic_lm.gguf").apply { writeText("model") }
+        prefs.ggufModelPath = file.path
+        start("Language model")
+        assertNull(a.find("Speed"))
+        for ((ms, text) in listOf(6.4f to "6 ms per tap", 0.2f to "1 ms per tap", 41.7f to "42 ms per tap")) {
+            prefs.modelTapMs = ms
+            a.refresh()
+            assertNotNull(a.shownText(), a.find("Speed"))
+            assertNotNull(a.shownText(), a.find(text))
+        }
+        a.tap("Remove")
+        assertNull(a.find("Speed"))
+    }
+
     // ---- Shortcuts ----
 
     @Test fun `shortcuts are added, edited and deleted`() {

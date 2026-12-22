@@ -4,7 +4,6 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import java.io.File
 import java.util.concurrent.Executor
 
 /**
@@ -92,18 +91,11 @@ internal object FileWork {
 
     /** Empty on success. */
     private fun readModel(app: Context, uri: Uri): String {
-        val tmp = File(app.filesDir, "semantic_lm_import.gguf.tmp")
-        val dest = File(app.filesDir, SettingsActivity.MODEL_FILE)
+        val tmp = ModelFile.temporary(app, "import")
         try {
             val input = app.contentResolver.openInputStream(uri) ?: return "The file could not be read."
             input.use { from -> tmp.outputStream().use { from.copyTo(it) } }
-            // Try it before replacing a model that works.
-            if (NativeEngine().use { it.loadGgufFile(tmp.path) } <= 0) return "Not imported. FluxKey cannot run this file."
-            if (!tmp.renameTo(dest)) return "Not imported. The file could not be saved."
-            val prefs = FluxPrefs(app)
-            prefs.ggufModelPath = dest.absolutePath
-            prefs.ggufImportGen = System.currentTimeMillis()
-            return ""
+            return if (ModelFile.install(app, tmp)) "" else "Not imported. FluxKey cannot run this file."
         } finally {
             tmp.delete()
         }

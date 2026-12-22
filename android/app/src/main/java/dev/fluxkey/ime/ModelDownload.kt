@@ -15,11 +15,11 @@ import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
 
-/** One exact model file. The digest matters because the URL points at a branch that its owner can change. */
+/** One exact model file. Size and digest are those of the download: the installed file is packed and differs. */
 data class PinnedModel(val url: String, val sizeBytes: Long, val sha256: String) {
     companion object {
         val FUTO_ENGLISH_TAP = PinnedModel(
-            url = "https://huggingface.co/trevon/futo-english-tap/resolve/main/futo-english-tap-v4b-q8_0.gguf",
+            url = "https://huggingface.co/trevon/futo-english-tap/resolve/f1dd2367b16ff07adf185a26ece8ec0e81f21ecc/futo-english-tap-v4b-q8_0.gguf",
             sizeBytes = 39_464_064L,
             sha256 = "c8943241f994d039a9ea4e0b335a92e8b7e6580bd188d20e8d327a4f9130f625",
         )
@@ -89,7 +89,7 @@ object ModelDownloader {
 
     @Volatile var state = State()
         private set
-    @Volatile var listener: ((State, toast: String?) -> Unit)? = null
+    @Volatile var listener: ((State) -> Unit)? = null
 
     fun start(context: Context) {
         val app = context.applicationContext
@@ -98,7 +98,7 @@ object ModelDownloader {
             cancelled = false
             state = State(active = true, label = "Connecting... (tap to cancel)")
         }
-        listener?.invoke(state, null)
+        listener?.invoke(state)
         executor.execute { run(app) }
     }
 
@@ -120,17 +120,17 @@ object ModelDownloader {
 
     private fun run(app: Context) {
         val model = PinnedModel.FUTO_ENGLISH_TAP
-        val dest = File(app.filesDir, "semantic_lm.gguf")
-        val tmp = File(app.filesDir, "semantic_lm.gguf.tmp")
-        tmp.delete()
+        val tmp = ModelFile.temporary(app, "part")
+        val checked = ModelFile.temporary(app, "download")
         val error = try {
-            if (app.filesDir.usableSpace < model.sizeBytes + SPACE_MARGIN) throw IOException("ENOSPC")
+            // Packing writes the file a second time.
+            if (app.filesDir.usableSpace < 2 * model.sizeBytes + SPACE_MARGIN) throw IOException("ENOSPC")
             val conn = open(model.url)
             val length = conn.contentLengthLong
             if (length > 0L && length != model.sizeBytes) throw ModelMismatch("server offers $length bytes")
             var lastUpdate = 0L
             conn.inputStream.use { inp ->
-                installPinned(inp, model, tmp, dest, ::isCancelled) { done ->
+                installPinned(inp, model, tmp, checked, ::isCancelled) { done ->
                     val now = System.currentTimeMillis()
                     if (now - lastUpdate >= 120L) {
                         lastUpdate = now
@@ -139,13 +139,11 @@ object ModelDownloader {
                             Locale.US, "%.1f / %.1f MB (tap to cancel)", done / MB, model.sizeBytes / MB,
                         )
                         state = State(active = true, percent = pct, label = label)
-                        listener?.invoke(state, null)
+                        listener?.invoke(state)
                     }
                 }
             }
-            val prefs = FluxPrefs(app)
-            prefs.ggufModelPath = dest.absolutePath
-            prefs.ggufImportGen = System.currentTimeMillis()
+            if (!ModelFile.install(app, checked)) throw IOException("the model does not run on this phone")
             null
         } catch (e: Exception) {
             // Cancelling closes the socket, which surfaces as some other I/O error.
@@ -157,14 +155,7 @@ object ModelDownloader {
             }
         }
         state = State(error = error.orEmpty())
-        listener?.invoke(
-            state,
-            when (error) {
-                null -> "Neural model installed."
-                "" -> "Download cancelled."
-                else -> error
-            },
-        )
+        listener?.invoke(state)
     }
 
     private fun open(url: String): HttpURLConnection {

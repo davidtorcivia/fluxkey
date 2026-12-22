@@ -85,6 +85,8 @@ class ModelDownloadTest {
     }
 
     @Test fun `the shipped pin`() {
+        // A commit, so that nobody can change the file behind the address.
+        assertTrue(Regex("https://huggingface\\.co/.+/resolve/[0-9a-f]{40}/.+\\.gguf").matches(PinnedModel.FUTO_ENGLISH_TAP.url))
         assertEquals(39_464_064L, PinnedModel.FUTO_ENGLISH_TAP.sizeBytes)
         assertEquals(
             "c8943241f994d039a9ea4e0b335a92e8b7e6580bd188d20e8d327a4f9130f625",

@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Keyboard engine runs 100% offline. INTERNET is used ONLY when user taps
-         "Download Semantic AI Model" inside SettingsActivity. -->
+    <!-- Only for the download of the language model, when the user asks for it in the settings. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
 

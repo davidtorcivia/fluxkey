@@ -1,6 +1,7 @@
 package dev.fluxkey.ime
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.inputmethodservice.InputMethodService
 import android.os.Looper
@@ -35,6 +36,8 @@ import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
@@ -102,6 +105,9 @@ class FluxKeyImeServiceTest {
     private val engine: NativeEngine
         get() = FluxKeyImeService::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(ime) as NativeEngine
 
+    private val model: LanguageModel
+        get() = FluxKeyImeService::class.java.getDeclaredField("model").apply { isAccessible = true }.get(ime) as LanguageModel
+
     private fun layOut(view: View) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
@@ -114,6 +120,7 @@ class FluxKeyImeServiceTest {
     private fun settle() {
         val f = FluxKeyImeService::class.java.getDeclaredField("ioExecutor").apply { isAccessible = true }
         runCatching { (f.get(ime) as java.util.concurrent.ExecutorService).submit {}.get() }
+        runCatching { modelThread(model).submit {}.get() }
         shadowOf(Looper.getMainLooper()).idle()
     }
 
@@ -1584,5 +1591,117 @@ class FluxKeyImeServiceTest {
         ime.onFinishInputView(true); settle()
         val saved = NativeEngine().use { it.loadBrain(brainFile.readBytes()); it.snippets() }
         assertEquals(mapOf("@@" to "me@example.com", "omw" to "mine"), saved)
+    }
+
+    // --- Language model
+
+    private fun installModel() {
+        val from = ModelFile.temporary(app, "test")
+        TINY_MODEL.copyTo(from, overwrite = true)
+        assertTrue(ModelFile.install(app, from))
+    }
+
+    private fun isModelLoaded(): Boolean {
+        settle()
+        return engine.stats().neuralLoaded
+    }
+
+    @Test fun `the model comes with the keyboard and goes when memory is short`() {
+        installModel()
+        assertFalse("before the keyboard is shown", isModelLoaded())
+        open()
+        assertTrue(isModelLoaded())
+        ime.onFinishInputView(true)
+        // Comes each time the keyboard closes.
+        ime.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+        assertTrue(isModelLoaded())
+        for (level in listOf(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND, ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL, ComponentCallbacks2.TRIM_MEMORY_COMPLETE)) {
+            ime.onTrimMemory(level)
+            assertFalse("level $level", isModelLoaded())
+            open()
+            type("hello ")
+            assertEquals("Hello |", ed.toString())
+            assertTrue("level $level", isModelLoaded())
+        }
+    }
+
+    @Test fun `a busy model holds up neither typing nor saving nor closing`() {
+        installModel()
+        open()
+        val hold = CountDownLatch(1)
+        modelThread(model).execute { hold.await() }
+        type("teh qwop ")
+        ime.onSwipeUpUndoOrLearn(null)
+        type("and more ")
+        ime.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        ime.onFinishInputView(true)
+        val f = FluxKeyImeService::class.java.getDeclaredField("ioExecutor").apply { isAccessible = true }
+        (f.get(ime) as java.util.concurrent.ExecutorService).submit {}.get(10, TimeUnit.SECONDS)
+        assertTrue(brainFile.exists())
+        val thread = modelThread(model)
+        val old = engine
+        stopService()
+        assertTrue(old.isOpen)
+        hold.countDown()
+        assertTrue(thread.awaitTermination(10, TimeUnit.SECONDS))
+        assertFalse(old.isOpen)
+    }
+
+    /** Puts what the model would answer in its place, as the tiny one is never sure of anything. */
+    private fun suggest(word: String) {
+        FluxKeyImeService::class.java.getDeclaredMethod("offerNextWord").apply { isAccessible = true }.invoke(ime)
+        val asked = LanguageModel::class.java.getDeclaredField("asked").apply { isAccessible = true }
+        assertTrue("nobody asked", asked.getInt(model) > 0)
+        FluxKeyImeService::class.java.getDeclaredMethod("showNextWord", String::class.java, Long::class.java)
+            .apply { isAccessible = true }.invoke(ime, word, epoch())
+    }
+
+    private fun epoch() = FluxKeyImeService::class.java.getDeclaredField("contextEpoch").apply { isAccessible = true }.getLong(ime)
+
+    private fun showLate(word: String, epoch: Long) = FluxKeyImeService::class.java
+        .getDeclaredMethod("showNextWord", String::class.java, Long::class.java).apply { isAccessible = true }.invoke(ime, word, epoch)
+
+    @Test fun `the next word is offered, and dropped once the text has moved on`() {
+        open()
+        type("hello ")
+        suggest("world")
+        assertTrue(hud(), hud().startsWith("-> world"))
+        ime.onHudPillTap()
+        assertEquals("Hello world |", ed.toString())
+
+        val before = epoch()
+        type("a")
+        showLate("late", before)
+        assertFalse(hud(), "late" in hud())
+        type(" ")
+        showLate("late", before)
+        assertFalse(hud(), "late" in hud())
+    }
+
+    @Test fun `the model is only asked for a next word that may be shown`() {
+        val field = FluxKeyImeService::class.java.getDeclaredField("nextWordWanted").apply { isAccessible = true }
+        fun wanted() = field.get(ime)
+        val prefs = FluxPrefs(app)
+        open()
+        assertEquals(true, wanted())
+        for (type in listOf(
+            TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_CLASS_NUMBER,
+        )) {
+            open(type)
+            assertEquals(false, wanted())
+        }
+        open(field(TEXT).apply { imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING })
+        assertEquals(false, wanted())
+        open()
+        assertEquals(true, wanted())
+        // Switched off and on in the settings, with the keyboard open there.
+        prefs.nextWordGhost = false
+        type("hello ")
+        assertEquals(false, wanted())
+        prefs.nextWordGhost = true
+        type("there ")
+        assertEquals(true, wanted())
     }
 }

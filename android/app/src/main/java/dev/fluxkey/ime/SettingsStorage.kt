@@ -4,6 +4,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import kotlin.math.roundToInt
 
 /** The optional model file: getting it, and getting rid of it. */
 internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") {
@@ -31,6 +32,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     }
     private val outcome = kit.note(color = { if (FileWork.importing) it.secondary else it.warning })
         .apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val speed = kit.row("Speed")
     private val again = kit.row("Download again") { ModelDownloader.start(host) }
     private val import = kit.row("Import a .gguf file") { host.pickModel() }
     private val remove = kit.row("Remove") {
@@ -41,7 +43,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     init {
         addPicture()
         add(kit.title(title))
-        for (v in listOf(about, button, outcome, again, import, remove)) add(v)
+        for (v in listOf(about, button, outcome, speed, again, import, remove)) add(v)
         // Fine print: at the foot, and no louder than that.
         add(kit.note("The download is an unofficial fine-tune of FUTO's English keyboard model, for non-commercial use.").apply {
             setPadding(paddingLeft, kit.dp(28), paddingRight, 0)
@@ -65,6 +67,9 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             downloading.visibility = visible(state.active)
             progressText.text = if (state.percent < 0) "Connecting" else "Downloading, ${state.percent}%"
             progress.progress = state.percent.coerceAtLeast(0)
+            val tapMs = host.prefs.modelTapMs
+            speed.value("${tapMs.roundToInt().coerceAtLeast(1)} ms per tap")
+            speed.visibility = visible(file != null && tapMs > 0f)
             for (row in listOf(again, remove)) row.visibility = visible(!busy && file != null)
             import.visibility = visible(!busy)
             val text = FileWork.importStatus.ifEmpty { state.error }

@@ -433,13 +433,23 @@ class FluxPrefs(context: Context) {
         get() = sp.getBoolean("debug_xray", false)
         set(v) = sp.edit().putBoolean("debug_xray", v).apply()
 
+    /** Empty if there is no model. Setting it always means that the file is another one now. */
     var ggufModelPath: String
         get() = sp.getString("gguf_path", "") ?: ""
-        set(v) = sp.edit().putString("gguf_path", v).apply()
+        set(v) = sp.edit()
+            .putString("gguf_path", v)
+            .putLong("gguf_import_gen", ggufImportGen + 1)
+            .remove("model_tap_ms")
+            .apply()
 
-    var ggufImportGen: Long
+    /** Goes up with every change of the model file. */
+    val ggufImportGen: Long
         get() = sp.getLong("gguf_import_gen", 0L)
-        set(v) = sp.edit().putLong("gguf_import_gen", v).apply()
+
+    /** How long the installed model takes per tap on this phone, 0 while unknown. */
+    var modelTapMs: Float
+        get() = sp.getFloat("model_tap_ms", 0f)
+        set(v) = sp.edit().putFloat("model_tap_ms", v).apply()
 
     fun getRecentEmojis(): List<String> {
         val raw = sp.getString("recent_emojis", "") ?: ""

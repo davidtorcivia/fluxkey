@@ -42,6 +42,8 @@ data class EngineStats(
     val antiCorrections: Int,
     val neuralLoaded: Boolean,
     val posture: Int,
+    /** How long the model usually takes per tap on this phone, 0 if unknown. */
+    val modelTapMs: Float,
 )
 
 data class LearnedEntry(val word: String, val count: Int, val pinned: Boolean)
@@ -73,7 +75,7 @@ enum class LetterCase {
 }
 
 /**
- * Thread-safe Kotlin wrapper around `libfluxkey.so` (43 verified JNI methods).
+ * Thread-safe Kotlin wrapper around `libfluxkey.so`.
  * Uses ReentrantReadWriteLock so `close()` can never free native memory during an active call.
  */
 class NativeEngine : BrainCodec, AutoCloseable {
@@ -137,7 +139,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
         )
         @JvmStatic private external fun nativeDiscardPendingObs(handle: Long)
         @JvmStatic private external fun nativeFlushPendingObs(handle: Long)
-        @JvmStatic private external fun nativePrewarmNeural(handle: Long, computePrediction: Boolean): String
+        @JvmStatic private external fun nativeNextWord(handle: Long, timeoutMs: Int): String
+        @JvmStatic private external fun nativeSetNextWordWanted(handle: Long, wanted: Boolean)
         @JvmStatic private external fun nativeCalibrateWord(
             handle: Long,
             expectedWord: String,
@@ -165,8 +168,11 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun loadNgram(data: ByteArray): Boolean = withHandle(false) { nativeLoadNgram(it, data) }
     fun loadNgramFd(fd: Int, offset: Long, length: Long): Boolean =
         withHandle(false) { nativeLoadNgramFd(it, fd, offset, length) }
+
+    /** Positive if the model is ready for use. Packs the file if that was not done yet, and can take a second or more. */
     fun loadGgufFile(path: String): Int = withHandle(-1) { nativeLoadGgufFile(it, path) }
     fun unloadGguf() = withHandle(Unit) { nativeUnloadGguf(it) }
+
     override val isOpen: Boolean get() = lock.read { handle != 0L }
     override fun loadBrain(data: ByteArray): Boolean = withHandle(false) { nativeLoadBrain(it, data) }
     override fun saveBrain(): ByteArray = withHandle(ByteArray(0)) { nativeSaveBrain(it) }
@@ -349,10 +355,13 @@ class NativeEngine : BrainCodec, AutoCloseable {
         withHandle(Unit) { nativeSeedPrefix(it, prefix, precedingContext, nowMs) }
     fun discardPendingObs() = withHandle(Unit) { nativeDiscardPendingObs(it) }
     fun flushPendingObs() = withHandle(Unit) { nativeFlushPendingObs(it) }
-    fun prewarmNeural(computePrediction: Boolean): String? = withHandle(null) {
-        val pred = nativePrewarmNeural(it, computePrediction)
-        pred.ifEmpty { null }
-    }
+
+    /** Whether the model should think about the next word at all. */
+    fun setNextWordWanted(wanted: Boolean) = withHandle(Unit) { nativeSetNextWordWanted(it, wanted) }
+
+    /** Waits for the model's idea of the next word, up to [timeoutMs]. Null if it has none. Not for the main thread. */
+    fun nextWord(timeoutMs: Int): String? = withHandle(null) { nativeNextWord(it, timeoutMs).ifEmpty { null } }
+
     fun calibrateWord(expectedWord: String, coords: FloatArray, timestamps: LongArray): Int =
         withHandle(0) { nativeCalibrateWord(it, expectedWord, coords, timestamps) }
     fun onWordDeleted(deletedWord: String = "") = withHandle(Unit) { nativeOnWordDeleted(it, deletedWord) }
@@ -391,8 +400,9 @@ class NativeEngine : BrainCodec, AutoCloseable {
                 antiCorrections = o.optInt("antiCorrections", 0),
                 neuralLoaded = o.optBoolean("neuralLoaded", false),
                 posture = o.optInt("posture", 0),
+                modelTapMs = o.optDouble("modelTapMs", 0.0).toFloat(),
             )
-        }.getOrDefault(EngineStats(0, 0, 0, false, 0))
+        }.getOrDefault(EngineStats(0, 0, 0, false, 0, 0f))
     }
 
     fun brainInspector(): BrainInspectorData {
