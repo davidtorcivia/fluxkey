@@ -76,7 +76,7 @@ fun installPinned(
 object ModelDownloader {
     data class State(
         val active: Boolean = false,
-        /** 0..100, or -1 while connecting. */
+        /** 0..100, or -1 while connecting. At 100 it is being installed. */
         val percent: Int = -1,
         val label: String = "",
         /** Why the last download failed; empty after a success or a cancel. */
@@ -124,7 +124,7 @@ object ModelDownloader {
         val checked = ModelFile.temporary(app, "download")
         val error = try {
             // Packing writes the file a second time.
-            if (app.filesDir.usableSpace < 2 * model.sizeBytes + SPACE_MARGIN) throw IOException("ENOSPC")
+            if (app.filesDir.usableSpace < 2 * model.sizeBytes + ModelFile.SPACE_MARGIN) throw IOException("ENOSPC")
             val conn = open(model.url)
             val length = conn.contentLengthLong
             if (length > 0L && length != model.sizeBytes) throw ModelMismatch("server offers $length bytes")
@@ -143,6 +143,12 @@ object ModelDownloader {
                     }
                 }
             }
+            // From here on it is too late to cancel.
+            synchronized(this) {
+                if (cancelled) throw DownloadCancelled()
+                state = State(active = true, percent = 100)
+            }
+            listener?.invoke(state)
             if (!ModelFile.install(app, checked)) throw IOException("the model does not run on this phone")
             null
         } catch (e: Exception) {
@@ -197,7 +203,6 @@ object ModelDownloader {
         }
 
     private const val MAX_REDIRECTS = 8
-    private const val SPACE_MARGIN = 8L * 1024 * 1024
     private const val MB = 1024.0 * 1024.0
     private val REDIRECTS = setOf(301, 302, 303, 307, 308)
 }

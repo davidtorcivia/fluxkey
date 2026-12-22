@@ -402,7 +402,7 @@ private class TypingPage(host: SettingsActivity) : Page(host, "Typing") {
         kit.synced {
             aboveKeys.forEach { it.isEnabled = prefs.showGhostHud }
             // Only the language model knows next words.
-            nextWord.visibility = visible(host.modelFile() != null)
+            nextWord.visibility = visible(host.modelFile() != null && !prefs.modelBroken)
         }
         add(kit.switch("Period after two spaces", read = { prefs.doubleSpacePeriod }) { prefs.doubleSpacePeriod = it })
         add(kit.switch("Swipe up for numbers", read = { prefs.quickFlickNumbers }) { prefs.quickFlickNumbers = it })

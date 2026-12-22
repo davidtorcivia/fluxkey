@@ -287,6 +287,11 @@ class SettingsTest {
             assertNotNull(a.find("Cancel"))
             assertNull(a.find("Import a .gguf file"))
 
+            state.set(ModelDownloader, ModelDownloader.State(active = true, percent = 100))
+            a.refresh()
+            assertTrue("Installing" in a.shownText())
+            assertNull(a.find("Cancel"))
+
             state.set(ModelDownloader, ModelDownloader.State(error = "Download failed"))
             a.refresh()
             assertNull(a.find("Cancel"))
@@ -321,11 +326,26 @@ class SettingsTest {
         assertNotNull(a.find("Download, 38 MB"))
     }
 
+    @Test fun `a model that does not work is not shown as installed`() {
+        putModel()
+        start("Language model")
+        assertNull(a.find("The installed file does not work. Download it again."))
+        prefs.modelBroken = true
+        a.refresh()
+        assertNotNull(a.shownText(), a.find("The installed file does not work. Download it again."))
+        assertNotNull(a.find("Download again"))
+        start("Typing")
+        assertNull(a.find("Suggest the next word"))
+        prefs.modelBroken = false
+        a.refresh()
+        assertNotNull(a.find("Suggest the next word"))
+    }
+
     @Test fun `the speed of the model is shown once it is known`() {
         putModel()
         start("Language model")
         assertNull(a.find("Speed"))
-        for ((ms, text) in listOf(6.4f to "6 ms per tap", 0.2f to "1 ms per tap", 41.7f to "42 ms per tap")) {
+        for ((ms, text) in listOf(6.4f to "6 ms per tap", 0.2f to "1 ms per tap", 41.7f to "42 ms per tap", 180f to "Too slow on this phone")) {
             prefs.modelTapMs = ms
             a.refresh()
             assertNotNull(a.shownText(), a.find("Speed"))

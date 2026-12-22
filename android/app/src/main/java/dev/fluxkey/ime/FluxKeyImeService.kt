@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
 /**
  * FluxKey InputMethodService:
  * - Zero-IPC continuous typing fast path + API 31+ single-IPC surrounding text snapshots
- * - The language model works on its own thread, and the keyboard never waits for it (see [LanguageModel])
+ * - The language model works on its own thread, and Space waits a few milliseconds for it at most (see [LanguageModel])
  * - Editor-truth Double Space Period (timerless, NBSP-aware, immune to delayed onUpdateSelection)
  * - Exact IME insets (`onComputeInsets` + non-fullscreen) so host apps slide bottom inputs cleanly
  * - Instant down-touch haptics + 10-word Swipe-Up undo stack + 12-slot backtracking lattice
@@ -477,6 +477,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             withInternalEdit { currentInputConnection?.finishComposingText() }
             activeRawWord.clear()
             engine.clearWord()
+            rereadContext()
         }
         if (newMode == KeyboardMode.EMOJI) {
             midWordRawEdit = false
@@ -518,10 +519,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         suppressDoubleSpaceOnce = false
         contextEpoch++
 
-        if (currentHudAction is HudAction.PasteClipboard || currentHudAction is HudAction.InsertNextWord) {
-            currentHudAction = HudAction.None
-            kv.clearGhostHud()
-        }
+        if (currentHudAction is HudAction.PasteClipboard || currentHudAction is HudAction.InsertNextWord) kv.clearGhostHud()
+        currentHudAction = HudAction.None
 
         if (icBridge.isRawField) {
             knownAtCleanWordBoundary = false
@@ -555,6 +554,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     continueWord(prefix, precedingContext, timestampMs)
                     // Left over from where the cursor was before.
                     if (letterCase == LetterCase.AUTO && !icBridge.capsEveryLetter) letterCase = LetterCase.LOWER
+                } else if (!filledText.isActive) {
+                    // An earlier line is not part of the sentence. On a new line the engine knows more than this.
+                    val line = snap.before.substringAfterLast('\n')
+                    if (line.isNotBlank()) setContext(line)
                 }
             }
         }
@@ -718,6 +721,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 lastAction = LastAction.None
                 currentHudAction = HudAction.None
                 contextEpoch++
+                rereadContext()
                 setAutoShiftKnown(false)
                 keyboardView?.showGhostHud("${snippetHit.first} -> ${snippetHit.second}", "", null, 1400L)
                 returnToQwertyIfInSymbols()
@@ -748,6 +752,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
 
         withInternalEdit { ic.commitText(" ", 1) }
+        noteTextBefore(" ")
         deletedWordStack.clear()
         suppressDoubleSpaceOnce = false
         knownAtCleanWordBoundary = true
@@ -926,6 +931,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val isClausePunct = text in setOf(".", ",", "!", "?", ";", ":")
         val isSmartSpaceSymbol = isClausePunct || text in setOf(")", "]", "}", "%", "\"")
 
+        val keepsWord = activeRawWord.isNotEmpty() && !isSmartSpaceSymbol
         val priorCommitted = if (activeRawWord.isNotEmpty()) {
             if (isSmartSpaceSymbol) {
                 val trailStr = if (isClausePunct && !icBridge.isRawField) "$text " else text
@@ -971,6 +977,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
         } else {
             withInternalEdit { ic.commitText(text, 1) }
+            if (keepsWord) rereadContext()
             lastAction = LastAction.None
             currentHudAction = HudAction.None
             knownAtCleanWordBoundary = false
@@ -1091,7 +1098,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val (deleted, remainingBefore) = withInternalEdit { icBridge.deleteLastWordWithContext(ic) }
         if (deleted.isNotEmpty()) {
             if (deleted.any { it.isLetterOrDigit() }) engine.onWordDeleted(deleted.trim())
-            noteTextBefore(remainingBefore, isFieldText = true)
+            if (filledText.isActive) noteFilledBefore(remainingBefore) else setContext(remainingBefore)
             pushUndoWord(deleted)
             // Slow editors report the new position after the echo window; it must not look like a jump.
             if (lastTrackedCursor >= deleted.length) lastTrackedCursor -= deleted.length
@@ -1143,10 +1150,13 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 val ok = withInternalEdit { icBridge.replaceTrailingPunctuation(ic, act.currentPunct, nextPunct) }
                 if (ok) {
                     haptics.tap()
+                    rereadContext()
+                    val endsSentence = nextPunct in setOf(".", "!", "?")
+                    if (endsSentence && !icBridge.isRawField) engine.resetSentence()
                     act.currentPunct = nextPunct
                     if (act.ownSpace != null) act.ownSpace = icBridge.readPlace(ic)
                     act.cycleIdx = nextIdx
-                    setAutoShiftKnown(nextPunct in setOf(".", "!", "?"))
+                    setAutoShiftKnown(endsSentence)
                     currentHudAction = HudAction.CycleCandidate
                     if (!icBridge.isPasswordField) keyboardView?.showGhostHud(nextPunct, "Down cycle", null, 1200L)
                 }
@@ -1173,6 +1183,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 }
             }
             withInternalEdit { icBridge.commitWord(ic, literal, appendSpace = true) }
+            rereadContext()
             haptics.learnOrUndo()
             knownAtCleanWordBoundary = true
             setAutoShiftKnown(false)
@@ -1189,7 +1200,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 engine.onWordRestored(restored.trim())
                 syncLastActionFromLattice(ic, showHud = false)
             }
-            noteTextBefore(restored, isFieldText = true)
+            if (filledText.isActive) noteFilledBefore(restored) else rereadContext()
             haptics.learnOrUndo()
             val rem = if (deletedWordStack.isNotEmpty()) "${deletedWordStack.size} left" else ""
             keyboardView?.showGhostHud(hudText("Restored", restored.trim()), rem, null, 1400L)
@@ -1380,6 +1391,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 haptics.learnOrUndo()
                 clipboardMonitor.markConsumed()
                 withInternalEdit { ic.commitText(act.text, 1) }
+                rereadContext()
                 lastAction = LastAction.None
                 suppressDoubleSpaceOnce = false
                 knownAtCleanWordBoundary = false
@@ -1458,19 +1470,27 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             setContext("")
         } else {
             engine.onCharDeleted(before)
+            setContext(before)
         }
     }
 
-    /** Like [NativeEngine.noteTextBefore]. [text] was typed just now, or [isFieldText] was read from the field. */
-    private fun noteTextBefore(text: String, isFieldText: Boolean = false) {
-        if (icBridge.isRawField) return
-        engine.noteTextBefore(if (isFieldText && filledText.isActive) lastCharacter(text) else text)
+    /** The text before the cursor changed in a way the engine did not see. */
+    private fun rereadContext() {
+        // With filled text in it, the engine keeps to what it has seen of the user's own.
+        if (!filledText.isActive) setContext(icBridge.readContextBeforeCursor(currentInputConnection, 96))
     }
 
-    /** All that a correction needs to know of filled text: whether it ends with a letter. */
-    private fun lastCharacter(text: String): String {
+    /** The user typed [text], which is not a word. */
+    private fun noteTextBefore(text: String) {
+        if (!icBridge.isRawField) engine.noteTextBefore(text, typed = true)
+    }
+
+    /** All that a correction needs to know of [text], some of which was filled in: whether it ends with a letter. */
+    private fun noteFilledBefore(text: String) {
+        if (icBridge.isRawField) return
         val end = text.trimEnd(' ', '\u00A0', '\t')
-        return if (end.isEmpty()) "" else end.substring(end.offsetByCodePoints(end.length, -1))
+        val last = if (end.isEmpty()) "" else end.substring(end.offsetByCodePoints(end.length, -1))
+        engine.noteTextBefore(last, typed = false)
     }
 
     private fun offerNextWord() {

@@ -17,6 +17,8 @@ import java.util.concurrent.Executors
  */
 internal object ModelFile {
     private const val NAME = "semantic_lm.gguf"
+    /** What has to stay free. */
+    const val SPACE_MARGIN = 8L * 1024 * 1024
     private var cleaned = false
 
     fun installed(prefs: FluxPrefs): File? =
@@ -34,7 +36,7 @@ internal object ModelFile {
      */
     fun install(app: Context, from: File): Boolean = try {
         // Tried before it replaces a model that works.
-        NativeEngine().use { it.loadGgufFile(from.path) } > 0 && synchronized(this) {
+        NativeEngine().use { load(it, from) } && synchronized(this) {
             val dest = File(app.filesDir, NAME)
             if (!from.renameTo(dest)) throw IOException("could not move the file into place")
             FluxPrefs(app).ggufModelPath = dest.path
@@ -49,13 +51,21 @@ internal object ModelFile {
         if (FluxPrefs(app).ggufModelPath.isEmpty()) File(app.filesDir, NAME).delete()
     }
 
+    private fun load(engine: NativeEngine, file: File) =
+        engine.loadGgufFile(file.path, mayPack = file.usableSpace > file.length() + SPACE_MARGIN) > 0
+
     /** Gives [engine] the installed model or none, and returns the [FluxPrefs.ggufImportGen] this is right for. */
     @Synchronized fun loadInto(engine: NativeEngine, app: Context, prefs: FluxPrefs): Long {
         cleanUpOnce(app)
         // Read first: if the setting changes meanwhile, the result is out of date and not wrong.
         val gen = prefs.ggufImportGen
         val file = installed(prefs)
-        if (file == null || engine.loadGgufFile(file.path) <= 0) engine.unloadGguf()
+        val loaded = file != null && load(engine, file)
+        if (!loaded) engine.unloadGguf()
+        // A closed engine says nothing about the file.
+        if (!engine.isOpen) return gen
+        val broken = file != null && !loaded
+        if (broken != prefs.modelBroken && gen == prefs.ggufImportGen) prefs.modelBroken = broken
         return gen
     }
 

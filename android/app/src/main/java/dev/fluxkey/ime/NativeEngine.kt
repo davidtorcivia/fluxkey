@@ -91,7 +91,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeLoadNgram(handle: Long, data: ByteArray): Boolean
         @JvmStatic private external fun nativeLoadNgramFd(handle: Long, fd: Int, offset: Long, length: Long): Boolean
         @JvmStatic private external fun nativeSetIncognito(handle: Long, incognito: Boolean)
-        @JvmStatic private external fun nativeLoadGgufFile(handle: Long, path: String): Int
+        @JvmStatic private external fun nativeLoadGgufFile(handle: Long, path: String, mayPack: Boolean): Int
         @JvmStatic private external fun nativeUnloadGguf(handle: Long)
         @JvmStatic private external fun nativeLoadBrain(handle: Long, data: ByteArray): Boolean
         @JvmStatic private external fun nativeSaveBrain(handle: Long): ByteArray
@@ -101,7 +101,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeSetAppPackage(handle: Long, pkg: String)
         @JvmStatic private external fun nativeSetContextText(handle: Long, text: String)
         @JvmStatic private external fun nativeOnCharDeleted(handle: Long, text: String)
-        @JvmStatic private external fun nativeNoteTextBefore(handle: Long, text: String)
+        @JvmStatic private external fun nativeNoteTextBefore(handle: Long, text: String, typed: Boolean)
         @JvmStatic private external fun nativePushTap(
             handle: Long,
             x: Float,
@@ -169,8 +169,11 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun loadNgramFd(fd: Int, offset: Long, length: Long): Boolean =
         withHandle(false) { nativeLoadNgramFd(it, fd, offset, length) }
 
-    /** Positive if the model is ready for use. Packs the file if that was not done yet, and can take a second or more. */
-    fun loadGgufFile(path: String): Int = withHandle(-1) { nativeLoadGgufFile(it, path) }
+    /**
+     * Positive if the model is ready for use. Can take a second or more. If it [mayPack], a file that is not packed yet is
+     * written anew, which needs room for a second one.
+     */
+    fun loadGgufFile(path: String, mayPack: Boolean): Int = withHandle(-1) { nativeLoadGgufFile(it, path, mayPack) }
     fun unloadGguf() = withHandle(Unit) { nativeUnloadGguf(it) }
 
     override val isOpen: Boolean get() = lock.read { handle != 0L }
@@ -187,8 +190,11 @@ class NativeEngine : BrainCodec, AutoCloseable {
     /** A character before the cursor was deleted and [text] is left there. Also sets the context. */
     fun onCharDeleted(text: String) = withHandle(Unit) { nativeOnCharDeleted(it, text) }
 
-    /** [text], which is not a word the engine committed, now stands right before the cursor. */
-    fun noteTextBefore(text: String) = withHandle(Unit) { nativeNoteTextBefore(it, text) }
+    /**
+     * [text], which is not a word the engine committed, now stands right before the cursor. If it was not [typed], the
+     * language model does not get to see it.
+     */
+    fun noteTextBefore(text: String, typed: Boolean) = withHandle(Unit) { nativeNoteTextBefore(it, text, typed) }
 
     /** Returns the word so far, in the case it was typed in, and the correction it would get. */
     fun pushTap(

@@ -1132,7 +1132,7 @@ mod reliability_tests {
                         e.load_brain_bytes(&blob).expect("own brain must load");
                     }
                     24 => {
-                        e.note_text_before(text);
+                        e.note_text_before(text, rng.below(2) == 0);
                         e.reset_sentence();
                     }
                     _ => e.recover_after_panic(),
@@ -1670,7 +1670,7 @@ mod literal_tests {
             }
             out.push(act.committed);
             if word.ends_with(',') {
-                e.note_text_before(",");
+                e.note_text_before(",", true);
                 out.last_mut().unwrap().push(',');
             }
         }
@@ -2132,7 +2132,7 @@ mod literal_tests {
         for n in 1..=3 {
             start(&mut e);
             e.on_char_deleted("Tadhg");
-            e.note_text_before(",");
+            e.note_text_before(",", true);
             go_on(&mut e, &["are", "you", "there"]);
             assert_eq!(uses(&e, "tadhg"), 3 + n, "it counts as a use");
         }

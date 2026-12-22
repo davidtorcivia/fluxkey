@@ -178,8 +178,23 @@ class LanguageModelTest {
         installed.delete()
         installed.writeText("damaged")
         prefs.ggufModelPath = installed.path
+        assertFalse(prefs.modelBroken)
         model.onKeyboardShown()
         assertFalse(isLoaded())
+        assertTrue(prefs.modelBroken)
+        install()
+        assertFalse(prefs.modelBroken)
+        model.onKeyboardShown()
+        assertTrue(isLoaded())
+        assertFalse(prefs.modelBroken)
+    }
+
+    @Test fun `without room for a second file the first one is used as it is`() {
+        TINY_MODEL.copyTo(installed)
+        assertTrue(engine.loadGgufFile(installed.path, mayPack = false) > 0)
+        assertTrue(installed.readBytes().contentEquals(TINY_MODEL.readBytes()))
+        assertTrue(engine.loadGgufFile(installed.path, mayPack = true) > 0)
+        assertFalse(installed.readBytes().contentEquals(TINY_MODEL.readBytes()))
     }
 
     @Test fun `whatever happens while it loads, the last word counts`() {

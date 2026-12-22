@@ -2,8 +2,8 @@
 //!
 //! The engine otherwise works with words. The model also wants the punctuation and the line, so the text
 //! is kept up to date here from what the engine commits and what the app reports. Nothing gets in that was
-//! neither typed with this keyboard nor given to `set`: other reports may contain text a password manager
-//! filled in, so they can only shorten what is known.
+//! neither typed with this keyboard nor given to `set`: `shorten_to` may be told text that a password manager
+//! filled in.
 
 /// Enough for `context_window`, with room to delete words.
 const MOST_CHARS: usize = 256;
@@ -19,6 +19,10 @@ impl TextBefore {
     }
 
     pub fn set(&mut self, text: &str) {
+        if text.chars().count() >= SURELY_READ && self.0.ends_with(text) {
+            // Only the end of it was read.
+            return;
+        }
         self.0.clear();
         self.append(text);
     }
@@ -41,23 +45,23 @@ impl TextBefore {
         self.append(&format!("{word} "));
     }
 
-    /// `text` stands right before the cursor: either something new without letters, such as a comma or an
-    /// emoji, or the end of what is known.
-    pub fn note(&mut self, text: &str) {
-        if text.is_empty() {
-            self.0.clear();
-        } else if text.contains(char::is_alphabetic) {
-            self.shorten_to(text);
-        } else if !self.0.trim_end_matches(' ').ends_with(text.trim_end_matches(' ')) {
-            let joins = text.starts_with(|c| ".,!?;:)]}%\u{2026}".contains(c));
-            let after_digit = self.0.ends_with(|c: char| c.is_ascii_digit());
-            if joins {
-                self.0.truncate(self.0.trim_end_matches(' ').len());
-            }
-            self.append(text);
-            if joins && !after_digit {
-                self.0.push(' ');
-            }
+    /// The user typed something else than a word, such as a comma, an emoji or a space of its own. The keyboard
+    /// moves the space before it in the same way.
+    pub fn add_symbol(&mut self, text: &str) {
+        if text == " " && self.0.ends_with(' ') {
+            // Added below, but not by the keyboard.
+            return;
+        }
+        let line = self.0.rsplit('\n').next().unwrap_or_default();
+        let closes_quote = text == "\"" && line.matches('"').count() % 2 == 1;
+        let joins = closes_quote || text.starts_with(|c| ".,!?;:)]}%\u{2026}".contains(c));
+        let after_digit = self.0.ends_with(|c: char| c.is_ascii_digit());
+        if joins {
+            self.0.truncate(self.0.trim_end_matches(' ').len());
+        }
+        self.append(text);
+        if joins && !after_digit {
+            self.0.push(' ');
         }
     }
 
@@ -125,23 +129,38 @@ mod tests {
         t.set("Hello there. How");
         t.add_word("are");
         t.add_word("you");
-        t.note("?");
+        t.add_symbol("?");
         t.end_sentence();
         t.add_word("Good");
-        t.note(",");
+        t.add_symbol(",");
         t.add_word("I");
         t.add_word("think");
         assert_eq!(t.as_str(), "Hello there. How are you? Good, I think ");
-        t.note("(");
+        t.add_symbol("(");
         t.add_word("so");
-        t.note(")");
-        t.note("5");
-        t.note(":");
-        t.note("3");
-        assert_eq!(t.as_str(), "Hello there. How are you? Good, I think (so) 5:3");
-        t.note("\n");
+        t.add_symbol(")");
+        t.add_symbol("5");
+        t.add_symbol(":");
+        t.add_symbol("3");
+        t.add_symbol("3");
+        assert_eq!(t.as_str(), "Hello there. How are you? Good, I think (so) 5:33");
+        t.add_symbol("\n");
         t.end_sentence();
         assert_eq!(t.as_str(), "");
+        t.add_symbol("\"");
+        t.add_word("Wow");
+        for symbol in ["!", "!", "\""] {
+            t.add_symbol(symbol);
+        }
+        t.add_symbol(" ");
+        t.add_word("she");
+        t.add_word("said");
+        t.add_symbol("\"");
+        t.add_word("no");
+        t.add_symbol("-");
+        t.add_symbol(" ");
+        t.add_word("or");
+        assert_eq!(t.as_str(), "\"Wow!!\" she said \"no - or ");
     }
 
     #[test]
@@ -151,7 +170,7 @@ mod tests {
         t.replace_last("house", "horse", 0);
         assert_eq!(t.as_str(), "see you in there horse ");
         t.remove_word("horse");
-        t.note("see you in there ");
+        t.shorten_to("see you in there ");
         assert_eq!(t.as_str(), "see you in there ");
         t.remove_word("");
         assert_eq!(t.as_str(), "see you in ");
@@ -165,14 +184,11 @@ mod tests {
     /// Text that was neither typed nor passed to `set` could be a password.
     #[test]
     fn reports_never_add_letters() {
-        for report in ["hunter2 secret", "say hunter2", "x"] {
+        for report in ["hunter2 secret", "say hunter2", "x", "7", "!"] {
             for known in ["", "say hello "] {
                 let mut t = text(known);
                 t.shorten_to(report);
                 assert_eq!(t.as_str(), "", "{report}");
-                let mut t = text(known);
-                t.note(report);
-                assert_eq!(t.as_str(), "");
             }
         }
         for (known, left, want) in [
@@ -198,6 +214,13 @@ mod tests {
         assert!(t.as_str().chars().count() <= MOST_CHARS + 1 && t.as_str().ends_with(" word198 word199 "));
         t.set(&"x".repeat(1000));
         assert_eq!(t.as_str(), "");
+        // Reading the end again does not lose the rest, but a short text is all there is.
+        let known = "one two three ".repeat(10);
+        t.set(&known);
+        t.set(&known[known.len() - 80..]);
+        assert_eq!(t.as_str(), known);
+        t.set("three ");
+        assert_eq!(t.as_str(), "three ");
         // What the app reads may begin inside a word.
         let known = "one two three ".repeat(10);
         let mut t = text(&known);

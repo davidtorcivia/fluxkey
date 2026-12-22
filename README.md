@@ -21,7 +21,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - Position- & velocity-aware spatial + cognitive/phonetic A* trie decoder (fat-finger misses, insertions, deletions, transpositions, contractions, missed-space splitting, and accidental-space merging).
   - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`).
   - Zero-parse `mmap` binary assets: `FLX2` lexicon (`1.40 MB`, 46.7k words) + `FLN3` bigram/trigram model (`1.04 MB`).
-  - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`. It reads the taps and the text before them on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it, so typing never waits.
+  - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`. It reads the taps and the text before them on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
   - Portable local backup (`brain.flb`) of learned words, shortcuts and touch calibration, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install

@@ -213,7 +213,7 @@ fn the_model_never_sees_private_fields() {
     let epoch = e.model.shared.epoch.load(Ordering::Relaxed);
     e.set_context_text("my secret ");
     type_word(&mut e, "hello");
-    e.note_text_before("7");
+    e.note_text_before("7", true);
     nothing(&e);
     e.commit_word(5000);
     e.on_word_restored("secret");
@@ -253,7 +253,7 @@ fn the_text_before_the_word_follows_the_engine() {
     e.on_word_deleted_matching(&raw);
     assert_eq!(window(&e), "Hello there. I");
     e.on_word_restored(&raw);
-    e.note_text_before(",");
+    e.note_text_before(",", true);
     assert_eq!(window(&e), format!("Hello there. I {raw},"));
     e.on_char_deleted("Hello there. I ");
     assert_eq!(window(&e), "Hello there. I");

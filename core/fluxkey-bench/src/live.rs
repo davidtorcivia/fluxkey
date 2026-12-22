@@ -56,7 +56,7 @@ pub fn main(args: &[String]) {
         e.load_ngram_file(format!("{assets}/ngram.fln")).expect("load ngram");
     });
     if let Some(file) = &gguf {
-        shared.load_model(file).expect("load gguf");
+        shared.load_model(file, false).expect("load gguf");
         shared.set_next_word_wanted(true);
     }
 

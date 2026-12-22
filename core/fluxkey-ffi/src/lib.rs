@@ -244,16 +244,17 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSetIncogni
 }
 
 /// Load the language model and hand it to the background worker. For a background thread: the first time, the
-/// file is rewritten. Returns a positive number, or -1 if the file cannot be used.
+/// file is rewritten, if it `may_pack`. Returns a positive number, or -1 if the file cannot be used.
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLoadGgufFile(
     env: *mut JNIEnv,
     _cls: jclass,
     handle: jlong,
     path: jstring,
+    may_pack: jboolean,
 ) -> jint {
     let path = from_jstring(env, path);
-    let size = shared(handle).and_then(|h| h.load_model(&path));
+    let size = shared(handle).and_then(|h| h.load_model(&path, may_pack != JNI_FALSE));
     size.and_then(|n| jint::try_from(n).ok()).filter(|&n| n > 0).unwrap_or(-1)
 }
 
@@ -445,16 +446,18 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeOnCharDele
     with_engine(handle, (), |eng| eng.on_char_deleted(&s));
 }
 
-/// `text` now stands right before the cursor without having been committed as a word.
+/// `text` now stands right before the cursor without having been committed as a word. Either it was `typed`, or
+/// it was read from the field and may be private.
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeNoteTextBefore(
     env: *mut JNIEnv,
     _cls: jclass,
     handle: jlong,
     text: jstring,
+    typed: jboolean,
 ) {
     let s = from_jstring(env, text);
-    with_engine(handle, (), |eng| eng.note_text_before(&s));
+    with_engine(handle, (), |eng| eng.note_text_before(&s, typed != JNI_FALSE));
 }
 
 /// Push a single tap (`letter_case` is the ordinal of Kotlin's `LetterCase`) and return `"raw\tpreview"` (zero JSON parsing overhead on every tap!).

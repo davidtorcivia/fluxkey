@@ -15,6 +15,8 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     private val progress = kit.slab()
     private val progressText = kit.text(Kit.BODY, medium = true).apply { setPadding(kit.dp(18), 0, 0, 0) }
 
+    private val cancel = kit.textButton("Cancel") { ModelDownloader.cancel() }
+
     /** The button itself fills up, where it was. */
     private val downloading = FrameLayout(host).apply {
         addView(progress, FrameLayout.LayoutParams(Kit.MATCH, Kit.MATCH))
@@ -22,7 +24,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, kit.dp(6), 0)
             addView(progressText, LinearLayout.LayoutParams(0, Kit.WRAP, 1f))
-            addView(kit.textButton("Cancel") { ModelDownloader.cancel() })
+            addView(cancel)
         }, FrameLayout.LayoutParams(Kit.MATCH, Kit.MATCH))
     }
     private val button = FrameLayout(host).apply {
@@ -59,16 +61,24 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             val state = ModelDownloader.state
             val file = host.modelFile()
             val busy = state.active || FileWork.importing
-            about.text = "Improves corrections and suggests the next word. " +
-                if (file == null) "Runs on this phone." else "Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
+            about.text = when {
+                file == null -> "Suggests the next word. Runs on this phone."
+                host.prefs.modelBroken -> "The installed file does not work. Download it again."
+                else -> "Suggests the next word. Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
+            }
             button.visibility = visible(state.active || file == null)
             download.visibility = visible(!state.active)
             download.isEnabled = !busy
             downloading.visibility = visible(state.active)
-            progressText.text = if (state.percent < 0) "Connecting" else "Downloading, ${state.percent}%"
+            progressText.text = when (state.percent) {
+                -1 -> "Connecting"
+                100 -> "Installing"
+                else -> "Downloading, ${state.percent}%"
+            }
+            cancel.visibility = visible(state.percent < 100)
             progress.progress = state.percent.coerceAtLeast(0)
             val tapMs = host.prefs.modelTapMs
-            speed.value("${tapMs.roundToInt().coerceAtLeast(1)} ms per tap")
+            speed.value(if (tapMs > TOO_SLOW_MS) "Too slow on this phone" else "${tapMs.roundToInt().coerceAtLeast(1)} ms per tap")
             speed.visibility = visible(file != null && tapMs > 0f)
             for (row in listOf(again, remove)) row.visibility = visible(!busy && file != null)
             import.visibility = visible(!busy)
@@ -77,6 +87,11 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             outcome.setTextColor(if (FileWork.importing) kit.palette.secondary else kit.palette.warning)
             outcome.visibility = visible(text.isNotEmpty() && !state.active)
         }
+    }
+
+    private companion object {
+        /** `IDLE_ABOVE` in `model_worker.rs`: beyond this the model does nothing. */
+        const val TOO_SLOW_MS = 150f
     }
 
     /** What went wrong has been read by now. */

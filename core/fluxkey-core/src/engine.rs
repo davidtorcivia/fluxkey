@@ -363,10 +363,18 @@ impl FluxKeyEngine {
         self.post(true);
     }
 
-    /// Tell the engine what stands right before the next word if it did not commit that itself.
-    pub fn note_text_before(&mut self, text: &str) {
-        self.note_symbol_before(text);
-        self.before.note(text);
+    /// Tell the engine what stands right before the next word if it did not commit that itself. `typed` is
+    /// false if `text` was only read from the field, where it may be private.
+    pub fn note_text_before(&mut self, text: &str, typed: bool) {
+        // Another space does not change what stands there.
+        if !typed || !text.trim().is_empty() {
+            self.note_symbol_before(text);
+        }
+        if typed {
+            self.before.add_symbol(text);
+        } else {
+            self.before.shorten_to(text);
+        }
         self.post(false);
     }
 

@@ -1692,6 +1692,67 @@ class FluxKeyImeServiceTest {
         assertFalse(hud(), "late" in hud())
     }
 
+    @Test fun `hints about earlier words do not keep the next word away`() {
+        for (text in listOf("hello teh ", "well, then ", "done. Then ")) {
+            open()
+            type(text)
+            later(5000)
+            shadowOf(Looper.getMainLooper()).idle()
+            type("more ")
+            suggest("word")
+            assertTrue("$text: ${hud()}", hud().startsWith("-> word"))
+        }
+    }
+
+    /**
+     * There is no way to look at the text the model has. But it is a function of that text, so it has to say the same as
+     * one that was just given what stands in the field.
+     */
+    @Test fun `the model reads what is in the field`() {
+        installModel()
+        FluxPrefs(app).putSnippet("@@", "me at home")
+        val undo = { ime.onSwipeUpUndoOrLearn(null) }
+        val delete = { ime.onSwipeLeftDeleteWord() }
+        val cases = mapOf<String, () -> Unit>(
+            "hyphen" to { type("she is well-known ") },
+            "slash" to { type("tea and/or coffee ") },
+            "digits in a word" to { type("my covid19 test ") },
+            "bracket" to { type("the function(x is ") },
+            "quotes" to { type("he said \"hello\" and then ") },
+            "digits" to { type("at 2200 we ") },
+            "two marks" to { type("wow!! that ") },
+            "dash" to { type("the key - in ") },
+            "taught word" to { type("i met zorblax"); undo(); type("and ") },
+            "delete and undo" to { type("see you in there "); delete(); undo() },
+            "delete, undo and go on" to { type("see you in there now "); repeat(3) { delete() }; repeat(2) { undo() }; type("the ") },
+            "backspace after quotes" to { type("he said \"hello\" and then "); ime.onBackspaceTap(false); type(" the ") },
+            "another mark" to { type("see you. "); ime.onSwipeDownCycle(); type("how ") },
+            "emoji inside a word" to {
+                type("i love pizza")
+                ime.onModeChanged(KeyboardMode.EMOJI)
+                ime.onEmojiSelected("\uD83C\uDF55")
+                ime.onModeChanged(KeyboardMode.QWERTY)
+                type(" so ")
+            },
+            "shortcut" to { type("mail @@ so ") },
+        )
+        NativeEngine().use { other ->
+            assertTrue(other.loadGgufFile(File(app.filesDir, "semantic_lm.gguf").path, mayPack = false) > 0)
+            other.setNextWordWanted(true)
+            var sure = 0
+            for ((name, steps) in cases) for (start in listOf("", "hello in ", "the key ", "you ")) {
+                open(text = start)
+                assertTrue(isModelLoaded())
+                steps()
+                other.setContextText(ed.buffer.toString())
+                val want = other.nextWord(10_000)
+                assertEquals("$name: $ed", want, engine.nextWord(10_000))
+                if (want != null) sure++
+            }
+            assertTrue("$sure", sure >= 10)
+        }
+    }
+
     @Test fun `the model is only asked for a next word that may be shown`() {
         val field = FluxKeyImeService::class.java.getDeclaredField("nextWordWanted").apply { isAccessible = true }
         fun wanted() = field.get(ime)

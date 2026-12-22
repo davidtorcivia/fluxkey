@@ -78,13 +78,15 @@ impl SharedEngine {
     }
 
     /// Load the language model and give it to the worker, which starts to warm it up. Takes a while, but
-    /// not on any lock. The first time, the file is rewritten in the form the kernels read; if that fails,
-    /// for lack of space say, the model only needs more memory. Returns the size of its vocabulary, or
-    /// `None` if this file is of no use, in which case the present model stays.
-    pub fn load_model(&self, path: impl AsRef<Path>) -> Option<usize> {
+    /// not on any lock. If it `may_pack`, the file is rewritten the first time in the form the kernels read.
+    /// Without that the model only needs more memory. Returns the size of its vocabulary, or `None` if this
+    /// file is of no use, in which case the present model stays.
+    pub fn load_model(&self, path: impl AsRef<Path>, may_pack: bool) -> Option<usize> {
         let path = path.as_ref();
         let decoder = catch_unwind(|| {
-            let _ = GgufTransformerLm::pack_file(path);
+            if may_pack {
+                let _ = GgufTransformerLm::pack_file(path);
+            }
             GgufTransformerLm::load_file(path).and_then(TapDecoder::new)
         });
         self.use_model(decoder.ok()?.ok()?)
@@ -201,22 +203,26 @@ mod tests {
     #[test]
     fn only_a_tap_model_is_loaded() {
         let h = SharedEngine::new();
-        assert_eq!(h.load_model("/no/such/file"), None);
+        assert_eq!(h.load_model("/no/such/file", true), None);
         let dir = std::env::temp_dir().join(format!("fluxkey_shared_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("model.gguf");
         std::fs::write(&path, crate::tests::tiny_gguf()).unwrap();
-        assert_eq!(h.load_model(&path), None);
+        assert_eq!(h.load_model(&path, true), None);
         std::fs::write(&path, include_bytes!("../tests/data/tap_tiny_q8.bin")).unwrap();
-        let size = h.load_model(&path).unwrap();
+        let plain = std::fs::read(&path).unwrap();
+        let size = h.load_model(&path, false).unwrap();
+        assert!(std::fs::read(&path).unwrap() == plain);
+        assert_eq!(h.load_model(&path, true), Some(size));
+        assert!(std::fs::read(&path).unwrap() != plain, "packed");
         assert!(size > 0 && h.has_model());
         // A bad file does not cost the good model.
         std::fs::write(dir.join("bad.gguf"), b"GGUF").unwrap();
-        assert_eq!(h.load_model(dir.join("bad.gguf")), None);
+        assert_eq!(h.load_model(dir.join("bad.gguf"), true), None);
         assert!(h.has_model());
         drop(h);
-        // Now it is packed. As in the settings: load, look at the size, close.
-        assert_eq!(SharedEngine::new().load_model(&path), Some(size));
+        // As in the settings: load, look at the size, close.
+        assert_eq!(SharedEngine::new().load_model(&path, true), Some(size));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

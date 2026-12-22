@@ -440,6 +440,7 @@ class FluxPrefs(context: Context) {
             .putString("gguf_path", v)
             .putLong("gguf_import_gen", ggufImportGen + 1)
             .remove("model_tap_ms")
+            .remove("model_broken")
             .apply()
 
     /** Goes up with every change of the model file. */
@@ -450,6 +451,11 @@ class FluxPrefs(context: Context) {
     var modelTapMs: Float
         get() = sp.getFloat("model_tap_ms", 0f)
         set(v) = sp.edit().putFloat("model_tap_ms", v).apply()
+
+    /** The installed file is no model that runs here. */
+    var modelBroken: Boolean
+        get() = sp.getBoolean("model_broken", false)
+        set(v) = sp.edit().putBoolean("model_broken", v).apply()
 
     fun getRecentEmojis(): List<String> {
         val raw = sp.getString("recent_emojis", "") ?: ""
