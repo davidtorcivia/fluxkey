@@ -11,6 +11,9 @@ import java.util.concurrent.Executors
 /**
  * The installed model file. The keyboard and the settings share a process, and loading a file that is not packed yet
  * writes it anew, so whoever loads, replaces or deletes it holds the lock.
+ *
+ * The engine reads it where it is, so it must never be written over, only renamed over or deleted. A mapped file that
+ * gets shorter ends the process.
  */
 internal object ModelFile {
     private const val NAME = "semantic_lm.gguf"

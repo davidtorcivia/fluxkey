@@ -174,6 +174,8 @@ class LanguageModelTest {
         install()
         model.onKeyboardShown()
         assertTrue(isLoaded())
+        // Not written over: the engine has it mapped.
+        installed.delete()
         installed.writeText("damaged")
         prefs.ggufModelPath = installed.path
         model.onKeyboardShown()
