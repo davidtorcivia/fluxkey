@@ -198,6 +198,13 @@ impl Drop for MlpWorker {
 }
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
+/// ggml tensors have at most 4 dimensions.
+const MAX_TENSOR_DIMS: usize = 4;
+/// Nested metadata arrays are skipped recursively; real files nest at most once.
+const MAX_ARRAY_DEPTH: u32 = 4;
+/// A keyboard-sized model needs a few MB. Refusing more keeps a corrupt header from aborting the
+/// process on a failed allocation.
+const MAX_KV_CACHE_BYTES: usize = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GgmlType {
@@ -407,12 +414,12 @@ impl GgufTransformerLm {
                         }
                     } else {
                         for _ in 0..len {
-                            r.skip_gguf_value(elem_type)?;
+                            r.skip_gguf_value(elem_type, 1)?;
                         }
                     }
                 }
                 other => {
-                    r.skip_gguf_value(other)?;
+                    r.skip_gguf_value(other, 0)?;
                 }
             }
         }
@@ -421,6 +428,9 @@ impl GgufTransformerLm {
         for _ in 0..tensor_count {
             let name = r.gguf_str()?;
             let n_dims = r.u32()? as usize;
+            if n_dims > MAX_TENSOR_DIMS {
+                return Err(format!("tensor '{name}' has {n_dims} dimensions"));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             let mut n_elems = 1usize;
             for _ in 0..n_dims {
@@ -614,6 +624,19 @@ impl GgufTransformerLm {
             Ok(vec)
         };
 
+        // A projection matrix must really hold `rows x cols` weights. This also bounds `dim`,
+        // `hidden_dim` and the buffers sized from them by the size of the file.
+        let get_matrix = |name: &str, cols: usize, rows: usize| -> Result<TensorView, String> {
+            let tv = get_view(name)?;
+            if matches!(tv.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0) && cols % 32 != 0 {
+                return Err(format!("quantized tensor '{name}' needs a row length divisible by 32"));
+            }
+            if tv.nbytes < tv.ggml_type.byte_size(cols).saturating_mul(rows) {
+                return Err(format!("tensor '{name}' is smaller than {rows}x{cols}"));
+            }
+            Ok(tv)
+        };
+
         let token_embd = get_view("token_embd.weight")?;
         let output_weight = if tensors.contains_key("output.weight") {
             get_view("output.weight")?
@@ -622,22 +645,34 @@ impl GgufTransformerLm {
         };
         let output_norm = load_norm("output_norm.weight")?;
 
+        let kv_dim = head_dim * n_kv_heads;
+        // Every layer needs its own tensors, so a larger count cannot be satisfied anyway.
+        if n_layers > tensors.len() {
+            return Err("llama.block_count exceeds tensor count".into());
+        }
+        if n_layers
+            .saturating_mul(max_seq_len)
+            .saturating_mul(kv_dim)
+            .saturating_mul(4)
+            > MAX_KV_CACHE_BYTES
+        {
+            return Err("GGUF model is too large for the KV cache budget".into());
+        }
         let mut layers = Vec::with_capacity(n_layers);
         for l in 0..n_layers {
             layers.push(LayerTensors {
                 attn_norm: load_norm(&format!("blk.{l}.attn_norm.weight"))?,
                 ffn_norm: load_norm(&format!("blk.{l}.ffn_norm.weight"))?,
-                attn_q: get_view(&format!("blk.{l}.attn_q.weight"))?,
-                attn_k: get_view(&format!("blk.{l}.attn_k.weight"))?,
-                attn_v: get_view(&format!("blk.{l}.attn_v.weight"))?,
-                attn_output: get_view(&format!("blk.{l}.attn_output.weight"))?,
-                ffn_gate: get_view(&format!("blk.{l}.ffn_gate.weight"))?,
-                ffn_up: get_view(&format!("blk.{l}.ffn_up.weight"))?,
-                ffn_down: get_view(&format!("blk.{l}.ffn_down.weight"))?,
+                attn_q: get_matrix(&format!("blk.{l}.attn_q.weight"), dim, dim)?,
+                attn_k: get_matrix(&format!("blk.{l}.attn_k.weight"), dim, kv_dim)?,
+                attn_v: get_matrix(&format!("blk.{l}.attn_v.weight"), dim, kv_dim)?,
+                attn_output: get_matrix(&format!("blk.{l}.attn_output.weight"), dim, dim)?,
+                ffn_gate: get_matrix(&format!("blk.{l}.ffn_gate.weight"), dim, hidden_dim)?,
+                ffn_up: get_matrix(&format!("blk.{l}.ffn_up.weight"), dim, hidden_dim)?,
+                ffn_down: get_matrix(&format!("blk.{l}.ffn_down.weight"), hidden_dim, dim)?,
             });
         }
 
-        let kv_dim = head_dim * n_kv_heads;
         let k_cache = (0..n_layers)
             .map(|_| vec![0u16; max_seq_len * kv_dim])
             .collect();
@@ -2124,7 +2159,7 @@ impl<'a> BinReader<'a> {
         Ok(s)
     }
 
-    fn skip_gguf_value(&mut self, vtype: u32) -> Result<(), String> {
+    fn skip_gguf_value(&mut self, vtype: u32, depth: u32) -> Result<(), String> {
         match vtype {
             0 | 1 | 7 => {
                 self.u8()?;
@@ -2139,10 +2174,13 @@ impl<'a> BinReader<'a> {
                 let _ = self.gguf_str()?;
             }
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err("GGUF metadata arrays nested too deeply".into());
+                }
                 let elem = self.u32()?;
                 let len = self.u64()? as usize;
                 for _ in 0..len {
-                    self.skip_gguf_value(elem)?;
+                    self.skip_gguf_value(elem, depth + 1)?;
                 }
             }
             10 | 11 | 12 => {

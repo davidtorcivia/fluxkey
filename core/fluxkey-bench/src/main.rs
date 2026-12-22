@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use fluxkey_core::lexicon::Lexicon;
+use fluxkey_core::lexicon::{everyday_words, Lexicon};
 use fluxkey_core::lm::NgramLm;
 use fluxkey_core::spatial::default_qwerty_layout;
 use fluxkey_core::types::{letter_idx, TapPoint};
@@ -129,7 +129,9 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
         ("honestly", 140_000.0), ("basically", 150_000.0), ("seriously", 170_000.0),
         ("awesome", 220_000.0), ("period", 160_000.0), ("double", 180_000.0),
     ];
-    for &(w, f) in modern_extras {
+    let total: f64 = entries.iter().map(|e| e.1).sum();
+    let everyday = everyday_words().map(|(w, lp)| (w, total * f64::from(lp).exp()));
+    for (w, f) in modern_extras.iter().copied().chain(everyday) {
         let key = w.to_ascii_lowercase();
         if let Some(&idx) = seen.get(&key) {
             if entries[idx].1 < f {

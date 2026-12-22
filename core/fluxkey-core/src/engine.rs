@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use crate::brain::PersonalBrain;
+use crate::brain::{alpha_key, BrainSnapshot, PersonalBrain};
 use crate::decoder::{LatticeSlot, WordDecoder, LATTICE_HISTORY};
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
 use crate::spatial::SpatialModel;
-use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, TapPoint};
+use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, Posture, TapPoint};
 
 /// Deferred brain observation: only persisted into PersonalBrain once the word survives
 /// without being deleted, backspaced, or rewritten (prevents saving partial/typo fragments!).
@@ -21,6 +21,15 @@ struct PendingBrainObs {
     app: AppCategory,
     now_ms: u64,
     is_valid_word: bool,
+    /// Taps to adapt the touch model with (empty when they do not line up with `word`), and the
+    /// posture they were made in.
+    taps: Vec<TapPoint>,
+    posture: Posture,
+}
+
+/// Identifies a serialized brain by its trailing checksum.
+fn snapshot_id(blob: &[u8]) -> Option<u32> {
+    blob.last_chunk().map(|c| u32::from_le_bytes(*c))
 }
 
 /// Unified FluxKey typing intelligence engine.
@@ -41,11 +50,31 @@ pub struct FluxKeyEngine {
     /// Pending word awaiting survival before being recorded into `PersonalBrain`.
     pending_obs: Option<PendingBrainObs>,
     /// Deleted lattice slots (up to 10) so Swipe-Up restore brings back saved autocorrect options too!
-    deleted_slots: Vec<LatticeSlot>,
+    /// The newest word also keeps the observation that deleting it put on hold.
+    deleted_slots: Vec<(LatticeSlot, Option<PendingBrainObs>)>,
     /// Cached high-confidence next-word ghost completion computed during background prewarm.
     cached_next_word: Option<(String, f32)>,
     /// True in password / incognito fields: suppresses all brain, confusion, stats & spatial learning!
     incognito: bool,
+    /// Checksum of the newest `save_brain_bytes` snapshot not yet reported as safely on disk.
+    unconfirmed_save: Option<u32>,
+}
+
+/// Non-finite coordinates would be learned into the Gaussians and break that key for good, so such a
+/// tap is dropped; anything finite is limited to a generous margin around the letter grid.
+fn sanitize_tap(tap: TapPoint) -> Option<TapPoint> {
+    if !tap.x.is_finite() || !tap.y.is_finite() {
+        return None;
+    }
+    let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Some(TapPoint {
+        x: tap.x.clamp(-2.0, 3.0),
+        y: tap.y.clamp(-2.0, 3.0),
+        timestamp_ms: tap.timestamp_ms,
+        touch_major: finite_or_zero(tap.touch_major),
+        touch_minor: finite_or_zero(tap.touch_minor),
+        orientation: finite_or_zero(tap.orientation),
+    })
 }
 
 impl Default for FluxKeyEngine {
@@ -71,6 +100,36 @@ impl FluxKeyEngine {
             deleted_slots: Vec::with_capacity(10),
             cached_next_word: None,
             incognito: false,
+            unconfirmed_save: None,
+        }
+    }
+
+    /// Return to a consistent idle state after a panic unwound out of another method.
+    ///
+    /// The word being typed, lattice and pending observation may be half updated, so they are dropped.
+    /// Everything learned or loaded (brain, lexicon, LM, spatial model) and all modes, notably
+    /// incognito, are kept.
+    pub fn recover_after_panic(&mut self) {
+        self.decoder = WordDecoder::new();
+        self.cycle_index = 0;
+        self.last_commit_active = false;
+        self.last_commit_original_winner.clear();
+        self.last_commit_raw.clear();
+        self.pending_obs = None;
+        self.deleted_slots.clear();
+        self.cached_next_word = None;
+        // Learning may have been interrupted before it flagged the change.
+        self.brain.dirty = true;
+        for p in 0..Posture::COUNT {
+            for k in 0..26 {
+                let g = self.spatial.gaussians[p][k];
+                if ![g.mean_x, g.mean_y, g.var_x, g.var_y, g.cov_xy]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    self.spatial.reset_gaussian(p, k);
+                }
+            }
         }
     }
 
@@ -125,28 +184,66 @@ impl FluxKeyEngine {
         self.lm.neural_handles()
     }
 
-    /// Snapshot `(sentence_words, neural_arc)` in ~0.5 µs so background prewarm runs 100% lock-free wrt UI taps!
+    /// Snapshot `(sentence_words, neural_arc, loaded_flag)` in ~0.5 µs so background prewarm runs 100% lock-free wrt UI taps!
     pub fn prewarm_snapshot(
         &self,
     ) -> (
         Vec<String>,
         std::sync::Arc<std::sync::Mutex<Option<crate::gguf_lm::GgufTransformerLm>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        let (neural, _) = self.lm.neural_handles();
-        (self.decoder.sentence_words.clone(), neural)
+        let (neural, loaded_flag) = self.lm.neural_handles();
+        (self.decoder.sentence_words.clone(), neural, loaded_flag)
     }
 
+    /// Load a brain file. On `Err` the live brain and spatial model are unchanged.
     pub fn load_brain_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-        self.brain.deserialize(bytes, &mut self.spatial)
+        self.install_brain(BrainSnapshot::parse(bytes)?);
+        Ok(())
     }
 
+    /// Swap in a brain that was already parsed (off the engine lock).
+    pub fn install_brain(&mut self, snapshot: BrainSnapshot) {
+        self.brain.install(snapshot, &mut self.spatial);
+        self.unconfirmed_save = None;
+    }
+
+    /// Serialize the brain. The bytes are only a snapshot in memory: `brain_needs_save` keeps
+    /// reporting true until `confirm_brain_saved` says this snapshot reached the disk.
     pub fn save_brain_bytes(&mut self) -> Vec<u8> {
-        self.brain.dirty = false;
-        self.brain.serialize(&self.spatial)
+        let bytes = self.brain.serialize(&self.spatial);
+        if self.brain_needs_save() {
+            self.unconfirmed_save = snapshot_id(&bytes);
+            self.brain.dirty = false;
+        }
+        bytes
     }
 
+    /// Report that `saved` (the exact output of `save_brain_bytes`) was durably written. Confirming an
+    /// older snapshot than the newest one does nothing, so overlapping saves cannot hide a failed write.
+    pub fn confirm_brain_saved(&mut self, saved: &[u8]) {
+        if self.unconfirmed_save.is_some() && self.unconfirmed_save == snapshot_id(saved) {
+            self.unconfirmed_save = None;
+        }
+    }
+
+    /// True while the brain holds learning that is not known to be on disk.
+    pub fn brain_needs_save(&self) -> bool {
+        self.brain.dirty || self.unconfirmed_save.is_some()
+    }
+
+    /// Keys with a non-finite or empty rectangle (e.g. sent before the view was measured) are ignored.
     pub fn set_key_layout(&mut self, layout: &[KeyGeom]) {
-        self.spatial.update_layout(layout);
+        let usable: Vec<KeyGeom> = layout
+            .iter()
+            .copied()
+            .filter(|g| {
+                [g.x, g.y, g.w, g.h].iter().all(|v| v.is_finite() && v.abs() <= 100.0)
+                    && g.w > 0.0
+                    && g.h > 0.0
+            })
+            .collect();
+        self.spatial.update_layout(&usable);
     }
 
     pub fn set_landscape(&mut self, landscape: bool) {
@@ -169,7 +266,10 @@ impl FluxKeyEngine {
     /// when inside password or `IME_FLAG_NO_PERSONALIZED_LEARNING` incognito fields!
     pub fn set_incognito(&mut self, incognito: bool) {
         if incognito && !self.incognito {
-            self.flush_pending_observation();
+            // Set the flag before learning the last public word: if that panicked, the private field
+            // must not be left with learning still enabled.
+            self.incognito = true;
+            self.learn_pending_observation();
         } else if !incognito && self.incognito {
             // Wipe transient incognito history so nothing typed privately can leak as `prev1`/`prev2`
             // into the next normal field's personal bigrams/trigrams!
@@ -336,10 +436,18 @@ impl FluxKeyEngine {
     /// Supervised 1-Minute Calibration mini-game: feed known expected word + exact tap coords
     /// directly into the posture-aware 2D Gaussian model!
     pub fn calibrate_word(&mut self, expected_word: &str, taps: &[TapPoint]) -> usize {
-        for &tap in taps {
+        // All or none: skipping one bad tap would pair the remaining taps with the wrong letters.
+        let Some(taps) = taps
+            .iter()
+            .map(|&t| sanitize_tap(t))
+            .collect::<Option<Vec<TapPoint>>>()
+        else {
+            return 0;
+        };
+        for &tap in &taps {
             self.spatial.posture.observe_tap(tap);
         }
-        let n = self.spatial.adapt_supervised_calibration(taps, expected_word);
+        let n = self.spatial.adapt_supervised_calibration(&taps, expected_word);
         if n > 0 {
             self.brain.dirty = true;
         }
@@ -393,12 +501,14 @@ impl FluxKeyEngine {
     /// Push one normalized letter tap and return `(raw_literal, live_top_preview)`.
     pub fn push_tap(&mut self, tap: TapPoint) -> (String, String) {
         self.last_commit_active = false;
-        if self.decoder.is_empty() {
-            self.spatial.predict_drifts(tap.timestamp_ms);
+        if let Some(tap) = sanitize_tap(tap) {
+            if self.decoder.is_empty() {
+                self.spatial.predict_drifts(tap.timestamp_ms);
+            }
+            self.spatial.posture.observe_tap(tap);
+            self.decoder
+                .push_tap(tap, &self.spatial, &self.lexicon, &self.brain);
         }
-        self.spatial.posture.observe_tap(tap);
-        self.decoder
-            .push_tap(tap, &self.spatial, &self.lexicon, &self.brain);
         let raw = self.decoder.raw_literal(&self.spatial);
         let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
         (raw, preview)
@@ -450,15 +560,24 @@ impl FluxKeyEngine {
             self.pending_obs = None;
             return;
         }
+        self.learn_pending_observation();
+    }
+
+    fn learn_pending_observation(&mut self) {
         if let Some(obs) = self.pending_obs.take() {
+            // The touch model waits for the word to survive too: adapting at commit time taught it
+            // autocorrect mistakes that the user was about to undo.
+            if !obs.taps.is_empty() && obs.posture == self.spatial.posture.current {
+                self.spatial.adapt_accepted_word(&obs.taps, &obs.word);
+                self.brain.dirty = true;
+            }
             if obs.is_valid_word {
-                self.brain.observe_committed(
-                    &obs.word,
-                    obs.prev1.as_deref(),
-                    obs.prev2.as_deref(),
-                    obs.app,
-                    obs.now_ms,
-                );
+                // A split (`inthe` -> `in the`) is two words, each with its own context.
+                let (mut prev1, mut prev2) = (obs.prev1.as_deref(), obs.prev2.as_deref());
+                for word in obs.word.split_whitespace() {
+                    self.brain.observe_committed(word, prev1, prev2, obs.app, obs.now_ms);
+                    (prev1, prev2) = (Some(word), prev1);
+                }
                 // Silently update personal mistype profile from surviving accepted autocorrects!
                 if !obs.raw_literal.is_empty() && !obs.raw_literal.eq_ignore_ascii_case(&obs.word) {
                     self.brain
@@ -478,6 +597,16 @@ impl FluxKeyEngine {
         self.decoder.reset_sentence();
     }
 
+    /// Only real words enter the personal counts: known, taught, or regularly derived from those.
+    fn is_learnable(&self, word: &str) -> bool {
+        let alpha = alpha_key(word);
+        (alpha.len() >= 2 || matches!(alpha.as_str(), "a" | "i"))
+            && (word.contains(' ')
+                || self.lexicon.lookup_alpha(&alpha).is_some()
+                || self.brain.learned_words.contains_key(&alpha)
+                || crate::decoder::morphological_log_prob(&alpha, &self.lexicon, &self.brain).is_some())
+    }
+
     /// Commit current word via Space / Swipe Right / Punctuation.
     pub fn commit_word(
         &mut self,
@@ -486,14 +615,13 @@ impl FluxKeyEngine {
         now_ms: u64,
     ) -> CommitAction {
         let action = self.decoder.commit_word(
-            &mut self.spatial,
+            &self.spatial,
             &self.lexicon,
             &mut self.lm,
-            &mut self.brain,
+            &self.brain,
             self.current_app,
             auto_cap,
             force_upper,
-            self.incognito,
             now_ms,
         );
 
@@ -511,28 +639,8 @@ impl FluxKeyEngine {
         // Queue this committed word as pending — it will ONLY enter PersonalBrain if it survives
         // without being deleted or rewritten, AND is a real dictionary/learned word (never in incognito!).
         if !self.incognito && !action.committed.is_empty() && !action.expanded_snippet {
-            let alpha: String = action
-                .committed
-                .chars()
-                .filter(|c| c.is_ascii_alphabetic())
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            let valid_len = alpha.len() >= 2 || matches!(alpha.as_str(), "a" | "i");
-            let is_known = action.committed.contains(' ')
-                || self.lexicon.lookup_alpha(&alpha).is_some()
-                || self.brain.learned_words.contains_key(&alpha)
-                || crate::decoder::morphological_log_prob(&alpha, &self.lexicon, &self.brain).is_some();
-            let len = self.decoder.lattice.len();
-            let prev1 = if len >= 2 {
-                Some(self.decoder.lattice[len - 2].committed.clone())
-            } else {
-                None
-            };
-            let prev2 = if len >= 3 {
-                Some(self.decoder.lattice[len - 3].committed.clone())
-            } else {
-                None
-            };
+            let own_words = action.committed.split_whitespace().count();
+            let (prev1, prev2) = self.decoder.preceding_words(own_words);
             self.pending_obs = Some(PendingBrainObs {
                 word: action.committed.clone(),
                 raw_literal: action.raw_literal.clone(),
@@ -540,7 +648,13 @@ impl FluxKeyEngine {
                 prev2,
                 app: self.current_app,
                 now_ms,
-                is_valid_word: valid_len && is_known,
+                is_valid_word: self.is_learnable(&action.committed),
+                taps: if action.merged_prev_word || action.committed.contains(' ') {
+                    Vec::new()
+                } else {
+                    self.decoder.lattice.last().map_or(Vec::new(), |s| s.taps.clone())
+                },
+                posture: self.spatial.posture.current,
             });
         }
 
@@ -554,6 +668,8 @@ impl FluxKeyEngine {
             self.brain
                 .stats
                 .record_commit(action.committed.len(), action.was_autocorrected, now_ms);
+            // Stats change on every commit, even before the word itself is learned.
+            self.brain.dirty = true;
         }
         action
     }
@@ -725,7 +841,7 @@ impl FluxKeyEngine {
     /// Only pops `lattice.last()` if it actually matches the deleted word so deleting digits (`123`)
     /// or clipboard pastes never pops an unrelated earlier word out of the saved candidate lattice!
     pub fn on_word_deleted_matching(&mut self, deleted_word: &str) {
-        self.pending_obs = None;
+        let on_hold = self.pending_obs.take();
         let matches_top = if deleted_word.is_empty() {
             true
         } else {
@@ -742,7 +858,7 @@ impl FluxKeyEngine {
                 if self.deleted_slots.len() >= 10 {
                     self.deleted_slots.remove(0);
                 }
-                self.deleted_slots.push(popped);
+                self.deleted_slots.push((popped, on_hold));
             }
             self.decoder.sentence_words.pop();
         }
@@ -755,15 +871,25 @@ impl FluxKeyEngine {
     }
 
     /// Notify lattice that a deleted word was restored (Swipe-Up undo delete), preserving its
-    /// original saved autocorrect candidate list when available!
+    /// original saved autocorrect candidate list when available! A different `word` than the deleted
+    /// one means the user corrected it. Either way it is learned if it survives.
     pub fn on_word_restored(&mut self, word: &str) {
         let restored_slot = if self
             .deleted_slots
             .last()
-            .is_some_and(|s| s.committed.eq_ignore_ascii_case(word))
+            .is_some_and(|(s, _)| s.committed.eq_ignore_ascii_case(word))
         {
-            self.deleted_slots.pop().unwrap()
+            let (slot, on_hold) = self.deleted_slots.pop().unwrap();
+            self.pending_obs = on_hold;
+            slot
         } else {
+            let on_hold = self.deleted_slots.last_mut().and_then(|(_, obs)| obs.take());
+            self.pending_obs = on_hold.map(|obs| PendingBrainObs {
+                is_valid_word: self.is_learnable(word),
+                word: word.to_string(),
+                raw_literal: word.to_string(),
+                ..obs
+            });
             LatticeSlot {
                 committed: word.to_string(),
                 raw_literal: word.to_string(),

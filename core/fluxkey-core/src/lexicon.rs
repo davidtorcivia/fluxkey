@@ -152,6 +152,17 @@ pub struct Lexicon {
     pub misspellings: HashMap<String, String>,
     /// Word -> single high-signal emoji hint for the Ghost Micro-HUD.
     pub emoji_hints: HashMap<String, &'static str>,
+    /// Entries of `EVERYDAY_WORDS` that the trie lacks or ranks lower, by number of letters. Beam
+    /// search cannot reach them; the decoder scores their taps directly.
+    everyday: Vec<Vec<EverydayWord>>,
+}
+
+/// A word of `EVERYDAY_WORDS`: `alpha` holds its lowercase letters only.
+#[derive(Debug, Clone)]
+pub struct EverydayWord {
+    pub alpha: String,
+    pub word: &'static str,
+    pub lp: f32,
 }
 
 impl Lexicon {
@@ -329,7 +340,40 @@ impl Lexicon {
             variants,
             misspellings: default_misspellings(),
             emoji_hints: default_emoji_hints(),
+            everyday: Vec::new(),
         }
+        .with_everyday_words()
+    }
+
+    fn with_everyday_words(mut self) -> Self {
+        let mut by_len: Vec<Vec<EverydayWord>> = Vec::new();
+        for (word, lp) in everyday_words() {
+            let alpha: String = word
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if self
+                .lookup_trie(&alpha)
+                .is_some_and(|(_, known, known_lp)| known.eq_ignore_ascii_case(word) && known_lp >= lp)
+            {
+                continue;
+            }
+            if by_len.len() <= alpha.len() {
+                by_len.resize(alpha.len() + 1, Vec::new());
+            }
+            by_len[alpha.len()].push(EverydayWord { alpha, word, lp });
+        }
+        for words in &mut by_len {
+            words.sort_by(|a, b| a.alpha.cmp(&b.alpha));
+        }
+        self.everyday = by_len;
+        self
+    }
+
+    /// Everyday words of `letters` letters that the beam does not offer (well enough) by itself.
+    pub fn everyday_of_len(&self, letters: usize) -> &[EverydayWord] {
+        self.everyday.get(letters).map_or(&[], |v| v.as_slice())
     }
 
     fn seed_contraction_variants(
@@ -552,8 +596,17 @@ impl Lexicon {
         }
     }
 
-    /// Look up an exact lowercase alpha-only string in the trie.
+    /// Look up an exact lowercase alpha-only string: `(canonical form, log-prob)` with a word id that is
+    /// `u32::MAX` for words outside the trie.
     pub fn lookup_alpha(&self, alpha: &str) -> Option<(u32, &str, f32)> {
+        self.lookup_trie(alpha).or_else(|| {
+            let words = self.everyday_of_len(alpha.len());
+            let e = &words[words.binary_search_by(|e| e.alpha.as_str().cmp(alpha)).ok()?];
+            Some((u32::MAX, e.word, e.lp))
+        })
+    }
+
+    fn lookup_trie(&self, alpha: &str) -> Option<(u32, &str, f32)> {
         let mut node = 0u32;
         for ch in alpha.chars() {
             let idx = letter_idx(ch)? as u8;
@@ -816,6 +869,9 @@ impl Lexicon {
                     .to_string();
                 pos += vlen;
                 let vlp = read_f32(&mut pos)?;
+                if !vlp.is_finite() {
+                    return Err("non-finite FLX2 variant log-prob");
+                }
                 list.push((vw, vlp));
             }
             variants.insert(k, list);
@@ -834,7 +890,9 @@ impl Lexicon {
             variants,
             misspellings: default_misspellings(),
             emoji_hints: default_emoji_hints(),
-        })
+            everyday: Vec::new(),
+        }
+        .with_everyday_words())
     }
 
     /// Legacy `FLX1` deserializer (retained for 100% backward compatibility).
@@ -863,6 +921,12 @@ impl Lexicon {
         let n_nodes = read_u32(&mut pos)? as usize;
         let n_words = read_u32(&mut pos)? as usize;
         let n_variants = read_u32(&mut pos)? as usize;
+        // Smallest encodings: 12-byte node, 5-byte word, 2-byte variant list. Checked before any
+        // `with_capacity`, because a failed allocation aborts the process.
+        let min_len = n_nodes as u64 * 12 + n_words as u64 * 5 + n_variants as u64 * 2;
+        if min_len > (data.len() - pos) as u64 {
+            return Err("truncated FLX1 file");
+        }
 
         let mut has_heuristics = false;
         let mut nodes = Vec::with_capacity(n_nodes);
@@ -906,6 +970,9 @@ impl Lexicon {
                 .to_string();
             pos += len;
             let lp = read_f32(&mut pos)?;
+            if !lp.is_finite() {
+                return Err("non-finite FLX1 word log-prob");
+            }
             words.push(s);
             log_probs.push(lp);
         }
@@ -941,20 +1008,31 @@ impl Lexicon {
                     .to_string();
                 pos += vlen;
                 let vlp = read_f32(&mut pos)?;
+                if !vlp.is_finite() {
+                    return Err("non-finite FLX1 variant log-prob");
+                }
                 list.push((vw, vlp));
             }
             variants.insert(k, list);
         }
 
         // Validate trie indices so malformed binary files can never panic at runtime.
-        let total_nodes = nodes.len();
-        for n in &mut nodes {
+        // The decoder uses child letters as indices into 26-entry tables, and `step` binary-searches them.
+        for i in 0..nodes.len() {
+            let n = nodes[i];
             if n.num_children > 0 {
-                let end = (n.first_child as usize).checked_add(n.num_children as usize);
-                if end.map(|e| e > total_nodes).unwrap_or(true) {
-                    return Err("invalid FLX1 child range");
+                let start = n.first_child as usize;
+                let children = start
+                    .checked_add(n.num_children as usize)
+                    .and_then(|end| nodes.get(start..end))
+                    .ok_or("invalid FLX1 child range")?;
+                if children.iter().any(|c| c.ch >= 26) || children.windows(2).any(|w| w[0].ch >= w[1].ch) {
+                    return Err("invalid or unsorted FLX1 children");
                 }
-            } else {
+            }
+        }
+        for n in &mut nodes {
+            if n.num_children == 0 {
                 n.first_child = 0;
             }
             if (n.flags & FLAG_IS_WORD) != 0 && (n.word_id as usize) >= words.len() {
@@ -975,7 +1053,9 @@ impl Lexicon {
             variants,
             misspellings: default_misspellings(),
             emoji_hints: default_emoji_hints(),
-        })
+            everyday: Vec::new(),
+        }
+        .with_everyday_words())
     }
 
     /// Built-in compact fallback English lexicon so unit tests and emergency fallback
@@ -1060,6 +1140,57 @@ impl Lexicon {
     }
 }
 
+/// Chat shorthand, internet-era words and contractions that the subtitle corpus behind the lexicon
+/// lacks or badly underrates, grouped by log-probability in casual messages. The asset compiler adds
+/// them to the trie; `Lexicon` also carries them itself, so older asset files gain them too.
+const EVERYDAY_WORDS: &[(f32, &str)] = &[
+    (-8.2, "u it'll he'd c'mon"),
+    (-9.0, "would've yea how's"),
+    (
+        -9.6,
+        "r ur xd pls thx k tho cuz kinda bc ppl should've could've that'll it'd o'clock today's \
+         everyone's someone's haha hahaha hehe",
+    ),
+    (
+        -10.3,
+        "y plz ofc fb insta yt gif meme memes thru fav gf bf legit perf convo vid vids omfg wth \
+         stfu lmfao rofl imho tbf idc ikr rly tryna imma lemme sorta tmrw ttyl abt hahah hahahaha \
+         hahahah heh aww awww hmmm meh covid spotify tiktok netflix instagram snapchat reddit \
+         airbnb chatgpt selfie crypto macbook airpods email emails that'd who'd must've there'll \
+         ma'am nobody's everything's how'd women's men's yesterday's tomorrow's tonight's",
+    ),
+    (
+        -11.2,
+        "n sth smth nxt srsly tysm thnx ily ilysm idgaf istg afaik iirc fwiw ffs fml gtfo nm nbd \
+         wbu hbu wyd wdym wdyt wya wym gtg bbl bff bestie besties bruh fam sus vibe vibes vibing \
+         cringe cringey yeet yolo fomo tfw mfw oof welp yikes woohoo tmr probs defo obvs obv \
+         prolly fave faves favs msgs txt txts dms gn gm sry soz cya hiya heya hii hiii heyy heyyy \
+         wassup sup wut wot wat coulda woulda shoulda hafta outta lotta hehehe hahahahaha mhm uhm \
+         umm ahh ohh ooh oooh eww phew grats appt apt hrs mins secs wk wks yr yrs uni docs intro \
+         sesh gifs selfies lowkey highkey ghosted ghosting catfished simp slay delulu rizz \
+         situationship vax vaxxed wfh pto ooo eod nsfw btc nft gpu cpu ssd html css json http \
+         https www jpg png xoxo totes adulting hangry doordash venmo zoom facetime discord twitch \
+         might've who've when's why's what're who'll there'd where'd why'd what'd mustn't \
+         something's anyone's children's",
+    ),
+    (
+        -12.3,
+        "x urs gud gd wud cud shud wld cld shld bcuz bcoz bcz coz cos cus ima finna gon musta \
+         mighta betcha dontcha kk okie okey okies okayy nite tonite goodnite morn mornin deets \
+         deffo obvi afk glhf gg ggs wp hf gl smol doggo pupper awks adorbs preggers preggo wifey \
+         bougie bae boi gurl grl luv lurve hun hunny brekkie arvo cuppa footy tbd tba tbc rsvp \
+         btwn roflmao lolz lolol lmaoo lmaooo omggg yesss nooo sooo byee dw tomo needn't shan't \
+         mightn't this'll what'll there're why're how're y'know g'day",
+    ),
+];
+
+/// `(word, log-prob)` of every entry in `EVERYDAY_WORDS`.
+pub fn everyday_words() -> impl Iterator<Item = (&'static str, f32)> {
+    EVERYDAY_WORDS
+        .iter()
+        .flat_map(|&(lp, words)| words.split_whitespace().map(move |w| (w, lp)))
+}
+
 /// Dual-channel cognitive/phonetic substitution log-probability bonus.
 /// Returns `Some(log_prob)` when `(typed, target)` is a well-known English orthographic/phonetic
 /// confusion (like `a↔i` in `definately`), even if the keys are far apart on QWERTY.
@@ -1122,6 +1253,29 @@ pub fn normalize_unambiguous_contraction(w: &str) -> &str {
         "shes" => "she's",
         "aint" => "ain't",
         "yall" => "y'all",
+        "itll" => "it'll",
+        "thatll" => "that'll",
+        "therell" => "there'll",
+        "wholl" => "who'll",
+        "itd" => "it'd",
+        "thatd" => "that'd",
+        "hed" => "he'd",
+        "whod" => "who'd",
+        "howd" => "how'd",
+        "hows" => "how's",
+        "whens" => "when's",
+        "whys" => "why's",
+        "whatre" => "what're",
+        "couldve" => "could've",
+        "shouldve" => "should've",
+        "wouldve" => "would've",
+        "mightve" => "might've",
+        "mustve" => "must've",
+        "whove" => "who've",
+        "mustnt" => "mustn't",
+        "neednt" => "needn't",
+        "oclock" => "o'clock",
+        "cmon" => "c'mon",
         _ => w,
     }
 }
@@ -1257,6 +1411,12 @@ fn default_misspellings() -> HashMap<String, String> {
         ("thankyou", "thank you"),
         ("incase", "in case"),
         ("aswell", "as well"),
+        ("abit", "a bit"),
+        ("infact", "in fact"),
+        ("ofcourse", "of course"),
+        ("noone", "no one"),
+        ("eachother", "each other"),
+        ("eventhough", "even though"),
         ("becuase", "because"),
         ("beacuse", "because"),
         ("diffrent", "different"),

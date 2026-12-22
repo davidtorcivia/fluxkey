@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use jni_sys::{
@@ -13,10 +14,63 @@ use jni_sys::{
     JNIEnv, JNI_FALSE, JNI_TRUE,
 };
 
-use fluxkey_core::{FluxKeyEngine, KeyGeom, TapPoint};
+use fluxkey_core::brain::BrainSnapshot;
+use fluxkey_core::{CommitAction, FluxKeyEngine, KeyGeom, TapPoint};
 
 struct EngineHandle {
     inner: Mutex<FluxKeyEngine>,
+    /// Panics caught (and recovered from) so far, so the app can log what would otherwise be silent.
+    panics: AtomicU32,
+}
+
+impl EngineHandle {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FluxKeyEngine::new()),
+            panics: AtomicU32::new(0),
+        }
+    }
+
+    /// Run `f` on the engine. If it panics, return `None` and leave the engine idle but usable, with
+    /// everything learned or loaded still in place. The guard is held outside `catch_unwind`, so a
+    /// panic in `f` does not poison the mutex.
+    fn run<R>(&self, f: impl FnOnce(&mut FluxKeyEngine) -> R) -> Option<R> {
+        let mut guard = self.inner.lock().unwrap_or_else(|poisoned| {
+            self.panics.fetch_add(1, Ordering::Relaxed);
+            let mut guard = poisoned.into_inner();
+            guard.recover_after_panic();
+            self.inner.clear_poison();
+            guard
+        });
+        match catch_unwind(AssertUnwindSafe(|| f(&mut guard))) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                self.panics.fetch_add(1, Ordering::Relaxed);
+                guard.recover_after_panic();
+                None
+            }
+        }
+    }
+
+    /// `false` means the bytes were rejected and the engine is unchanged.
+    fn load_brain(&self, bytes: &[u8]) -> bool {
+        // Parsed before taking the engine lock, so neither a slow nor a bad file can disturb typing.
+        match catch_unwind(|| BrainSnapshot::parse(bytes)) {
+            Ok(Ok(snapshot)) => self.run(|eng| eng.install_brain(snapshot)).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Commit the current word and return the wire record. If the engine panics, the letters the user
+    /// typed are committed unchanged rather than lost.
+    fn commit_word(&self, auto_cap: bool, force_upper: bool, now_ms: u64) -> String {
+        let mut literal = String::new();
+        self.run(|eng| {
+            literal = eng.decoder.raw_literal(&eng.spatial);
+            commit_wire(&eng.commit_word(auto_cap, force_upper, now_ms))
+        })
+        .unwrap_or_else(|| literal_commit_wire(&literal, auto_cap, force_upper))
+    }
 }
 
 unsafe fn from_jstring(env: *mut JNIEnv, js: jstring) -> String {
@@ -76,20 +130,14 @@ unsafe fn to_jbytearray(env: *mut JNIEnv, data: &[u8]) -> jbyteArray {
 fn with_engine<R, F>(handle: jlong, default: R, f: F) -> R
 where
     F: FnOnce(&mut FluxKeyEngine) -> R,
-    R: Clone,
 {
     if handle == 0 {
         return default;
     }
-    let fallback = default.clone();
-    catch_unwind(AssertUnwindSafe(|| {
-        let h = unsafe { &*(handle as *const EngineHandle) };
-        match h.inner.lock() {
-            Ok(mut guard) => f(&mut guard),
-            Err(_) => default,
-        }
-    }))
-    .unwrap_or(fallback)
+    // SAFETY: a non-zero handle comes from `nativeCreate`, and Kotlin serialises `nativeDestroy`
+    // against all other calls.
+    let h = unsafe { &*(handle as *const EngineHandle) };
+    h.run(f).unwrap_or(default)
 }
 
 fn safe_f32(v: f32) -> f32 {
@@ -117,10 +165,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCreate(
     _env: *mut JNIEnv,
     _cls: jclass,
 ) -> jlong {
-    let h = Box::new(EngineHandle {
-        inner: Mutex::new(FluxKeyEngine::new()),
-    });
-    Box::into_raw(h) as *mut c_void as jlong
+    Box::into_raw(Box::new(EngineHandle::new())) as *mut c_void as jlong
 }
 
 #[no_mangle]
@@ -295,6 +340,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeUnloadGguf
     }
 }
 
+/// Returns true only if the whole file was valid and is now live. On false the engine is unchanged.
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLoadBrain(
     env: *mut JNIEnv,
@@ -302,11 +348,16 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLoadBrain(
     handle: jlong,
     data: jbyteArray,
 ) -> jboolean {
+    if handle == 0 {
+        return JNI_FALSE;
+    }
     let bytes = from_jbytearray(env, data);
-    let ok = with_engine(handle, false, |eng| eng.load_brain_bytes(&bytes).is_ok());
+    let ok = (*(handle as *const EngineHandle)).load_brain(&bytes);
     if ok { JNI_TRUE } else { JNI_FALSE }
 }
 
+/// Snapshot the brain for writing to disk. Empty means it failed and nothing must be written.
+/// Until `nativeConfirmBrainSaved` is called with these bytes, `nativeBrainNeedsSave` stays true.
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSaveBrain(
     env: *mut JNIEnv,
@@ -315,6 +366,41 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSaveBrain(
 ) -> jbyteArray {
     let bytes = with_engine(handle, Vec::new(), |eng| eng.save_brain_bytes());
     to_jbytearray(env, &bytes)
+}
+
+/// Call after the exact bytes from `nativeSaveBrain` have been durably written (tmp + fsync + rename).
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeConfirmBrainSaved(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    saved: jbyteArray,
+) {
+    let bytes = from_jbytearray(env, saved);
+    with_engine(handle, (), |eng| eng.confirm_brain_saved(&bytes));
+}
+
+/// True while the engine holds learning that is not known to be on disk.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeBrainNeedsSave(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jboolean {
+    if with_engine(handle, false, |eng| eng.brain_needs_save()) { JNI_TRUE } else { JNI_FALSE }
+}
+
+/// Number of engine panics caught and recovered from since `nativeCreate`.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePanicCount(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jint {
+    if handle == 0 {
+        return 0;
+    }
+    (*(handle as *const EngineHandle)).panics.load(Ordering::Relaxed) as jint
 }
 
 #[no_mangle]
@@ -510,6 +596,60 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeResetSente
     with_engine(handle, (), |eng| eng.reset_sentence());
 }
 
+fn commit_wire(act: &CommitAction) -> String {
+    let flags = (if act.was_autocorrected { 1u8 } else { 0 })
+        | (if act.merged_prev_word { 2u8 } else { 0 })
+        | (if act.expanded_snippet { 4u8 } else { 0 });
+    let mut s = String::with_capacity(160);
+    push_wire_field(&mut s, &act.committed);
+    s.push('\u{001F}');
+    push_wire_field(&mut s, &act.raw_literal);
+    s.push('\u{001F}');
+    s.push((b'0' + flags) as char);
+    s.push('\u{001F}');
+    push_wire_field(&mut s, &act.merged_old_prev);
+    s.push('\u{001F}');
+    if let Some(ref em) = act.emoji_hint {
+        push_wire_field(&mut s, em);
+    }
+    s.push('\u{001F}');
+    if let Some(ref retro) = act.retroactive {
+        push_wire_field(&mut s, &retro.old_word);
+        s.push('\u{001F}');
+        push_wire_field(&mut s, &retro.new_word);
+    } else {
+        s.push('\u{001F}');
+    }
+    for c in &act.candidates {
+        s.push('\u{001E}');
+        push_wire_field(&mut s, &c.word);
+        use std::fmt::Write;
+        let _ = write!(
+            &mut s,
+            "\u{001F}{:.2}\u{001F}{:.2}\u{001F}{:.2}\u{001F}{:.2}",
+            safe_f32(c.score),
+            safe_f32(c.spatial_score),
+            safe_f32(c.lm_score),
+            safe_f32(c.personal_score)
+        );
+    }
+    s
+}
+
+/// Same record for a word committed exactly as typed, with no candidates.
+fn literal_commit_wire(literal: &str, auto_cap: bool, force_upper: bool) -> String {
+    if literal.is_empty() {
+        return String::new();
+    }
+    let mut committed = literal.to_string();
+    if force_upper {
+        committed.make_ascii_uppercase();
+    } else if auto_cap {
+        committed[..1].make_ascii_uppercase();
+    }
+    format!("{committed}\u{1F}{literal}\u{1F}0\u{1F}\u{1F}\u{1F}\u{1F}")
+}
+
 /// Commit word using zero-JSON flat `\x1F` (unit) / `\x1E` (record) wire format so Kotlin
 /// parses Spacebar commits with ~0 heap churn (no JSONObject/JSONArray allocations!).
 /// Record 0: `committed\x1Fraw\x1Fflags\x1FmergedOld\x1Femoji\x1FretroOld\x1FretroNew`
@@ -523,50 +663,14 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCommitWord
     force_upper: jboolean,
     now_ms: jlong,
 ) -> jstring {
-    let wire = with_engine(handle, String::new(), |eng| {
-        let act = eng.commit_word(
-            auto_cap != JNI_FALSE,
-            force_upper != JNI_FALSE,
-            now_ms.max(0) as u64,
-        );
-        let flags = (if act.was_autocorrected { 1u8 } else { 0 })
-            | (if act.merged_prev_word { 2u8 } else { 0 })
-            | (if act.expanded_snippet { 4u8 } else { 0 });
-        let mut s = String::with_capacity(160);
-        push_wire_field(&mut s, &act.committed);
-        s.push('\u{001F}');
-        push_wire_field(&mut s, &act.raw_literal);
-        s.push('\u{001F}');
-        s.push((b'0' + flags) as char);
-        s.push('\u{001F}');
-        push_wire_field(&mut s, &act.merged_old_prev);
-        s.push('\u{001F}');
-        if let Some(ref em) = act.emoji_hint {
-            push_wire_field(&mut s, em);
-        }
-        s.push('\u{001F}');
-        if let Some(ref retro) = act.retroactive {
-            push_wire_field(&mut s, &retro.old_word);
-            s.push('\u{001F}');
-            push_wire_field(&mut s, &retro.new_word);
-        } else {
-            s.push('\u{001F}');
-        }
-        for c in &act.candidates {
-            s.push('\u{001E}');
-            push_wire_field(&mut s, &c.word);
-            use std::fmt::Write;
-            let _ = write!(
-                &mut s,
-                "\u{001F}{:.2}\u{001F}{:.2}\u{001F}{:.2}\u{001F}{:.2}",
-                safe_f32(c.score),
-                safe_f32(c.spatial_score),
-                safe_f32(c.lm_score),
-                safe_f32(c.personal_score)
-            );
-        }
-        s
-    });
+    if handle == 0 {
+        return to_jstring(env, "");
+    }
+    let wire = (*(handle as *const EngineHandle)).commit_word(
+        auto_cap != JNI_FALSE,
+        force_upper != JNI_FALSE,
+        now_ms.max(0) as u64,
+    );
     to_jstring(env, &wire)
 }
 
@@ -716,9 +820,10 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePrewarmNeu
     let want_pred = compute_prediction != JNI_FALSE;
     let snap = with_engine(handle, None, |eng| Some(eng.prewarm_snapshot()));
     let pred = match snap {
-        Some((ctx, neural_arc)) => catch_unwind(AssertUnwindSafe(|| {
+        Some((ctx, neural_arc, loaded_flag)) => catch_unwind(AssertUnwindSafe(|| {
             fluxkey_core::lm::HybridLanguageModel::prewarm_and_predict_detached(
                 &neural_arc,
+                &loaded_flag,
                 &ctx,
                 want_pred,
             )
@@ -931,4 +1036,90 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeStatsJson(
         )
     });
     to_jstring(env, &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxkey_core::spatial::default_qwerty_layout;
+
+    fn type_word(h: &EngineHandle, word: &str) {
+        let layout = default_qwerty_layout();
+        for (i, b) in word.bytes().enumerate() {
+            let g = layout[(b - b'a') as usize];
+            h.run(|eng| eng.push_tap(TapPoint::simple(g.x, g.y, (i as u64 + 1) * 70)));
+        }
+    }
+
+    fn committed(wire: &str) -> &str {
+        wire.split('\u{1F}').next().unwrap()
+    }
+
+    #[test]
+    fn a_panic_in_one_call_does_not_disable_later_calls() {
+        let h = EngineHandle::new();
+        h.run(|eng| {
+            eng.learn_word_explicit("Zyxxy");
+            eng.set_incognito(true);
+        });
+        type_word(&h, "hel");
+        let before = h.run(|eng| eng.lexicon.word_count());
+
+        assert!(h.run(|_| -> () { panic!("engine bug") }).is_none());
+
+        assert!(!h.inner.is_poisoned());
+        assert_eq!(h.panics.load(Ordering::Relaxed), 1);
+        assert_eq!(h.run(|eng| eng.has_active_word()), Some(false), "half-typed word is dropped");
+        assert_eq!(h.run(|eng| eng.lexicon.word_count()), before);
+        assert_eq!(h.run(|eng| eng.brain.learned_words.contains_key("zyxxy")), Some(true));
+
+        type_word(&h, "teh");
+        assert_eq!(committed(&h.commit_word(false, false, 1000)), "the");
+        // Still incognito: nothing typed after the recovery may be learned.
+        h.run(|eng| eng.reset_sentence());
+        assert_eq!(h.run(|eng| eng.brain.session_cache.len()), Some(0));
+    }
+
+    #[test]
+    fn an_already_poisoned_mutex_is_recovered() {
+        let h = EngineHandle::new();
+        type_word(&h, "hel");
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = h.inner.lock().unwrap();
+            panic!("died holding the lock");
+        }));
+        assert!(h.inner.is_poisoned());
+        assert_eq!(h.run(|eng| eng.has_active_word()), Some(false));
+        assert!(!h.inner.is_poisoned());
+        type_word(&h, "teh");
+        assert_eq!(committed(&h.commit_word(false, false, 1000)), "the");
+    }
+
+    #[test]
+    fn rejected_brain_leaves_the_engine_alone() {
+        let h = EngineHandle::new();
+        h.run(|eng| eng.learn_word_explicit("Zyxxy"));
+        let good = h.run(|eng| eng.save_brain_bytes()).unwrap();
+        type_word(&h, "hel");
+        assert!(!h.load_brain(&good[..good.len() - 1]));
+        assert!(!h.load_brain(&[]));
+        assert_eq!(h.run(|eng| eng.brain.learned_words.len()), Some(1));
+        assert_eq!(h.run(|eng| eng.has_active_word()), Some(true));
+        assert_eq!(h.panics.load(Ordering::Relaxed), 0);
+        assert!(EngineHandle::new().load_brain(&good));
+    }
+
+    #[test]
+    fn literal_fallback_matches_the_commit_wire_layout() {
+        let fields = |w: &str| w.split('\u{1F}').map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(fields(&literal_commit_wire("don't", true, false)), ["Don't", "don't", "0", "", "", "", ""]);
+        assert_eq!(committed(&literal_commit_wire("don't", false, true)), "DON'T");
+        assert_eq!(literal_commit_wire("", true, false), "");
+
+        let h = EngineHandle::new();
+        type_word(&h, "hello");
+        let wire = h.commit_word(false, false, 1000);
+        let header = wire.split('\u{1E}').next().unwrap();
+        assert_eq!(fields(header).len(), 7);
+    }
 }

@@ -58,6 +58,27 @@ pub fn default_qwerty_layout() -> [KeyGeom; 26] {
     out
 }
 
+/// Typical scatter of a thumb around the point it aims for, in key widths / heights.
+const TYPICAL_SPREAD_X: f32 = 0.2875;
+const TYPICAL_SPREAD_Y: f32 = 0.3125;
+
+/// Key likelihoods are flattened by this power before they meet the language model and the edit
+/// penalties: errors of neighbouring taps are correlated, so a word's taps carry less evidence than
+/// independent ones would. The factor belongs here and not in the variances. Those are learned from
+/// the user's taps, and a variance that starts out inflated shrinks to the real scatter within a few
+/// hundred words, which silently makes every fixed edit penalty two to three times cheaper.
+const EVIDENCE_TEMPERATURE: f32 = 2.56;
+
+/// Quadratic core up to `m2 = 13`, linear Huber tail beyond.
+#[inline]
+fn soft_tail(m2: f32) -> f32 {
+    if m2 <= 13.0 {
+        m2
+    } else {
+        13.0 + 2.0 * (13.0_f32 * (m2 - 13.0) + 1.0).sqrt() - 2.0
+    }
+}
+
 /// Per-key 2D Gaussian distribution `N(mean, Sigma)` in normalized coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyGaussian {
@@ -78,9 +99,8 @@ impl KeyGaussian {
     /// - Left-hand reach pivots from bottom-left (`+x, -y` -> negative `cov_xy`).
     /// - Right-hand reach pivots from bottom-right (`-x, -y` -> positive `cov_xy`).
     pub fn from_geom_for_posture(g: KeyGeom, posture: Posture) -> Self {
-        // Empirical mobile thumb spread: ~0.46 key widths horizontally, ~0.50 key heights vertically.
-        let sx = (g.w * 0.46).max(0.025);
-        let sy = (g.h * 0.50).max(0.06);
+        let sx = (g.w * TYPICAL_SPREAD_X).max(0.0156);
+        let sy = (g.h * TYPICAL_SPREAD_Y).max(0.0375);
         let rho = match posture {
             Posture::TwoThumbPortrait | Posture::Landscape => {
                 ((g.x - 0.50) / 0.36).clamp(-1.0, 1.0) * 0.22
@@ -96,6 +116,23 @@ impl KeyGaussian {
             cov_xy: rho * sx * sy,
             samples: 0,
         }
+    }
+
+    /// `((min, max) of var_x, (min, max) of var_y)` that learning may reach on a key of this size.
+    pub fn variance_limits(g: KeyGeom) -> ((f32, f32), (f32, f32)) {
+        (
+            ((g.w * 0.15).powi(2), (g.w * 0.72).powi(2)),
+            ((g.h * 0.15).powi(2), (g.h * 0.75).powi(2)),
+        )
+    }
+
+    #[inline]
+    fn ln_det(&self) -> f32 {
+        let vx = self.var_x.max(1e-5);
+        let vy = self.var_y.max(1e-5);
+        let max_cov = 0.65 * (vx * vy).sqrt();
+        let c = self.cov_xy.clamp(-max_cov, max_cov);
+        (vx * vy - c * c).max(1e-9).ln()
     }
 
     /// Squared Mahalanobis distance `(p - mu)^T Sigma^-1 (p - mu)` relative to a given center.
@@ -117,34 +154,19 @@ impl KeyGaussian {
         self.mahalanobis_sq_at(x, y, self.mean_x, self.mean_y)
     }
 
-    /// Log-likelihood evaluated at a co-articulation-shifted center `(cx, cy)`.
+    /// Log-likelihood of a tap for a key centred at `(cx, cy)`, up to a constant shared by all keys.
     #[inline]
     pub fn log_likelihood_at(&self, x: f32, y: f32, cx: f32, cy: f32) -> f32 {
-        let vx = self.var_x.max(1e-5);
-        let vy = self.var_y.max(1e-5);
-        let max_cov = 0.65 * (vx * vy).sqrt();
-        let c = self.cov_xy.clamp(-max_cov, max_cov);
-        let det = (vx * vy - c * c).max(1e-9);
-        let m2 = self.mahalanobis_sq_at(x, y, cx, cy);
-        // Smooth quadratic core up to ~3.6 sigma, linear Huber tail beyond.
-        let robust_m2 = if m2 <= 13.0 {
-            m2
-        } else {
-            13.0 + 2.0 * (13.0_f32 * (m2 - 13.0) + 1.0).sqrt() - 2.0
-        };
-        -0.5 * (robust_m2 + det.ln())
+        -0.5 * (soft_tail(self.mahalanobis_sq_at(x, y, cx, cy)) + self.ln_det())
     }
 
-    /// Peak-normalized Huber log-likelihood (`0.0` at `(cx, cy)`), skipping redundant `det.ln()`.
+    /// Tempered log-likelihood on the scale the decoder's penalties are written in: `0.0` for a
+    /// dead-centre hit on a key with the typical spread (`typical`). Keeping the determinant makes keys
+    /// comparable: a sharply learned key gains at its centre what it loses further out.
     #[inline]
-    pub fn norm_log_likelihood_at(&self, x: f32, y: f32, cx: f32, cy: f32) -> f32 {
-        let m2 = self.mahalanobis_sq_at(x, y, cx, cy);
-        let robust_m2 = if m2 <= 13.0 {
-            m2
-        } else {
-            13.0 + 2.0 * (13.0_f32 * (m2 - 13.0) + 1.0).sqrt() - 2.0
-        };
-        -0.5 * robust_m2
+    fn evidence_at(&self, x: f32, y: f32, cx: f32, cy: f32, typical: &KeyGaussian) -> f32 {
+        let m2 = self.mahalanobis_sq_at(x, y, cx, cy) / EVIDENCE_TEMPERATURE;
+        -0.5 * (soft_tail(m2) + (self.ln_det() - typical.ln_det()) / EVIDENCE_TEMPERATURE)
     }
 
     /// Log-likelihood (up to an additive constant), with Huber-style soft tail clamping
@@ -180,11 +202,7 @@ impl KeyGaussian {
         self.mean_x = (self.mean_x + lr * dx).clamp(base.x - base.w * 0.42, base.x + base.w * 0.42);
         self.mean_y = (self.mean_y + lr * dy).clamp(base.y - base.h * 0.38, base.y + base.h * 0.38);
 
-        let min_vx = (base.w * 0.28).powi(2);
-        let max_vx = (base.w * 0.72).powi(2);
-        let min_vy = (base.h * 0.30).powi(2);
-        let max_vy = (base.h * 0.75).powi(2);
-
+        let ((min_vx, max_vx), (min_vy, max_vy)) = Self::variance_limits(base);
         self.var_x = (self.var_x + lr * (dx * dx - self.var_x)).clamp(min_vx, max_vx);
         self.var_y = (self.var_y + lr * (dy * dy - self.var_y)).clamp(min_vy, max_vy);
 
@@ -474,16 +492,22 @@ impl SpatialModel {
         (tap.x - dx, tap.y - dy)
     }
 
-    /// Normalized log-likelihood (0.0 at exact mean, negative as distance grows) of tapping `tap`
-    /// while intending letter index `key_idx`.
+    /// The active posture's Gaussian for `key_idx` as it was before any learning.
+    #[inline]
+    fn typical_gaussian(&self, key_idx: usize) -> KeyGaussian {
+        KeyGaussian::from_geom_for_posture(self.layout[key_idx], self.posture.current)
+    }
+
+    /// Log-evidence of tapping `tap` while intending letter index `key_idx` (0.0 at the exact mean of
+    /// an uncalibrated key, negative as distance grows).
     #[inline]
     pub fn key_log_prob(&self, tap: TapPoint, key_idx: usize) -> f32 {
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
         let g = &self.gaussians[self.posture.current as usize][key_idx];
-        g.norm_log_likelihood_at(ax, ay, g.mean_x, g.mean_y)
+        g.evidence_at(ax, ay, g.mean_x, g.mean_y, &self.typical_gaussian(key_idx))
     }
 
-    /// Co-articulation-aware normalized log-likelihood: models same-thumb sequential spring pull
+    /// Co-articulation-aware log-evidence: models same-thumb sequential spring pull
     /// (`mu_expected = mu_k + alpha * (prev_tap - mu_k)`) during rapid consecutive taps (`dt < 220ms`)
     /// so fast thumb undershoot toward the previous key becomes a dead-center hit!
     #[inline]
@@ -514,7 +538,7 @@ impl SpatialModel {
             }
         }
 
-        g.norm_log_likelihood_at(ax, ay, ex, ey)
+        g.evidence_at(ax, ay, ex, ey, &self.typical_gaussian(key_idx))
     }
 
     /// Physical distance in key-widths between two keys (used for transposition/cognitive heuristics).

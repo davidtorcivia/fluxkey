@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use crate::brain::PersonalBrain;
+use crate::brain::{alpha_key, PersonalBrain};
 use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
 use crate::lm::HybridLanguageModel;
 use crate::spatial::SpatialModel;
@@ -19,14 +19,47 @@ const W_SPATIAL: f32 = 1.00;
 const W_LM: f32 = 0.72;
 const W_PERSONAL: f32 = 0.90;
 
+/// Lowest prior for a word the user taught: once in about 3000 words, until their use says otherwise.
+const TAUGHT_WORD_LP: f32 = -8.0;
+
 const PENALTY_DELETION: f32 = -3.05;
 const PENALTY_INSERTION_CLOSE: f32 = -2.55; // Genuine fat-finger double-tap (<0.55w & <=115ms).
 const PENALTY_INSERTION_MED: f32 = -3.45; // Adjacent brush (<0.85w & <=185ms).
 const PENALTY_INSERTION_FAR: f32 = -4.45; // Distinct key tap (prevents `theu`->`the`, `meeds`->`need`, `ys`->`a`!).
 const PENALTY_TRANSPOSITION: f32 = -1.65;
+/// A swap leaves both taps on the centre of a wrong key, a miss leaves one between two keys.
+const SWAP_CLEAN_BONUS: f32 = 0.35;
 const PENALTY_SPLIT_OMITTED_SPACE: f32 = -3.60;
 const PENALTY_SPLIT_BOTTOM_ROW_CLIP: f32 = -2.55;
+/// Extra when the pair has never been seen as neighbours.
+const PENALTY_SPLIT_UNATTESTED: f32 = -1.0;
+/// Extra when one half is only a prefix or suffix (`de motivated`, `governor ship`).
+const PENALTY_SPLIT_AFFIX: f32 = -6.0;
+/// Extra, on clean taps, when the unsplit string is a lexicon word.
+const PENALTY_SPLIT_KNOWN_WORD: f32 = -4.0;
+/// Extra for taking a letter for a spacebar clip, per key height that it lies above the row's lower edge.
+const PENALTY_CLIP_ABOVE_EDGE: f32 = -4.0;
+/// A missed space on top of missed keys is less likely than either alone.
+const SPLIT_SLIP_FACTOR: f32 = 1.5;
 const RETROACTIVE_MARGIN: f32 = 3.10;
+
+/// Prior (log-prob) that a string outside the lexicon was typed on purpose, by its number of letters,
+/// given taps that leave no doubt about the keys. Short strings are mostly abbreviations and names,
+/// and nearly every one of them is a cheap edit away from some very common word. Fitted on clean taps
+/// so that unknown words and misspellings of known ones are misjudged equally often.
+const LITERAL_LP: [f32; 11] =
+    [-20.5, -6.9, -9.7, -10.4, -13.9, -15.3, -16.6, -17.5, -18.2, -18.6, -18.6];
+const LITERAL_LP_LONG: f32 = -19.8;
+/// Unknown strings are never trusted less than this.
+const LITERAL_LP_FLOOR: f32 = -20.5;
+/// How much of the prior one nat of doubt about the keys takes away.
+const LITERAL_DOUBT_WEIGHT: f32 = 3.0;
+/// Derived forms of rare stems can be this improbable. Many rare stems are misspellings themselves.
+const MORPH_LP_FLOOR: f32 = -16.5;
+/// Language model correction for `on it's`, `of we're`.
+const CLAUSE_AFTER_PREPOSITION: f32 = -2.0;
+/// `SpatialModel::key_log_prob` is flattened by this power; the odds of having hit the wrong key are not.
+const EVIDENCE_TEMPERATURE: f32 = 2.56;
 
 /// One active hypothesis inside the incremental per-tap beam.
 #[derive(Debug, Clone)]
@@ -60,6 +93,8 @@ pub struct LatticeSlot {
 #[derive(Debug, Clone)]
 pub struct WordDecoder {
     taps: Vec<TapPoint>,
+    /// Per tap: log-probability that the key it hit is the one it aimed for.
+    key_certainty: Vec<f32>,
     /// Letter-index positions where user explicitly typed `'` mid-word (e.g., `don't` -> `[3]`).
     apostrophe_positions: Vec<usize>,
     beam: Vec<BeamState>,
@@ -84,6 +119,7 @@ impl WordDecoder {
     pub fn new() -> Self {
         Self {
             taps: Vec::with_capacity(24),
+            key_certainty: Vec::with_capacity(24),
             apostrophe_positions: Vec::with_capacity(2),
             beam: vec![BeamState {
                 node: 0,
@@ -109,6 +145,7 @@ impl WordDecoder {
 
     pub fn clear_current_word(&mut self) {
         self.taps.clear();
+        self.key_certainty.clear();
         self.apostrophe_positions.clear();
         self.beam.clear();
         self.beam.push(BeamState {
@@ -125,6 +162,20 @@ impl WordDecoder {
         self.clear_current_word();
         self.sentence_words.clear();
         self.sentence_boundary = true;
+    }
+
+    /// `(previous word, the one before it)` within the current sentence, ignoring its last `skip` words.
+    pub fn preceding_words(&self, skip: usize) -> (Option<String>, Option<String>) {
+        if self.sentence_boundary {
+            return (None, None);
+        }
+        if self.sentence_words.is_empty() {
+            // Only after deleting back across a sentence end.
+            let mut slots = self.lattice.iter().rev().skip(skip).map(|s| s.committed.clone());
+            return (slots.next(), slots.next());
+        }
+        let mut words = self.sentence_words.iter().rev().skip(skip).cloned();
+        (words.next(), words.next())
     }
 
     /// Record an explicit mid-word apostrophe (e.g. `don` + `'` + `t` -> `don't`).
@@ -257,6 +308,13 @@ impl WordDecoder {
         }
         ranked_keys.sort_by(|a, b| b.1.total_cmp(&a.1));
         let nearest_k = ranked_keys[0].0;
+        let others: f32 = ranked_keys[1..]
+            .iter()
+            .map(|&(_, lp)| ((lp - ranked_keys[0].1) * EVIDENCE_TEMPERATURE).exp())
+            .sum();
+        let certainty = -others.ln_1p();
+        self.key_certainty.push(certainty);
+        let swap_penalty = PENALTY_TRANSPOSITION + SWAP_CLEAN_BONUS * (12.0 * certainty).exp();
 
         // Top 8 spatially plausible keys + cognitive/phonetic + personal learned confusions of nearest key.
         // Tuple: `(key_idx, log_prob, is_pure_cognitive_sub)`.
@@ -396,7 +454,7 @@ impl WordDecoder {
                             node: skipped_node,
                             spatial_score: st.spatial_score
                                 + key_lp[nearest_k]
-                                + PENALTY_TRANSPOSITION,
+                                + swap_penalty,
                             f_score: 0.0,
                             edits: st.edits + 1,
                             cog_subs: st.cog_subs,
@@ -436,7 +494,12 @@ impl WordDecoder {
             return String::new();
         }
         let raw = self.raw_literal(spatial);
-        let mut best: Option<(&str, f32)> = None;
+        let known = lexicon.everyday_of_len(self.taps.len()).iter().find(|e| e.alpha == raw);
+        let (literal, literal_lp) = match known {
+            Some(e) => (e.word, e.lp),
+            None => (raw.as_str(), self.literal_log_prob()),
+        };
+        let mut best = Some((literal, W_LM * literal_lp));
         for st in self.beam.iter().take(24) {
             if st.pending_transpose.is_some() {
                 continue;
@@ -453,19 +516,26 @@ impl WordDecoder {
         best.map(|b| b.0.to_string()).unwrap_or(raw)
     }
 
+    /// How likely the keys, taken at face value, are a word the lexicon does not know rather than a
+    /// slip or a misspelling.
+    fn literal_log_prob(&self) -> f32 {
+        let clean = LITERAL_LP.get(self.taps.len()).copied().unwrap_or(LITERAL_LP_LONG);
+        let certainty: f32 = self.key_certainty.iter().sum();
+        (clean + LITERAL_DOUBT_WEIGHT * certainty).max(LITERAL_LP_FLOOR)
+    }
+
     /// Commit the current word using full Bayesian fusion, word-splitting, accidental-space merging,
     /// and 3-word Viterbi retroactive lookahead correction!
     #[allow(clippy::too_many_arguments)]
     pub fn commit_word(
         &mut self,
-        spatial: &mut SpatialModel,
+        spatial: &SpatialModel,
         lexicon: &Lexicon,
         lm: &mut HybridLanguageModel,
-        brain: &mut PersonalBrain,
+        brain: &PersonalBrain,
         app: AppCategory,
         auto_cap: bool,
         force_upper: bool,
-        incognito: bool,
         now_ms: u64,
     ) -> CommitAction {
         let taps = self.taps.clone();
@@ -509,16 +579,7 @@ impl WordDecoder {
             };
         }
 
-        let prev1 = if self.sentence_boundary {
-            None
-        } else {
-            self.lattice.last().map(|s| s.committed.clone())
-        };
-        let prev2 = if self.sentence_boundary || self.lattice.len() < 2 {
-            None
-        } else {
-            Some(self.lattice[self.lattice.len() - 2].committed.clone())
-        };
+        let (prev1, prev2) = self.preceding_words(0);
         let context_words: Vec<String> = if self.sentence_boundary {
             Vec::new()
         } else if !self.sentence_words.is_empty() {
@@ -605,13 +666,29 @@ impl WordDecoder {
             }
         }
 
-        // 3. Inject personal learned words (Swipe Up words + close matches to them).
+        // 3. Inject personal learned words (Swipe Up words + close matches to them). Names and jargon are
+        //    not in the trie, so the beam cannot find them; their taps are scored here instead.
         for (lk, lw) in &brain.learned_words {
             let dist = quick_edit_dist(&raw_alpha, lk);
-            if dist == 0 {
-                insert_best(&mut pool, lw.canonical.clone(), 0.25, -4.0, false, true);
+            let (sp, lp) = if dist == 0 {
+                (0.25, -4.0)
+            } else if lk.len() == taps.len() {
+                (score_word_spatial(&taps, lk, spatial), TAUGHT_WORD_LP)
             } else if dist == 1 && lk.len() >= 3 {
-                insert_best(&mut pool, lw.canonical.clone(), -2.1, -5.0, false, true);
+                (-2.1, TAUGHT_WORD_LP)
+            } else {
+                continue;
+            };
+            if sp > -3.0 * taps.len() as f32 {
+                insert_best(&mut pool, lw.canonical.clone(), sp, lp, false, true);
+            }
+        }
+
+        // Everyday words that the asset file lacks or underrates.
+        for e in lexicon.everyday_of_len(taps.len()) {
+            let sp = score_word_spatial(&taps, &e.alpha, spatial);
+            if sp > -2.5 * taps.len() as f32 {
+                insert_best(&mut pool, e.word.to_string(), sp, e.lp, false, false);
             }
         }
 
@@ -640,6 +717,7 @@ impl WordDecoder {
             && pool.keys().any(|k| same_alpha_ignoring_apos(k, &raw_alpha));
         let morph_lp = if !in_pool_direct && !in_pool_contraction && !has_explicit_apos {
             morphological_log_prob(&raw_alpha, lexicon, brain)
+                .or_else(|| expressive_log_prob(&raw_alpha, lexicon))
         } else {
             None
         };
@@ -647,9 +725,11 @@ impl WordDecoder {
             insert_best(&mut pool, raw_literal.clone(), raw_spatial, mlp, false, false);
         }
 
-        let raw_is_known = in_pool_direct || in_pool_contraction || morph_lp.is_some();
+        let is_run_on = in_pool_direct && !has_explicit_apos && is_run_on(&raw_alpha, lexicon, lm);
+        let raw_is_known = (in_pool_direct && !is_run_on) || in_pool_contraction || morph_lp.is_some();
         if !raw_is_known {
-            insert_best(&mut pool, raw_literal.clone(), raw_spatial, -20.5, false, false);
+            let lp = if has_explicit_apos { LITERAL_LP_FLOOR } else { self.literal_log_prob() };
+            insert_best(&mut pool, raw_literal.clone(), raw_spatial, lp, false, false);
         }
 
         // Spatial-certainty cleanliness in [0.0, 1.0]: 1.0 when every tap landed cleanly near key center,
@@ -669,11 +749,18 @@ impl WordDecoder {
                 prev1.as_deref(),
             );
             for (split_str, sp_score, lm_unigram_equiv) in split_cands {
+                // `login`, `everyday`: one known word, typed as one word.
+                let sp_score = if in_pool_direct && !is_run_on {
+                    sp_score + PENALTY_SPLIT_KNOWN_WORD * tap_cleanliness
+                } else {
+                    sp_score
+                };
                 insert_best(&mut pool, split_str, sp_score, lm_unigram_equiv, true, false);
             }
         }
 
         // 6. Score all pooled candidates with Tier-1 LM + Personal Brain.
+        let usage_ctx = brain.usage_context(prev1.as_deref(), prev2.as_deref(), app, now_ms);
         let mut candidates: Vec<Candidate> = pool
             .into_iter()
             .map(|(word, (sp, uni_lp, is_split, is_learned))| {
@@ -686,20 +773,30 @@ impl WordDecoder {
                     word
                 };
 
-                let lm_fast = if is_split {
-                    uni_lp
+                // `uni_lp` of a split already covers both words in context.
+                let (lm_fast, usage) = if is_split {
+                    (uni_lp, 0.0)
                 } else {
-                    lm.score_fast(prev2.as_deref(), prev1.as_deref(), &display_word, uni_lp)
+                    let context_bonus =
+                        lm.score_fast(prev2.as_deref(), prev1.as_deref(), &display_word, 0.0);
+                    // A literally typed taught word enters the pool with a raised prior; usage is
+                    // measured against the ordinary one.
+                    let base_lp = if is_learned {
+                        lexicon
+                            .lookup_alpha(&alpha_key(&display_word))
+                            .map_or(TAUGHT_WORD_LP, |found| found.2.max(TAUGHT_WORD_LP))
+                    } else {
+                        uni_lp
+                    };
+                    let usage =
+                        brain.usage_log_ratio(&usage_ctx, &display_word, base_lp, context_bonus);
+                    let misplaced = clause_after_preposition(prev2.as_deref(), prev1.as_deref(), &display_word);
+                    (uni_lp + context_bonus + if misplaced { CLAUSE_AFTER_PREPOSITION } else { 0.0 }, usage)
                 };
-
-                let pers = brain.score_candidate(
-                    &display_word,
-                    &raw_literal,
-                    prev1.as_deref(),
-                    prev2.as_deref(),
-                    app,
-                    now_ms,
-                );
+                // The usage ratio corrects the language model, so it is weighted like the language model.
+                let pers = W_LM * usage
+                    + W_PERSONAL
+                        * brain.explicit_score(&display_word, &raw_literal, prev1.as_deref());
 
                 // Deliberate Tap-Certainty Protection:
                 // - Never protects OOV typos (`raw_is_known == false`).
@@ -723,7 +820,7 @@ impl WordDecoder {
                     0.0
                 };
 
-                let total = W_SPATIAL * sp + W_LM * lm_fast + W_PERSONAL * pers + exact_bonus;
+                let total = W_SPATIAL * sp + W_LM * lm_fast + pers + exact_bonus;
                 Candidate {
                     word: display_word,
                     score: total,
@@ -763,11 +860,12 @@ impl WordDecoder {
         candidates.truncate(6);
 
         // 7b. Entropy-Gated Abstention ("First, Do No Harm"):
-        // If `raw_literal` is a valid known/morphological English word tapped cleanly AND the top
+        // If `raw_literal` is a valid known English word tapped cleanly AND the top
         // candidate wants to replace it with a DIFFERENT-letter word (not just apostrophe/casing
         // restoration like `dont`->`don't` or `its`->`it's`) with high posterior uncertainty or thin
         // margin, abstain and preserve the user's exact word (keeping the alt at #2 for Swipe Down)!
-        if raw_is_known && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
+        // Derived forms do not get this: `adressed` is a regular form of a misspelling.
+        if raw_is_known && morph_lp.is_none() && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
             let top_changes_letters = !candidates[0].word.eq_ignore_ascii_case(&raw_literal)
                 && !same_alpha_ignoring_apos(&candidates[0].word, &raw_alpha);
             if top_changes_letters {
@@ -1071,12 +1169,6 @@ impl WordDecoder {
             }
         }
 
-        // 11. Online adaptation of spatial Gaussians & decoupled 2-thumb Kalman grip drift!
-        // Skipped completely in password/incognito fields so sensitive taps never persist.
-        if !incognito && !merged_prev_word && !winner.contains(' ') {
-            spatial.adapt_accepted_word(&taps, &winner);
-        }
-
         let was_autocorrected = !winner.eq_ignore_ascii_case(&raw_literal) || merged_prev_word;
         let emoji_hint = lexicon.emoji_hint(&winner).map(|s| s.to_string());
         let slot_raw = if merged_prev_word {
@@ -1155,6 +1247,21 @@ fn generate_split_candidates(
         top_keys_per_tap.push([keys[0], keys[1], keys[2], keys[3]]);
     }
 
+    let unattested = |w1: &str, w2: &str| {
+        if lm.ngram.context_bonus(None, Some(w1), w2) > 0.0 {
+            0.0
+        } else if splits_off_affix(w1, w2) {
+            PENALTY_SPLIT_UNATTESTED + PENALTY_SPLIT_AFFIX
+        } else {
+            PENALTY_SPLIT_UNATTESTED
+        }
+    };
+    let row = spatial.layout[1];
+    let clip_penalty = |t: TapPoint| {
+        let above = 0.5 - (t.y - spatial.drift_for_key(1).1 - row.y) / row.h;
+        PENALTY_SPLIT_BOTTOM_ROW_CLIP + PENALTY_CLIP_ABOVE_EDGE * above.clamp(0.0, 1.0)
+    };
+
     for split_i in 1..n {
         // Mode A: Pure omitted space between `taps[..split_i]` and `taps[split_i..]`.
         // Allow 1-char right half only when it's 'a' or 'I' (`havea` -> `have a`).
@@ -1163,14 +1270,15 @@ fn generate_split_candidates(
                 fast_best_subword(&top_keys_per_tap[..split_i], lexicon),
                 fast_best_subword(&top_keys_per_tap[split_i..], lexicon),
             ) {
-                if n - split_i == 1 && !matches!(w2.as_str(), "a" | "I") {
+                // `u` and `r` are words too, but not evidence of a missed space.
+                if [&w1, &w2].iter().any(|w| w.len() == 1 && !matches!(w.as_str(), "a" | "I")) {
                     continue;
                 }
                 let lm_pair = lm.score_fast(prev2, prev1, &w1, lp1)
                     + lm.score_fast(prev1, Some(&w1), &w2, lp2);
                 results.push((
                     format!("{w1} {w2}"),
-                    s1 + s2 + PENALTY_SPLIT_OMITTED_SPACE,
+                    SPLIT_SLIP_FACTOR * (s1 + s2) + PENALTY_SPLIT_OMITTED_SPACE + unattested(&w1, &w2),
                     lm_pair * 0.65,
                 ));
             }
@@ -1186,7 +1294,7 @@ fn generate_split_candidates(
                     + lm.score_fast(prev1, Some(&w1), &w2, lp2);
                 results.push((
                     format!("{w1} {w2}"),
-                    s1 + s2 + PENALTY_SPLIT_BOTTOM_ROW_CLIP,
+                    SPLIT_SLIP_FACTOR * (s1 + s2) + clip_penalty(taps[split_i]) + unattested(&w1, &w2),
                     lm_pair * 0.68,
                 ));
             }
@@ -1307,6 +1415,100 @@ fn same_alpha_ignoring_apos(word: &str, raw_alpha_lower: &str) -> bool {
     it.next().is_none()
 }
 
+/// Prior of `sooo`, `yesss`, `aaaa`, `hahaahah` and the like, which people type on purpose. A letter
+/// that is double anyway has to be repeated once more than others (`alll` is a key that bounced).
+fn expressive_log_prob(alpha: &str, lexicon: &Lexicon) -> Option<f32> {
+    let b = alpha.as_bytes();
+    let drawn_out = b.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]);
+    if !drawn_out {
+        let made_of = |a: u8, z: u8| b.iter().all(|&c| c == a || c == z) && b.contains(&a) && b.contains(&z);
+        let laugh = b.len() >= 4 && [b'a', b'e', b'i'].iter().any(|&v| made_of(b'h', v));
+        return laugh.then_some(-10.5);
+    }
+    if b.iter().all(|&c| c == b[0]) {
+        return Some(-11.0);
+    }
+    let as_bounce = |i: usize| format!("{}{}", &alpha[..i], &alpha[i + 1..]);
+    if let Some(i) = (0..b.len() - 2).find(|&i| b[i] == b[i + 1] && b[i] == b[i + 2]) {
+        let run = b[i..].iter().take_while(|&&c| c == b[i]).count();
+        let doubled = lexicon.lookup_alpha(&as_bounce(i)).map(|found| found.2);
+        let single = lexicon.lookup_alpha(&format!("{}{}", &alpha[..i], &alpha[i + 2..])).map(|found| found.2);
+        if run == 3 && doubled > single {
+            return None;
+        }
+    }
+    // Every way to bring the drawn-out letters back to one or two; words have few of them.
+    let mut bases = vec![String::with_capacity(b.len())];
+    let mut i = 0;
+    while i < b.len() {
+        let run = b[i..].iter().take_while(|&&c| c == b[i]).count();
+        let c = b[i] as char;
+        if run >= 4 && bases.len() < 8 {
+            let doubled: Vec<String> = bases.iter().map(|s| format!("{s}{c}{c}")).collect();
+            bases.iter_mut().for_each(|s| s.push(c));
+            bases.extend(doubled);
+        } else {
+            let keep = if run >= 3 { 1 } else { run };
+            bases.iter_mut().for_each(|s| s.extend(std::iter::repeat_n(c, keep)));
+        }
+        i += run;
+    }
+    bases
+        .iter()
+        .filter_map(|s| lexicon.lookup_alpha(s))
+        .map(|(_, _, lp)| (lp - 3.0).clamp(-14.0, -8.5))
+        .max_by(f32::total_cmp)
+}
+
+/// The subtitles behind the lexicon contain missed spaces, so `inthe` and `doyou` are in it. They are
+/// recognised by being no more frequent than now and then forgetting the space of that pair explains.
+/// Real compounds (`login`, `overall`) are much more frequent than that.
+fn is_run_on(alpha: &str, lexicon: &Lexicon, lm: &HybridLanguageModel) -> bool {
+    const MISSED_SPACE_LP: f32 = -5.5;
+    let Some((_, _, word_lp)) = lexicon.lookup_alpha(alpha) else {
+        return false;
+    };
+    (1..alpha.len()).any(|i| {
+        let (Some((_, w1, lp1)), Some((_, w2, lp2))) =
+            (lexicon.lookup_alpha(&alpha[..i]), lexicon.lookup_alpha(&alpha[i..]))
+        else {
+            return false;
+        };
+        let bonus = lm.ngram.context_bonus(None, Some(w1), w2);
+        bonus > 0.0 && word_lp < lp1 + lp2 + bonus + MISSED_SPACE_LP
+    })
+}
+
+/// True if one half of a split is a common prefix or suffix, so that the two halves are more likely
+/// one unlisted word (`de motivated`, `governor ship`) than two.
+fn splits_off_affix(w1: &str, w2: &str) -> bool {
+    matches!(
+        w1,
+        "de" | "re" | "un" | "co" | "ex" | "mc" | "bi" | "non" | "pre" | "pro" | "mis" | "dis" | "sub" | "tri"
+            | "anti" | "auto" | "semi" | "mini" | "mega" | "ultra" | "multi" | "inter" | "trans" | "hyper"
+    ) || matches!(
+        w2,
+        "al" | "an" | "ed" | "en" | "er" | "es" | "ic" | "ly" | "ie" | "ism" | "ist" | "ion" | "ing" | "ish"
+            | "ize" | "age" | "ship" | "able" | "less" | "ness" | "ment" | "hood" | "ally" | "ation"
+    )
+}
+
+/// `it's`, `we'll`, `I'm` start a clause, so they do not follow a preposition (`on its`, `of its`)
+/// unless that belongs to the verb before it (`come on it's late`).
+fn clause_after_preposition(prev2: Option<&str>, prev1: Option<&str>, cand: &str) -> bool {
+    let is = |w: Option<&str>, list: &[&str]| w.is_some_and(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)));
+    let pronoun = cand.split_once('\'').map(|(p, _)| p);
+    is(pronoun, &["i", "you", "he", "she", "it", "we", "they"])
+        && is(
+            prev1,
+            &[
+                "of", "on", "in", "at", "by", "with", "from", "into", "onto", "to", "under", "through",
+                "against", "between", "without", "within", "behind", "around", "across",
+            ],
+        )
+        && !is(prev2, &["come", "hold", "hang", "go", "going", "carry", "keep", "move", "log", "back"])
+}
+
 fn is_ascii_vowel(b: u8) -> bool {
     matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
 }
@@ -1385,7 +1587,7 @@ fn lookup_suffix_stem_lp(w: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> O
             if !short_cvc || lexicon.lookup_alpha(base).is_none() {
                 let with_e = format!("{base}e");
                 if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
-                    if lp > -12.5 {
+                    if lp > -15.0 {
                         return Some(lp);
                     }
                 }
@@ -1413,7 +1615,7 @@ fn lookup_suffix_stem_lp(w: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> O
             if !short_cvc || lexicon.lookup_alpha(base).is_none() {
                 let with_e = format!("{base}e");
                 if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
-                    if lp > -12.5 {
+                    if lp > -15.0 {
                         return Some(lp);
                     }
                 }
@@ -1462,7 +1664,7 @@ fn lookup_suffix_stem_lp(w: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> O
                 if !short_cvc || lexicon.lookup_alpha(base).is_none() {
                     let with_e = format!("{base}e");
                     if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
-                        if lp > -12.5 {
+                        if lp > -15.0 {
                             return Some(lp);
                         }
                     }
@@ -1510,7 +1712,24 @@ pub fn morphological_log_prob(word: &str, lexicon: &Lexicon, brain: &PersonalBra
         return None;
     }
     if let Some(stem_lp) = lookup_suffix_stem_lp(&lower, lexicon, brain) {
-        return Some((stem_lp - 2.2).clamp(-13.8, -9.5));
+        return Some((stem_lp - 2.2).clamp(MORPH_LP_FLOOR, -9.5));
+    }
+
+    // The lexicon is American; `organisation`, `colourful`, `analysed` are not mistakes.
+    for (british, american) in [("is", "iz"), ("our", "or"), ("ys", "yz")] {
+        for (at, _) in lower.match_indices(british) {
+            let end = at + british.len();
+            let known_spot = match british {
+                "our" => true,
+                _ => ["e", "i", "a"].iter().any(|v| lower[end..].starts_with(v)),
+            };
+            if at >= 3 && known_spot {
+                let us = format!("{}{american}{}", &lower[..at], &lower[end..]);
+                if let Some((_, _, lp)) = lexicon.lookup_alpha(&us) {
+                    return Some((lp - 1.0).clamp(-14.0, -9.0));
+                }
+            }
+        }
     }
 
     const PREFIXES: &[&str] = &[
@@ -1523,10 +1742,10 @@ pub fn morphological_log_prob(word: &str, lexicon: &Lexicon, brain: &PersonalBra
                 continue;
             }
             if let Some(lp) = lookup_stem_lp(rest, lexicon, brain, 4) {
-                return Some((lp - 2.3).clamp(-13.8, -9.5));
+                return Some((lp - 2.3).clamp(MORPH_LP_FLOOR, -9.5));
             }
             if let Some(lp) = lookup_suffix_stem_lp(rest, lexicon, brain) {
-                return Some((lp - 2.5).clamp(-13.8, -9.8));
+                return Some((lp - 2.5).clamp(MORPH_LP_FLOOR, -9.8));
             }
         }
     }

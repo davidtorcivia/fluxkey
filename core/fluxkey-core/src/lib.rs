@@ -282,10 +282,8 @@ mod tests {
         assert_eq!(loaded.lookup_alpha("period").unwrap().1, "period");
     }
 
-    #[test]
-    fn gguf_v3_minimal_llama_kv_cache_smoke_test() {
-        // Construct a tiny valid 1-layer, d=4, vocab=4 F32 GGUF v3 model in memory
-        // to prove our pure-Rust GGUF parser + RoPE + GQA + KV-cache forward pass works.
+    /// A tiny valid 1-layer, d=4, vocab=4 F32 GGUF v3 model.
+    pub(crate) fn tiny_gguf() -> Vec<u8> {
         let mut buf: Vec<u8> = Vec::new();
         buf.extend_from_slice(b"GGUF");
         buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
@@ -355,8 +353,13 @@ mod tests {
             let v = if i % 5 == 0 { 0.5_f32 } else { 0.05_f32 };
             buf.extend_from_slice(&v.to_le_bytes());
         }
+        buf
+    }
 
-        let mut model = GgufTransformerLm::from_bytes(buf).expect("parse minimal GGUF");
+    #[test]
+    fn gguf_v3_minimal_llama_kv_cache_smoke_test() {
+        // Proves our pure-Rust GGUF parser + RoPE + GQA + KV-cache forward pass works.
+        let mut model = GgufTransformerLm::from_bytes(tiny_gguf()).expect("parse minimal GGUF");
         let scores = model.score_candidates("hello", &["world".into(), "hello".into()]);
         assert_eq!(scores.len(), 2);
         assert!(scores[0].is_finite() && scores[1].is_finite());
@@ -528,8 +531,8 @@ mod tests {
 
         // 4. Detached neural prewarm handle works off the main engine lock!
         engine.set_context_words(&["on".into(), "my".into()]);
-        let (ctx, neural_arc) = engine.prewarm_snapshot();
-        let pred = lm::HybridLanguageModel::prewarm_and_predict_detached(&neural_arc, &ctx, true);
+        let (ctx, neural_arc, loaded) = engine.prewarm_snapshot();
+        let pred = lm::HybridLanguageModel::prewarm_and_predict_detached(&neural_arc, &loaded, &ctx, true);
         assert_eq!(pred.as_ref().map(|x| x.0.as_str()), Some("way"));
     }
 
@@ -724,7 +727,7 @@ mod tests {
             "adjacent transpositions (teh->the) must NOT pollute char_confusions!"
         );
         let blob = engine.save_brain_bytes();
-        assert_eq!(&blob[0..4], b"FLB4");
+        assert_eq!(&blob[0..4], b"FLB6");
         let mut engine2 = FluxKeyEngine::new();
         engine2.load_brain_bytes(&blob).expect("load FLB4");
         assert!(engine2.brain.personal_sub_log_prob(z_idx, w_idx).is_some());
@@ -815,6 +818,912 @@ mod tests {
             assert_eq!(&mapped[..], &payload[17..17_017]);
             drop(mapped);
             let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+/// Hostile input, crash recovery and persistence guarantees.
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    use crate::brain::crc32;
+    use crate::gguf_lm::GgufTransformerLm;
+    use crate::lexicon::Lexicon;
+    use crate::lm::{HybridLanguageModel, NgramLm};
+    use crate::spatial::default_qwerty_layout;
+    use crate::tests::tiny_gguf;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::Ordering;
+
+    /// SplitMix64, so every run replays the same cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[self.below(items.len())]
+        }
+        fn unit(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// Flip bits, overwrite 32-bit fields with extreme values, and sometimes truncate.
+    fn corrupt(rng: &mut Rng, good: &[u8]) -> Vec<u8> {
+        let mut bad = good.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(bad.len());
+            if rng.below(3) == 0 {
+                let v = rng.pick(&[u32::MAX, 0x7FFF_FFFF, 0x7F80_0000, 0x7FC0_0000, 0x0100_0000, 0]);
+                for (b, v) in bad[at..].iter_mut().zip(v.to_le_bytes()) {
+                    *b = v;
+                }
+            } else {
+                bad[at] ^= 1 << rng.below(8);
+            }
+        }
+        if rng.below(4) == 0 {
+            bad.truncate(rng.below(bad.len()));
+        }
+        bad
+    }
+
+    fn type_word(engine: &mut FluxKeyEngine, word: &str) {
+        let layout = default_qwerty_layout();
+        for (i, b) in word.bytes().enumerate() {
+            let g = layout[(b - b'a') as usize];
+            engine.push_tap(TapPoint::simple(g.x + 0.01, g.y, (i as u64 + 1) * 70));
+        }
+    }
+
+    /// An engine with something in every section of the brain file.
+    fn trained_engine() -> FluxKeyEngine {
+        let mut e = FluxKeyEngine::new();
+        for (i, w) in ["the", "world", "is", "good", "the", "world"].iter().enumerate() {
+            type_word(&mut e, w);
+            e.commit_word(false, false, 1000 * (i as u64 + 1));
+        }
+        e.flush_pending_observation();
+        e.learn_word_explicit("McFluxy");
+        e.brain.record_anti_correction("qork", "work", Some("the"));
+        e.set_snippet("omw", "on my way \u{1F697}");
+        for _ in 0..4 {
+            e.brain.observe_accepted_correction("zork", "work");
+        }
+        e
+    }
+
+    /// Everything a brain load may change, in a comparable order-independent form.
+    fn state(e: &FluxKeyEngine) -> String {
+        format!("{} {:?}", state_without_spread(e), e.spatial.gaussians.iter().flatten().map(|g| {
+            format!("{:.6} {:.6} {:.6}", g.var_x, g.var_y, g.cov_xy)
+        }).collect::<Vec<_>>())
+    }
+
+    /// `state` minus the key variances, which files older than `FLB6` stored on a different scale.
+    fn state_without_spread(e: &FluxKeyEngine) -> String {
+        fn sorted<T: std::fmt::Debug>(items: impl Iterator<Item = T>) -> Vec<String> {
+            let mut v: Vec<String> = items.map(|i| format!("{i:?}")).collect();
+            v.sort();
+            v
+        }
+        let b = &e.brain;
+        let sections = [
+            sorted(b.learned_words.iter()),
+            sorted(b.bigrams.iter()),
+            sorted(b.trigrams.iter()),
+            sorted(b.anti_corrections.iter()),
+            sorted(b.app_word_counts.iter().enumerate().flat_map(|(c, m)| m.iter().map(move |kv| (c, kv)))),
+            sorted(b.snippets.iter()),
+            sorted(b.char_confusions.iter()),
+        ];
+        let mut stats = b.stats.clone();
+        stats.last_commit_ms = 0; // session-only, not stored
+        // Stored means are offsets from the key centre, so a reload may differ in the last bit.
+        let g: Vec<String> = e.spatial.gaussians.iter().flatten().map(|g| {
+            format!("{:.5} {:.5} {}", g.mean_x, g.mean_y, g.samples)
+        }).collect();
+        format!("{sections:?} {stats:?} {g:?}")
+    }
+
+    fn assert_spatial_is_finite(e: &FluxKeyEngine) {
+        for g in e.spatial.gaussians.iter().flatten() {
+            assert!([g.mean_x, g.mean_y, g.var_x, g.var_y, g.cov_xy].iter().all(|v| v.is_finite()), "{g:?}");
+        }
+    }
+
+    fn as_flb4(flb6: &[u8]) -> Vec<u8> {
+        let mut v = flb6[..flb6.len() - 4].to_vec();
+        v[..4].copy_from_slice(b"FLB4");
+        v
+    }
+
+    fn resign(flb6: &mut [u8]) {
+        let end = flb6.len() - 4;
+        let crc = crc32(&flb6[..end]);
+        flb6[end..].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn brain_roundtrips_and_older_formats_still_load() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926); // published CRC-32 check value
+
+        let mut e = trained_engine();
+        assert!(!e.brain.trigrams.is_empty() && e.brain.stats.total_words == 6);
+        let want = state(&e);
+        let flb6 = e.save_brain_bytes();
+        assert_eq!(&flb6[..4], b"FLB6");
+        let load = |bytes: &[u8]| {
+            let mut fresh = FluxKeyEngine::new();
+            fresh.load_brain_bytes(bytes).map(|()| fresh)
+        };
+        assert_eq!(state(&load(&flb6).unwrap()), want);
+
+        let flb4 = as_flb4(&flb6);
+        let e4 = load(&flb4).unwrap();
+        assert_eq!(state_without_spread(&e4), state_without_spread(&e));
+        let untouched = FluxKeyEngine::new();
+        // FLB5 differs from FLB6 only in what the spreads mean.
+        let mut flb5 = flb6.clone();
+        flb5[..4].copy_from_slice(b"FLB5");
+        assert!(load(&flb5).is_err(), "the checksum covers the version");
+        resign(&mut flb5);
+        let e5 = load(&flb5).unwrap();
+        assert_eq!(state_without_spread(&e5), state_without_spread(&e));
+        assert_ne!(state(&e5), want);
+        for old in [&e4, &e5] {
+            for (g, prior) in old.spatial.gaussians.iter().flatten().zip(untouched.spatial.gaussians.iter().flatten()) {
+                assert_eq!((g.var_x, g.var_y, g.cov_xy), (prior.var_x, prior.var_y, prior.cov_xy));
+            }
+        }
+
+        // FLB3 lacks the confusion table, FLB2 also lacks stats, FLB1 also stores absolute means.
+        let mut flb3 = flb4[..flb4.len() - 2 - 4 * e.brain.char_confusions.len()].to_vec();
+        flb3[..4].copy_from_slice(b"FLB3");
+        let e3 = load(&flb3).unwrap();
+        assert!(e3.brain.char_confusions.is_empty());
+        assert_eq!(e3.brain.stats.total_words, 6);
+
+        let mut flb2 = flb3[..flb3.len() - 40].to_vec();
+        flb2[..4].copy_from_slice(b"FLB2");
+        let e2 = load(&flb2).unwrap();
+        assert_eq!(e2.brain.stats.total_words, 0);
+        assert_eq!(e2.brain.snippets, e.brain.snippets);
+
+        let mut flb1 = flb2.clone();
+        flb1[..4].copy_from_slice(b"FLB1");
+        let layout = default_qwerty_layout();
+        for (i, g) in flb1[4..4 + 104 * 24].chunks_exact_mut(24).enumerate() {
+            for (at, base) in [(0, layout[i % 26].x), (4, layout[i % 26].y)] {
+                let off = f32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+                g[at..at + 4].copy_from_slice(&(off + base).to_le_bytes());
+            }
+        }
+        assert_eq!(state(&load(&flb1).unwrap()), state(&e2));
+    }
+
+    #[test]
+    fn rejected_brain_files_change_nothing() {
+        let flb6 = trained_engine().save_brain_bytes();
+        let flb4 = as_flb4(&flb6);
+
+        let mut live = FluxKeyEngine::new();
+        live.learn_word_explicit("Keepme");
+        type_word(&mut live, "hello");
+        live.commit_word(false, false, 500);
+        let before = state(&live);
+
+        for file in [&flb6, &flb4] {
+            for len in 0..file.len() {
+                assert!(live.load_brain_bytes(&file[..len]).is_err(), "accepted {len} of {} bytes", file.len());
+            }
+        }
+        // Any single flipped bit is caught, including in the version digit, where it would otherwise
+        // turn the file into an unchecksummed older format.
+        let mut rng = Rng(1);
+        let header_bits = 0..32;
+        let random_bits: Vec<usize> = (0..1500).map(|_| rng.below(flb6.len() * 8)).collect();
+        for bit in header_bits.chain(random_bits) {
+            let mut bad = flb6.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(live.load_brain_bytes(&bad).is_err(), "accepted flipped bit {bit}");
+        }
+        assert_eq!(state(&live), before);
+    }
+
+    #[test]
+    fn corrupt_brain_contents_never_panic_or_leak_into_a_live_engine() {
+        let flb6 = trained_engine().save_brain_bytes();
+        let flb4 = as_flb4(&flb6);
+        let mut rng = Rng(2);
+        let mut live = FluxKeyEngine::new();
+        let mut before = state(&live);
+        let (mut accepted, mut rejected) = (0, 0);
+        for round in 0..600 {
+            // With a recomputed checksum the damage reaches the section parser.
+            let bad = if round % 2 == 0 {
+                corrupt(&mut rng, &flb4)
+            } else {
+                let mut b = corrupt(&mut rng, &flb6);
+                if b.len() >= 8 {
+                    b[..4].copy_from_slice(b"FLB6");
+                    resign(&mut b);
+                }
+                b
+            };
+            if live.load_brain_bytes(&bad).is_err() {
+                rejected += 1;
+                continue;
+            }
+            accepted += 1;
+            assert_spatial_is_finite(&live);
+            if accepted % 10 == 0 {
+                type_word(&mut live, "wrold");
+                assert!(!live.commit_word(false, false, 1000).committed.is_empty());
+                live.reset_sentence();
+                let saved = live.save_brain_bytes();
+                FluxKeyEngine::new().load_brain_bytes(&saved).expect("re-saved brain must load");
+            }
+            before = state(&live);
+        }
+        assert_eq!(state(&live), before);
+        assert!(accepted > 50 && rejected > 50, "accepted {accepted}, rejected {rejected}");
+    }
+
+    #[test]
+    fn oversize_strings_do_not_make_the_saved_brain_unreadable() {
+        let mut e = trained_engine();
+        e.set_snippet("huge", &"x".repeat(70_000));
+        let blob = e.save_brain_bytes();
+        let mut fresh = FluxKeyEngine::new();
+        fresh.load_brain_bytes(&blob).unwrap();
+        assert!(fresh.expand_snippet_trigger("huge").is_none());
+        assert!(fresh.expand_snippet_trigger("omw").is_some());
+        assert!(fresh.brain.learned_words.contains_key("mcfluxy"));
+    }
+
+    #[test]
+    fn brain_stays_unsaved_until_the_write_is_confirmed() {
+        let mut e = FluxKeyEngine::new();
+        assert!(!e.brain_needs_save());
+        e.learn_word_explicit("One");
+        let first = e.save_brain_bytes();
+        assert!(e.brain_needs_save(), "the write may still fail");
+        e.learn_word_explicit("Two");
+        let second = e.save_brain_bytes();
+        e.confirm_brain_saved(&first);
+        assert!(e.brain_needs_save(), "the newer snapshot is not on disk yet");
+        e.confirm_brain_saved(&second);
+        assert!(!e.brain_needs_save());
+        e.learn_word_explicit("Three");
+        assert!(e.brain_needs_save());
+    }
+
+    #[test]
+    fn bad_layouts_and_taps_cannot_break_the_spatial_model() {
+        let mut e = FluxKeyEngine::new();
+        let key = |x: f32, w: f32| KeyGeom { ch: 'h', x, y: 0.5, w, h: 0.33 };
+        e.set_key_layout(&[key(f32::NAN, 0.1), key(0.5, 0.0), key(0.5, -1.0), key(0.5, f32::INFINITY)]);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            e.push_tap(TapPoint::simple(bad, 0.5, 10));
+            assert_eq!(e.calibrate_word("h", &[TapPoint::simple(0.5, bad, 10)]), 0);
+        }
+        assert!(!e.has_active_word());
+        assert_spatial_is_finite(&e);
+        type_word(&mut e, "hello");
+        assert_eq!(e.commit_word(false, false, 500).committed, "hello");
+    }
+
+    #[test]
+    fn random_engine_operations_never_panic() {
+        const WORDS: &[&str] = &["the", "teh", "wrold", "dont", "inthe", "qz", "hello", "a", "definately"];
+        const TEXT: &[&str] = &["", " ", "don't", "I", "caf\u{e9}", "\u{1F600}", "ALLCAPS", "x'y'z", "in the", "\t"];
+        const ODD: &[f32] = &[f32::NAN, f32::INFINITY, f32::MIN, f32::MAX, -0.0, 1e-40];
+        const TIMES: &[u64] = &[0, 1, u64::MAX, 1 << 40];
+        for seed in 0..12 {
+            let mut rng = Rng(seed);
+            let mut e = FluxKeyEngine::new();
+            let mut now = 1u64;
+            for _ in 0..250 {
+                now += rng.below(400) as u64;
+                let t = if rng.below(20) == 0 { rng.pick(TIMES) } else { now };
+                let text = rng.pick(TEXT);
+                match rng.below(26) {
+                    0..=5 => type_word(&mut e, rng.pick(WORDS)),
+                    6..=9 => {
+                        e.commit_word(rng.below(2) == 0, rng.below(8) == 0, t);
+                    }
+                    10 => {
+                        let (x, y) = (rng.unit() * 1.4 - 0.2, rng.pick(ODD));
+                        let mut tap = TapPoint::simple(x, y, t);
+                        tap.orientation = rng.pick(ODD);
+                        e.push_tap(tap);
+                    }
+                    11 => {
+                        let (x, y) = (rng.unit() * 1.4 - 0.2, rng.unit() * 1.4 - 0.2);
+                        e.push_tap(TapPoint::simple(x, y, t));
+                    }
+                    12 => drop(e.pop_tap()),
+                    13 => drop(e.push_apostrophe()),
+                    14 => drop(e.cycle_next_candidate()),
+                    15 => drop(e.revert_and_learn_last()),
+                    16 => e.on_word_deleted_matching(text),
+                    17 => e.on_word_restored(text),
+                    18 => {
+                        let words: Vec<String> = (0..rng.below(40)).map(|_| rng.pick(TEXT).to_string()).collect();
+                        e.seed_prefix(text, &words, t);
+                    }
+                    19 => {
+                        e.learn_word_explicit(text);
+                        e.set_snippet(text, rng.pick(TEXT));
+                    }
+                    20 => {
+                        let mut layout = default_qwerty_layout();
+                        let k = rng.below(26);
+                        layout[k].w = rng.pick(ODD);
+                        layout[k].x += rng.unit() * 0.1;
+                        e.set_key_layout(&layout);
+                    }
+                    21 => {
+                        e.set_one_handed_mode(rng.below(4) as u8);
+                        e.set_landscape(rng.below(3) == 0);
+                    }
+                    22 => e.set_incognito(rng.below(2) == 0),
+                    23 => {
+                        let blob = e.save_brain_bytes();
+                        e.load_brain_bytes(&blob).expect("own brain must load");
+                    }
+                    24 => {
+                        e.prewarm_neural(true);
+                        e.reset_sentence();
+                    }
+                    _ => e.recover_after_panic(),
+                }
+                e.peek_last_slot();
+            }
+            assert_spatial_is_finite(&e);
+            e.recover_after_panic();
+            e.set_incognito(false);
+            type_word(&mut e, "hello");
+            assert!(!e.commit_word(false, false, now).committed.is_empty());
+        }
+    }
+
+    #[test]
+    fn neural_panic_unloads_the_model_and_a_new_one_can_be_installed() {
+        let model = || Some(GgufTransformerLm::from_bytes(tiny_gguf()).unwrap());
+        let mut lm = HybridLanguageModel::default();
+        let ctx = ["hello".to_string()];
+        let cands = ["world".to_string(), "hello".to_string()];
+
+        // A panic during inference.
+        assert_eq!(lm.set_neural_model(model()), 4);
+        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_some());
+        assert!(HybridLanguageModel::with_neural(&lm.neural, &lm.neural_loaded, true, |_| -> () {
+            panic!("inference bug")
+        })
+        .is_none());
+        assert!(!lm.neural.is_poisoned() && !lm.has_neural());
+        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_none());
+
+        // A mutex poisoned by some other holder.
+        for block in [true, false] {
+            assert_eq!(lm.set_neural_model(model()), 4);
+            let slot = std::sync::Arc::clone(&lm.neural);
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let _guard = slot.lock().unwrap();
+                panic!("died holding the lock");
+            }));
+            assert!(lm.neural.is_poisoned());
+            if block {
+                assert_eq!(lm.set_neural_model(model()), 4, "installing must work on a poisoned mutex");
+                assert!(lm.has_neural());
+            } else {
+                assert!(lm.rerank_with_neural(&ctx, &cands, false).is_none());
+                assert!(!lm.has_neural(), "the interrupted model must not be reused");
+            }
+            assert!(!lm.neural.is_poisoned());
+        }
+        lm.neural_loaded.store(true, Ordering::Release); // a stale flag alone must be harmless
+        assert!(lm.rerank_with_neural(&ctx, &cands, true).is_none());
+    }
+
+    /// The `FLX1` layout, which the current writer no longer produces.
+    fn flx1_bytes(lex: &Lexicon) -> Vec<u8> {
+        let mut out = b"FLX1".to_vec();
+        for n in [lex.node_count(), lex.word_count(), lex.variants.len()] {
+            out.extend((n as u32).to_le_bytes());
+        }
+        for i in 0..lex.node_count() {
+            let n = lex.node(i);
+            out.extend([n.ch, n.flags, n.num_children, n.max_subtree_q]);
+            out.extend(n.word_id.to_le_bytes());
+            out.extend(n.first_child.to_le_bytes());
+        }
+        let put = |out: &mut Vec<u8>, w: &str, lp: f32| {
+            out.push(w.len() as u8);
+            out.extend(w.as_bytes());
+            out.extend(lp.to_le_bytes());
+        };
+        for w in 0..lex.word_count() {
+            put(&mut out, lex.word(w), lex.word_lp(w));
+        }
+        for (k, list) in &lex.variants {
+            out.push(k.len() as u8);
+            out.extend(k.as_bytes());
+            out.push(list.len() as u8);
+            for (w, lp) in list {
+                put(&mut out, w, *lp);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn corrupt_lexicons_never_panic() {
+        let lex = Lexicon::build_from_entries(
+            [("the", 900.0), ("then", 200.0), ("world", 90.0), ("word", 80.0), ("it's", 50.0)],
+        );
+        let mut rng = Rng(3);
+        for good in [lex.to_bytes(), flx1_bytes(&lex)] {
+            let whole = Lexicon::from_bytes(&good).expect("valid lexicon");
+            assert_eq!(whole.lookup_alpha("world").map(|x| x.1), Some("world"));
+            for len in (0..good.len()).step_by(7) {
+                assert!(Lexicon::from_bytes(&good[..len]).is_err());
+            }
+            for _ in 0..1500 {
+                let Ok(l) = Lexicon::from_bytes(&corrupt(&mut rng, &good)) else {
+                    continue;
+                };
+                if rng.below(8) == 0 {
+                    let mut e = FluxKeyEngine::new();
+                    e.set_lexicon(l);
+                    for w in ["the", "wrold", "its"] {
+                        type_word(&mut e, w);
+                        e.commit_word(false, false, 1000);
+                    }
+                }
+            }
+            // Counts that would need more memory than exists must fail before allocating.
+            for field in [4, 8, 12] {
+                let mut bad = good.clone();
+                bad[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                assert!(Lexicon::from_bytes(&bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_ngram_tables_never_panic() {
+        let mut lm = NgramLm::empty();
+        lm.insert_bigram("the", "world", 2.0);
+        lm.insert_bigram("on", "my", 3.0);
+        lm.insert_trigram("on", "my", "way", 4.0);
+        let fln3 = lm.to_bytes();
+        let older = |magic: &[u8; 4]| {
+            let mut out = magic.to_vec();
+            out.extend(2u32.to_le_bytes());
+            out.extend(1u32.to_le_bytes());
+            for (h, v) in [([1u64, 2], 2.0f32), ([3, 4], 3.0)] {
+                h.iter().for_each(|h| out.extend(h.to_le_bytes()));
+                out.extend(v.to_le_bytes());
+            }
+            [1u64, 2, 3].iter().for_each(|h| out.extend(h.to_le_bytes()));
+            out.extend(4.0f32.to_le_bytes());
+            out
+        };
+        let mut rng = Rng(4);
+        for good in [fln3, older(b"FLN2"), older(b"FLN1")] {
+            assert!(NgramLm::from_bytes(&good).is_ok());
+            for len in 0..good.len() {
+                assert!(NgramLm::from_bytes(&good[..len]).is_err());
+            }
+            for _ in 0..400 {
+                if let Ok(l) = NgramLm::from_bytes(&corrupt(&mut rng, &good)) {
+                    assert!(l.context_bonus(Some("on"), Some("my"), "way").is_finite());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_gguf_models_never_panic() {
+        let good = tiny_gguf();
+        for len in 0..good.len() {
+            assert!(GgufTransformerLm::from_bytes(good[..len].to_vec()).is_err());
+        }
+        let mut rng = Rng(5);
+        let mut ran = 0;
+        for _ in 0..3000 {
+            let Ok(mut m) = GgufTransformerLm::from_bytes(corrupt(&mut rng, &good)) else {
+                continue;
+            };
+            ran += 1;
+            m.score_candidates("hello", &["world".into(), "hello world".into(), String::new()]);
+            m.sync_context("hello world hello");
+            m.predict_next_word_from_cached();
+        }
+        assert!(ran > 100, "only {ran} corrupted models got past the loader");
+
+        // Arrays nested deeper than the stack allows.
+        let mut nested = b"GGUF".to_vec();
+        nested.extend(3u32.to_le_bytes());
+        nested.extend(0u64.to_le_bytes());
+        nested.extend(1u64.to_le_bytes());
+        nested.extend(1u64.to_le_bytes());
+        nested.push(b'k');
+        nested.extend(9u32.to_le_bytes());
+        for _ in 0..200_000 {
+            nested.extend(9u32.to_le_bytes());
+            nested.extend(1u64.to_le_bytes());
+        }
+        assert!(GgufTransformerLm::from_bytes(nested).is_err());
+    }
+}
+
+/// Personal learning: evidence must sharpen the base model, not count it twice.
+#[cfg(test)]
+mod learning_tests {
+    use super::*;
+    use crate::brain::PersonalBrain;
+    use crate::spatial::{default_qwerty_layout, SpatialModel};
+    use crate::types::letter_idx;
+
+    const APP: AppCategory = AppCategory::Messaging;
+    const HOUR: u64 = 3_600_000;
+
+    /// Base log-probabilities of the made-up language below.
+    const COMMON: f32 = -3.0; // about 1 word in 20
+    const RARE: f32 = -13.0;
+
+    /// Types `n` words, every 20th of them `common`, the rest words that never come back.
+    fn type_like_everyone(b: &mut PersonalBrain, common: &str, n: usize) {
+        for i in 0..n {
+            let filler = format!("filler{i}");
+            let word = if i % 20 == 0 { common } else { filler.as_str() };
+            b.observe_committed(word, None, None, APP, i as u64 * 1000);
+        }
+    }
+
+    fn ratio(b: &PersonalBrain, prev1: Option<&str>, app: AppCategory, word: &str, lp: f32) -> f32 {
+        b.usage_log_ratio(&b.usage_context(prev1, None, app, 100 * HOUR), word, lp, 0.0)
+    }
+
+    #[test]
+    fn only_unusual_use_moves_a_word() {
+        let mut b = PersonalBrain::default();
+        assert_eq!(ratio(&b, Some("a"), APP, "the", COMMON), 0.0, "no evidence, no opinion");
+
+        type_like_everyone(&mut b, "the", 2000);
+        let the = ratio(&b, None, APP, "the", COMMON);
+        assert!(the.abs() < 0.1, "used as often as everybody uses it, got {the}");
+        let unused_rare = ratio(&b, None, APP, "loom", RARE);
+        assert!(unused_rare.abs() < 0.02, "its absence means nothing yet, got {unused_rare}");
+        let unused_common = ratio(&b, None, APP, "and", COMMON);
+        assert!(unused_common < -3.0, "this user avoids it, got {unused_common}");
+
+        for _ in 0..4 {
+            b.observe_committed("loom", Some("the"), None, APP, 0);
+        }
+        let loom = ratio(&b, None, APP, "loom", RARE);
+        assert!(loom > 1.4, "four uses of a rare word are telling, got {loom}");
+        let after_the = ratio(&b, Some("the"), APP, "loom", RARE);
+        assert!(after_the > loom + 1.0, "always follows `the`, got {after_the}");
+        let elsewhere = ratio(&b, None, AppCategory::Email, "loom", RARE);
+        assert!(0.5 < elsewhere && elsewhere < loom - 0.3, "weaker in other apps, got {elsewhere}");
+
+        // Totals are derived again on load.
+        let mut spatial = SpatialModel::default();
+        let file = b.serialize(&spatial);
+        let mut loaded = PersonalBrain::default();
+        loaded.deserialize(&file, &mut spatial).unwrap();
+        for (word, lp) in [("the", COMMON), ("loom", RARE), ("and", COMMON)] {
+            let (now, then) = (ratio(&loaded, Some("the"), APP, word, lp), ratio(&b, Some("the"), APP, word, lp));
+            assert!((now - then).abs() < 0.01, "{word}: {now} after loading, {then} before");
+        }
+    }
+
+    #[test]
+    fn recent_words_count_extra_for_a_while() {
+        let mut b = PersonalBrain::default();
+        type_like_everyone(&mut b, "the", 200);
+        let now = HOUR;
+        b.observe_committed("loom", None, None, APP, now);
+        let at = |ms: u64| b.usage_log_ratio(&b.usage_context(None, None, APP, ms), "loom", RARE, 0.0);
+        assert!(at(now) > at(now + HOUR / 2) && at(now + HOUR / 2) > at(now + 10 * HOUR));
+        assert!(at(now + 10 * HOUR) > 0.5, "the lasting count remains");
+    }
+
+    fn tap(engine: &mut FluxKeyEngine, keys: &str, dx: f32, start: u64) {
+        let layout = default_qwerty_layout();
+        for (i, c) in keys.chars().enumerate() {
+            let g = layout[letter_idx(c).unwrap()];
+            engine.push_tap(TapPoint::simple(g.x + dx, g.y, start + i as u64 * 70));
+        }
+    }
+
+    #[test]
+    fn taught_word_is_kept_literally_but_does_not_swallow_its_neighbours() {
+        let mut e = FluxKeyEngine::new();
+        e.learn_word_explicit("Qork");
+        for i in 1..5 {
+            e.reset_sentence();
+            tap(&mut e, "work", -0.03, i * 1000); // well towards `q`, still on `w`
+            assert_eq!(e.commit_word(false, false, i * 1000 + 400).committed, "work");
+            tap(&mut e, "qork", 0.0, i * 1000 + 500);
+            assert_eq!(e.commit_word(false, false, i * 1000 + 900).committed, "Qork");
+        }
+    }
+
+    #[test]
+    fn taught_word_is_found_from_several_sloppy_taps() {
+        let mut e = FluxKeyEngine::new();
+        e.learn_word_explicit("kubectl");
+        // `i` for `u` and `v` for `b`: two edits away, but each tap is close to the right key.
+        let layout = default_qwerty_layout();
+        for (i, c) in "kubectl".chars().enumerate() {
+            let g = layout[letter_idx(c).unwrap()];
+            let dx = match c {
+                'u' => 0.055,
+                'b' => -0.055,
+                _ => 0.0,
+            };
+            e.push_tap(TapPoint::simple(g.x + dx, g.y, 1000 + i as u64 * 70));
+        }
+        let act = e.commit_word(false, false, 2000);
+        assert_eq!((act.raw_literal.as_str(), act.committed.as_str()), ("kivectl", "kubectl"));
+    }
+
+    #[test]
+    fn splits_and_sentence_starts_are_learned_in_their_own_context() {
+        let has = |e: &FluxKeyEngine, a: &str, b: &str| {
+            e.brain.bigrams.contains_key(&(types::fnv1a_lower(a), types::fnv1a_lower(b)))
+        };
+        let mut e = FluxKeyEngine::new();
+        tap(&mut e, "good", 0.0, 100);
+        e.commit_word(false, false, 500);
+        e.reset_sentence();
+        tap(&mut e, "inthe", 0.0, 1000);
+        assert_eq!(e.commit_word(false, false, 1500).committed, "in the");
+        tap(&mut e, "world", 0.0, 2000);
+        e.commit_word(false, false, 2500);
+        e.reset_sentence();
+        assert!(has(&e, "in", "the") && has(&e, "the", "world"));
+        assert!(!has(&e, "good", "in"), "never follows across a sentence end");
+        assert_eq!(e.brain.trigrams.len(), 1, "only `in the world`");
+    }
+
+    /// The touch model must learn from what the user kept, not from what autocorrect guessed.
+    #[test]
+    fn touch_model_learns_from_surviving_words_only() {
+        let samples = |e: &FluxKeyEngine, c: char| {
+            e.spatial.gaussians[Posture::TwoThumbPortrait as usize][letter_idx(c).unwrap()].samples
+        };
+        let mut e = FluxKeyEngine::new();
+        tap(&mut e, "qork", 0.0, 100);
+        assert_eq!(e.commit_word(false, false, 500).committed, "work");
+        e.on_word_deleted();
+        e.flush_pending_observation();
+        assert_eq!((samples(&e, 'w'), samples(&e, 'o')), (0, 0), "deleted");
+
+        tap(&mut e, "qork", 0.0, 1000);
+        e.commit_word(false, false, 1500);
+        e.revert_and_learn_last().unwrap();
+        e.flush_pending_observation();
+        assert_eq!((samples(&e, 'w'), samples(&e, 'q')), (0, 1), "reverted to the literal keys");
+
+        tap(&mut e, "good", 0.0, 2000);
+        e.commit_word(false, false, 2500);
+        e.on_word_deleted();
+        e.on_word_restored("good");
+        e.flush_pending_observation();
+        assert_eq!(samples(&e, 'g'), 1, "restored");
+        assert!(e.brain.session_cache.contains_key("good"));
+    }
+
+    /// Learning a perfectly ordinary thumb must leave the balance between spatial evidence and the
+    /// fixed edit penalties alone. Only an unusually precise or sloppy one may shift it.
+    #[test]
+    fn learning_an_ordinary_thumb_keeps_the_evidence_scale() {
+        let layout = default_qwerty_layout();
+        let (f, g) = (letter_idx('f').unwrap(), letter_idx('g').unwrap());
+        // `g` tapped at `reach` standard deviations around its centre, `f`'s evidence for a tap on `g`.
+        let learned = |reach: f32| {
+            let mut sp = SpatialModel::default();
+            let base = layout[g];
+            for i in 0..400 {
+                let sign = |bit: u32| if (i >> bit) & 1 == 0 { reach } else { -reach };
+                let (dx, dy) = (sign(0) * 0.2875 * base.w, sign(1) * 0.3125 * base.h);
+                sp.gaussians[0][g].update_online(base.x + dx, base.y + dy, base);
+            }
+            let on = |k: usize| TapPoint::simple(layout[k].x, layout[k].y, 0);
+            (sp.key_log_prob(on(g), g), sp.key_log_prob(on(f), g))
+        };
+        let fresh = SpatialModel::default();
+        let miss = fresh.key_log_prob(TapPoint::simple(layout[f].x, layout[f].y, 0), g);
+        let ordinary = learned(1.0);
+        assert!(ordinary.0.abs() < 0.05 && (ordinary.1 - miss).abs() < 0.15 * miss.abs(), "{ordinary:?} vs {miss}");
+        let precise = learned(0.6);
+        assert!(precise.0 > 0.1 && precise.1 < miss - 0.5, "{precise:?} vs {miss}");
+        let sloppy = learned(1.4);
+        assert!(sloppy.0 < -0.1 && sloppy.1 > miss, "{sloppy:?} vs {miss}");
+    }
+}
+
+/// Which typed strings are left alone and which are corrected, against the shipped lexicon.
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+    use crate::brain::alpha_key;
+    use crate::spatial::default_qwerty_layout;
+    use crate::types::letter_idx;
+
+    fn shipped_engine() -> FluxKeyEngine {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../../android/app/src/main/assets");
+        let read = |name: &str| std::fs::read(format!("{assets}/{name}")).unwrap();
+        let mut e = FluxKeyEngine::new();
+        e.set_lexicon(crate::lexicon::Lexicon::from_bytes(&read("lexicon.flx")).unwrap());
+        e.lm.ngram = crate::lm::NgramLm::from_bytes(&read("ngram.fln")).unwrap();
+        e
+    }
+
+    /// Taps each letter, off its centre by `(dx, dy)` key sizes. Returns the preview.
+    fn tap_word(e: &mut FluxKeyEngine, keys: &str, dx: f32, dy: f32) -> String {
+        let layout = default_qwerty_layout();
+        let mut preview = String::new();
+        for (i, k) in keys.chars().filter_map(letter_idx).enumerate() {
+            let g = layout[k];
+            let at = (i as u64 + 1) * 160;
+            preview = e.push_tap(TapPoint::simple(g.x + dx * g.w, g.y + dy * g.h, at)).1;
+        }
+        preview
+    }
+
+    /// What each string becomes when typed after `context`, all taps off by `(dx, dy)` key sizes.
+    fn typed(e: &mut FluxKeyEngine, context: &[&str], keys: &str, dx: f32, dy: f32) -> String {
+        let context: Vec<String> = context.iter().map(|w| w.to_string()).collect();
+        e.set_context_words(&context);
+        tap_word(e, keys, dx, dy);
+        let committed = e.commit_word(false, false, 5_000).committed;
+        e.brain = Default::default();
+        committed
+    }
+
+    #[track_caller]
+    fn assert_typed(cases: &[(&str, &str)]) {
+        let mut e = shipped_engine();
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|&(keys, want)| {
+                let got = typed(&mut e, &[], keys, 0.0, 0.0);
+                (got != want).then(|| format!("{keys} -> {got}, not {want}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn clean_unknown_words_survive() {
+        let kept = [
+            "demotivated", "kubernetes", "thx", "ppl", "plz", "ofc", "rly", "srsly", "idk", "ttyl",
+            "nxt", "tmrw", "colour", "organisation", "login",
+        ];
+        assert_typed(&kept.map(|w| (w, w)));
+    }
+
+    #[test]
+    fn clean_typos_are_still_fixed() {
+        assert_typed(&[
+            ("teh", "the"),
+            ("recieve", "receive"),
+            ("definately", "definitely"),
+            ("wnats", "wants"),
+            ("jsut", "just"),
+            ("freind", "friend"),
+            ("tomorow", "tomorrow"),
+            ("becuase", "because"),
+            ("thnaks", "thanks"),
+            ("beleive", "believe"),
+        ]);
+    }
+
+    /// The same unknown string is trusted less when the taps leave the keys in doubt.
+    #[test]
+    fn doubtful_taps_make_a_literal_give_way() {
+        let mut e = shipped_engine();
+        assert_eq!(typed(&mut e, &[], "frens", 0.0, 0.0), "frens");
+        assert_eq!(typed(&mut e, &[], "frens", 0.45, 0.0), "friend");
+    }
+
+    #[test]
+    fn drawn_out_words_survive() {
+        let kept = ["sooo", "mannn", "yesss", "nooooo", "heyyy", "pleaseee", "hahahaha", "hmmmmm"];
+        assert_typed(&kept.map(|w| (w, w)));
+    }
+
+    #[test]
+    fn contractions_need_no_apostrophe() {
+        assert_typed(&[
+            ("thatll", "that'll"),
+            ("itll", "it'll"),
+            ("therell", "there'll"),
+            ("whod", "who'd"),
+            ("hows", "how's"),
+            ("whens", "when's"),
+            ("whys", "why's"),
+            ("whatre", "what're"),
+            ("shouldve", "should've"),
+            ("couldve", "could've"),
+            ("wouldve", "would've"),
+            ("mustve", "must've"),
+            ("mightve", "might've"),
+            ("yall", "y'all"),
+            // Words in their own right.
+            ("shed", "shed"),
+            ("well", "well"),
+        ]);
+    }
+
+    /// `u`, `r` and `y` are chat words next to `I` and `t`. A tap near the shared edge is the common one.
+    #[test]
+    fn single_letter_chat_words_do_not_catch_sloppy_taps() {
+        assert_typed(&[("u", "u"), ("r", "r"), ("i", "I"), ("a", "a")]);
+        let mut e = shipped_engine();
+        for dx in [-0.4, -0.2, 0.2, 0.4] {
+            assert_eq!(typed(&mut e, &["maybe"], "i", dx, 0.0), "I", "{dx}");
+            assert_eq!(typed(&mut e, &["such"], "a", dx, 0.0), "a", "{dx}");
+        }
+    }
+
+    #[test]
+    fn splits_do_not_beat_plausible_words() {
+        assert_typed(&[
+            ("demotivated", "demotivated"),
+            ("login", "login"),
+            ("overall", "overall"),
+            ("inthe", "in the"),
+            ("doyou", "do you"),
+            ("wantto", "want to"),
+        ]);
+    }
+
+    #[test]
+    fn possessive_its_follows_a_preposition() {
+        let mut e = shipped_engine();
+        for preposition in ["on", "of", "into", "under", "through", "around"] {
+            assert_eq!(typed(&mut e, &[preposition], "its", 0.0, 0.0), "its", "{preposition}");
+        }
+        assert_eq!(typed(&mut e, &["i", "think"], "its", 0.0, 0.0), "it's");
+    }
+
+    #[test]
+    fn everyday_words_are_well_formed() {
+        let mut seen = std::collections::HashSet::new();
+        let lexicon = crate::lexicon::Lexicon::built_in_minimal();
+        for (word, lp) in crate::lexicon::everyday_words() {
+            assert!(seen.insert(word), "{word} is listed twice");
+            assert!((-13.0..-5.0).contains(&lp), "{word} {lp}");
+            assert!(lexicon.lookup_alpha(&alpha_key(word)).is_some(), "{word}");
+        }
+    }
+
+    /// The word shown while typing is the one that space commits.
+    #[test]
+    fn preview_agrees_with_commit_on_clean_words() {
+        let mut e = shipped_engine();
+        for word in ["thx", "demotivated", "hello", "teh", "sooo"] {
+            let shown = tap_word(&mut e, word, 0.0, 0.0);
+            assert_eq!(e.commit_word(false, false, 5_000).committed, shown, "{word}");
+            e.reset_sentence();
         }
     }
 }

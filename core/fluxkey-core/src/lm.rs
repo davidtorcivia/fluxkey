@@ -4,9 +4,10 @@
 //! - Tier 2 (optional, ~3-6 ms): Pure-Rust KV-cached quantized Llama Transformer (`GgufTransformerLm`).
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use crate::gguf_lm::GgufTransformerLm;
 use crate::mmap::MappedBytes;
@@ -719,12 +720,57 @@ impl HybridLanguageModel {
     ) -> usize {
         let vocab = model.as_ref().map(|m| m.vocab_size()).unwrap_or(0);
         let is_some = model.is_some();
-        if let Ok(mut guard) = slot.lock() {
-            *guard = model;
-            loaded_flag.store(is_some, Ordering::Release);
-            vocab
-        } else {
-            0
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(|e| Self::recover_poisoned(slot, loaded_flag, e));
+        let old = std::mem::replace(&mut *guard, model);
+        loaded_flag.store(is_some, Ordering::Release);
+        drop(guard);
+        drop(old);
+        vocab
+    }
+
+    /// A thread died while holding the neural mutex. The model it was mutating cannot be trusted
+    /// (KV cache and hidden state may disagree), so unload it and make the mutex usable again.
+    fn recover_poisoned<'a>(
+        slot: &'a Mutex<Option<GgufTransformerLm>>,
+        loaded_flag: &AtomicBool,
+        err: PoisonError<MutexGuard<'a, Option<GgufTransformerLm>>>,
+    ) -> MutexGuard<'a, Option<GgufTransformerLm>> {
+        let mut guard = err.into_inner();
+        *guard = None;
+        loaded_flag.store(false, Ordering::Release);
+        slot.clear_poison();
+        guard
+    }
+
+    /// Run `f` on the loaded model, or return `None` when there is none (or, with `block` false, when
+    /// another thread is using it). If inference panics the model is unloaded and `None` is returned,
+    /// so callers fall back to the n-gram tier instead of losing the word being committed.
+    pub(crate) fn with_neural<R>(
+        slot: &Mutex<Option<GgufTransformerLm>>,
+        loaded_flag: &AtomicBool,
+        block: bool,
+        f: impl FnOnce(&mut GgufTransformerLm) -> R,
+    ) -> Option<R> {
+        let mut guard = match slot.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::WouldBlock) if !block => return None,
+            Err(TryLockError::WouldBlock) => slot
+                .lock()
+                .unwrap_or_else(|e| Self::recover_poisoned(slot, loaded_flag, e)),
+            Err(TryLockError::Poisoned(e)) => Self::recover_poisoned(slot, loaded_flag, e),
+        };
+        let nn = guard.as_mut()?;
+        match catch_unwind(AssertUnwindSafe(|| f(nn))) {
+            Ok(r) => Some(r),
+            Err(_) => {
+                let broken = guard.take();
+                loaded_flag.store(false, Ordering::Release);
+                drop(guard);
+                drop(broken);
+                None
+            }
         }
     }
 
@@ -742,29 +788,26 @@ impl HybridLanguageModel {
     /// completion using ONLY the detached neural mutex (0 µs UI-thread contention!).
     pub fn prewarm_and_predict_detached(
         neural: &Arc<Mutex<Option<GgufTransformerLm>>>,
+        loaded_flag: &Arc<AtomicBool>,
         context_words: &[String],
         compute_prediction: bool,
     ) -> Option<(String, f32)> {
-        if let Ok(mut guard) = neural.lock() {
-            if let Some(ref mut nn) = *guard {
-                // Pass full `context_words` (already bounded to 24..32 words by `decoder.rs`)
-                // so KV-cache + cached_tid_logits match `rerank_with_neural` 100% past 16 words!
-                let ctx = context_words.join(" ");
-                nn.sync_context(&ctx);
-                if !compute_prediction {
-                    nn.warm_logit_cache();
-                    return None;
-                }
-                if !context_words.is_empty() {
-                    if let Some(pred) = nn.predict_next_word_from_cached() {
-                        return Some(pred);
-                    }
-                } else {
-                    nn.warm_logit_cache();
-                }
+        let neural_pred = Self::with_neural(neural, loaded_flag, true, |nn| {
+            // Pass full `context_words` (already bounded to 24..32 words by `decoder.rs`)
+            // so KV-cache + cached_tid_logits match `rerank_with_neural` 100% past 16 words!
+            let ctx = context_words.join(" ");
+            nn.sync_context(&ctx);
+            if compute_prediction && !context_words.is_empty() {
+                nn.predict_next_word_from_cached()
+            } else {
+                nn.warm_logit_cache();
+                None
             }
-        }
-        if compute_prediction {
+        })
+        .flatten();
+        if neural_pred.is_some() {
+            neural_pred
+        } else if compute_prediction {
             fast_phrase_next_word(context_words)
         } else {
             None
@@ -777,7 +820,12 @@ impl HybridLanguageModel {
         context_words: &[String],
         compute_prediction: bool,
     ) -> Option<(String, f32)> {
-        Self::prewarm_and_predict_detached(&self.neural, context_words, compute_prediction)
+        Self::prewarm_and_predict_detached(
+            &self.neural,
+            &self.neural_loaded,
+            context_words,
+            compute_prediction,
+        )
     }
 
     /// Speculatively advance the neural KV-cache on background/commit while user starts next word.
@@ -785,12 +833,9 @@ impl HybridLanguageModel {
         if !self.has_neural() {
             return;
         }
-        if let Ok(mut guard) = self.neural.lock() {
-            if let Some(ref mut nn) = *guard {
-                let ctx = context_words.join(" ");
-                nn.sync_context(&ctx);
-            }
-        }
+        Self::with_neural(&self.neural, &self.neural_loaded, true, |nn| {
+            nn.sync_context(&context_words.join(" "));
+        });
     }
 
     /// Score a single candidate using Tier-1 Ngram/Semantic context (always `< 0.01 ms`).
@@ -809,6 +854,7 @@ impl HybridLanguageModel {
 
     /// Batch-rerank candidate list adding Tier-2 neural Transformer log-probs when loaded.
     /// When `block_if_busy` is false, uses `try_lock()` so Space never stalls on an in-flight prewarm!
+    /// `None` means "rank without the neural tier".
     pub fn rerank_with_neural(
         &self,
         context_words: &[String],
@@ -818,14 +864,13 @@ impl HybridLanguageModel {
         if !self.has_neural() {
             return None;
         }
-        let mut guard = if block_if_busy {
-            self.neural.lock().ok()?
-        } else {
-            self.neural.try_lock().ok()?
-        };
-        let nn = guard.as_mut()?;
-        let ctx = context_words.join(" ");
-        let scores = nn.score_candidates(&ctx, candidates);
+        let scores = Self::with_neural(&self.neural, &self.neural_loaded, block_if_busy, |nn| {
+            nn.score_candidates(&context_words.join(" "), candidates)
+        })?;
+        // `total_cmp` ranks NaN above every real score, so one would win the commit outright.
+        if scores.iter().any(|s| !s.is_finite()) {
+            return None;
+        }
         Some(scores.into_iter().map(|s| s * self.neural_weight).collect())
     }
 }
