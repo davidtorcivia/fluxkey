@@ -5,197 +5,21 @@
 //! English keyboard GGUF models such as FUTO's Llama-arch English LM or custom
 //! distilled models from `training/distill_lm.py`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
-#[cfg(target_arch = "aarch64")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(target_arch = "aarch64")]
-use std::sync::{Arc, Condvar, Mutex};
 
 use crate::mmap::MappedBytes;
 
-/// Raw pointer bundle for 2-thread split `matvec_q8_0_sdot_4x` (strictly synchronized by `JobWaitGuard`).
-#[cfg(target_arch = "aarch64")]
-#[derive(Clone, Copy)]
-struct MlpJob {
-    slice_ptr: *const u8,
-    slice_len: usize,
-    row_bytes: usize,
-    n_blocks: usize,
-    xq_ptr: *const i8,
-    xq_len: usize,
-    xs_ptr: *const f32,
-    xs_len: usize,
-    out_ptr: *mut f32,
-    out_len: usize,
-}
+mod batch;
+mod kernels;
 
-#[cfg(target_arch = "aarch64")]
-unsafe impl Send for MlpJob {}
-
-#[cfg(target_arch = "aarch64")]
-struct MlpShared {
-    job: Mutex<Option<MlpJob>>,
-    cvar: Condvar,
-    gen: AtomicU64,
-    done: AtomicBool,
-    shutdown: AtomicBool,
-}
-
-/// Persistent single helper thread for 2-core parallel `sdot` MLP projections (`ffn_gate`/`ffn_up`/`ffn_down`).
-/// Brief 40 µs inter-layer spin keeps handoff `< 1 µs` across layers, then parks in `Condvar` (0% idle CPU!).
-#[cfg(target_arch = "aarch64")]
-struct MlpWorker {
-    shared: Arc<MlpShared>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-#[cfg(target_arch = "aarch64")]
-impl MlpWorker {
-    fn spawn() -> Option<Self> {
-        let shared = Arc::new(MlpShared {
-            job: Mutex::new(None),
-            cvar: Condvar::new(),
-            gen: AtomicU64::new(0),
-            done: AtomicBool::new(true),
-            shutdown: AtomicBool::new(false),
-        });
-        let worker_shared = Arc::clone(&shared);
-        let handle = std::thread::Builder::new()
-            .name("fluxkey-mlp".into())
-            .spawn(move || {
-                let mut seen_gen = 0u64;
-                loop {
-                    let mut cur_gen = worker_shared.gen.load(Ordering::Acquire);
-                    if cur_gen == seen_gen {
-                        // Brief spin (~35 µs) bridges consecutive layers in < 1 µs without a futex syscall.
-                        for _ in 0..800 {
-                            std::hint::spin_loop();
-                            cur_gen = worker_shared.gen.load(Ordering::Acquire);
-                            if cur_gen != seen_gen || worker_shared.shutdown.load(Ordering::Acquire) {
-                                break;
-                            }
-                        }
-                    }
-                    if cur_gen == seen_gen {
-                        let mut guard = match worker_shared.job.lock() {
-                            Ok(g) => g,
-                            Err(_) => break,
-                        };
-                        while worker_shared.gen.load(Ordering::Acquire) == seen_gen
-                            && !worker_shared.shutdown.load(Ordering::Acquire)
-                        {
-                            guard = match worker_shared.cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
-                        }
-                    }
-                    if worker_shared.shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let job_opt = worker_shared.job.lock().ok().and_then(|mut g| g.take());
-                    seen_gen = worker_shared.gen.load(Ordering::Acquire);
-                    if let Some(job) = job_opt {
-                        struct DoneGuard<'a>(&'a AtomicBool);
-                        impl Drop for DoneGuard<'_> {
-                            #[inline]
-                            fn drop(&mut self) {
-                                self.0.store(true, Ordering::Release);
-                            }
-                        }
-                        let _done_guard = DoneGuard(&worker_shared.done);
-                        unsafe {
-                            let slice = std::slice::from_raw_parts(job.slice_ptr, job.slice_len);
-                            let xq = std::slice::from_raw_parts(job.xq_ptr, job.xq_len);
-                            let xs = std::slice::from_raw_parts(job.xs_ptr, job.xs_len);
-                            let out = std::slice::from_raw_parts_mut(job.out_ptr, job.out_len);
-                            matvec_q8_0_sdot_4x(slice, job.row_bytes, job.n_blocks, xq, xs, out);
-                        }
-                    } else {
-                        worker_shared.done.store(true, Ordering::Release);
-                    }
-                }
-                worker_shared.done.store(true, Ordering::Release);
-            })
-            .ok()?;
-        Some(Self {
-            shared,
-            handle: Some(handle),
-        })
-    }
-
-    #[inline]
-    unsafe fn dispatch_and_join_sdot(
-        &self,
-        slice: &[u8],
-        row_bytes: usize,
-        n_blocks: usize,
-        xq: &[i8],
-        xs: &[f32],
-        out: &mut [f32],
-    ) {
-        let mid = (out.len() / 2) & !3;
-        if mid == 0 || mid >= out.len() {
-            matvec_q8_0_sdot_4x(slice, row_bytes, n_blocks, xq, xs, out);
-            return;
-        }
-        let byte_mid = mid.saturating_mul(row_bytes);
-        if byte_mid >= slice.len() {
-            matvec_q8_0_sdot_4x(slice, row_bytes, n_blocks, xq, xs, out);
-            return;
-        }
-        let (out_lo, out_hi) = out.split_at_mut(mid);
-        let slice_hi = &slice[byte_mid..];
-
-        struct JobWaitGuard<'a>(&'a MlpShared);
-        impl Drop for JobWaitGuard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                while !self.0.done.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-            }
-        }
-
-        if let Ok(mut guard) = self.shared.job.lock() {
-            self.shared.done.store(false, Ordering::Relaxed);
-            *guard = Some(MlpJob {
-                slice_ptr: slice_hi.as_ptr(),
-                slice_len: slice_hi.len(),
-                row_bytes,
-                n_blocks,
-                xq_ptr: xq.as_ptr(),
-                xq_len: xq.len(),
-                xs_ptr: xs.as_ptr(),
-                xs_len: xs.len(),
-                out_ptr: out_hi.as_mut_ptr(),
-                out_len: out_hi.len(),
-            });
-            self.shared.gen.fetch_add(1, Ordering::Release);
-            drop(guard);
-            self.shared.cvar.notify_one();
-            let _wait = JobWaitGuard(&self.shared);
-            matvec_q8_0_sdot_4x(&slice[..byte_mid], row_bytes, n_blocks, xq, xs, out_lo);
-        } else {
-            matvec_q8_0_sdot_4x(slice, row_bytes, n_blocks, xq, xs, out);
-        }
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-impl Drop for MlpWorker {
-    fn drop(&mut self) {
-        // Hold `job` mutex while setting `shutdown` so worker cannot enter `cvar.wait` after `notify_one()`!
-        let _guard = self.shared.job.lock();
-        self.shared.shutdown.store(true, Ordering::Release);
-        drop(_guard);
-        self.shared.cvar.notify_one();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
+use batch::{Scratch, Tree};
+pub(crate) use batch::{After, Branch, TREES, TREE_SLOTS};
+use kernels::Isa;
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) use kernels::matvec_q8_0_sdot_4x;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 /// ggml tensors have at most 4 dimensions.
@@ -212,6 +36,9 @@ enum GgmlType {
     F16 = 1,
     Q4_0 = 2,
     Q8_0 = 8,
+    /// Q8_0 with every four rows stored as one (`kernels::pack`). Not a ggml type: other programs
+    /// refuse a file with it instead of reading nonsense.
+    Packed8 = 1008,
 }
 
 impl GgmlType {
@@ -221,6 +48,7 @@ impl GgmlType {
             1 => Some(Self::F16),
             2 => Some(Self::Q4_0),
             8 => Some(Self::Q8_0),
+            1008 => Some(Self::Packed8),
             _ => None,
         }
     }
@@ -230,7 +58,7 @@ impl GgmlType {
             Self::F32 => n_elems.saturating_mul(4),
             Self::F16 => n_elems.saturating_mul(2),
             Self::Q4_0 => (n_elems / 32).saturating_mul(18),
-            Self::Q8_0 => (n_elems / 32).saturating_mul(34),
+            Self::Q8_0 | Self::Packed8 => (n_elems / 32).saturating_mul(34),
         }
     }
 }
@@ -241,6 +69,8 @@ struct TensorView {
     dims: Vec<usize>,
     offset: usize,
     nbytes: usize,
+    /// Where the file says which type this is.
+    type_at: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +171,7 @@ pub struct GgufTransformerLm {
     char_embd: Vec<f32>,
     /// Transformer steps run since load.
     forwards: u64,
+    passes: u64,
     /// Pre-indexed list of clean alphabetic whole-word tokens `(token_id, word)` for ultra-fast
     /// NEON next-word prediction directly from `cached_hidden`!
     next_word_candidates: Vec<(usize, String)>,
@@ -350,18 +181,19 @@ pub struct GgufTransformerLm {
     /// Compact anchor token set (~36 tokens) for fast local log-partition estimation on multi-subword probes.
     anchor_token_ids: Vec<usize>,
     space_mode: SpaceMode,
-    /// True when the CPU has an int8 x int8 kernel: ARMv8.2 `sdot`, or AVX2+FMA+F16C on x86-64.
-    has_dotprod: bool,
+    isa: Isa,
     /// Precomputed RoPE `cos` & `sin` tables `[max_seq_len * (head_dim / 2)]` (0 trig calls per token!).
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
-    #[cfg(target_arch = "aarch64")]
-    mlp_worker: Option<MlpWorker>,
 
-    // Persistent incremental F16 KV-cache across typing context (50% less RAM & memory bandwidth!).
+    // Persistent incremental F16 KV-cache across typing context (50% less RAM & memory bandwidth!):
+    // `max_seq_len` slots for the text (the trunk), then `TREE_SLOTS` for each tree (`batch.rs`).
     cached: Vec<Slot>,
-    k_cache: Vec<Vec<u16>>, // [layer][pos * kv_dim] IEEE-754 binary16
-    v_cache: Vec<Vec<u16>>, // [layer][pos * kv_dim] IEEE-754 binary16
+    k_cache: Vec<Vec<u16>>, // [layer][slot * kv_dim] IEEE-754 binary16
+    v_cache: Vec<Vec<u16>>, // [layer][slot * kv_dim] IEEE-754 binary16
+    trees: [Tree; TREES],
+    /// See `mark_tokens`.
+    marked: Vec<usize>,
     cached_hidden: Vec<f32>, // Final RMSNorm'd hidden state after `cached`
     has_cached_hidden: bool,
     /// Pre-scored token logits for `cached_hidden` computed during background prewarm,
@@ -369,19 +201,7 @@ pub struct GgufTransformerLm {
     cached_tid_logits: HashMap<usize, f32>,
     logit_cache_valid: bool,
 
-    // Pre-allocated Transformer scratch buffers (zero heap allocations per token step!).
-    buf_x: Vec<f32>,
-    buf_xb: Vec<f32>,
-    buf_q: Vec<f32>,
-    buf_k: Vec<f32>,
-    buf_v: Vec<f32>,
-    buf_att_out: Vec<f32>,
-    buf_hb: Vec<f32>,
-    buf_hb2: Vec<f32>,
-    buf_att_scores: Vec<f32>,
-    /// Pre-allocated Q8_0 input-activation quantization scratch for 4-row `sdot` matvec!
-    buf_xq: Vec<i8>,
-    buf_xs: Vec<f32>,
+    scratch: Scratch,
 }
 
 impl std::fmt::Debug for GgufTransformerLm {
@@ -390,13 +210,15 @@ impl std::fmt::Debug for GgufTransformerLm {
             .field("vocab_size", &self.cfg.vocab_size)
             .field("dim", &self.cfg.dim)
             .field("n_layers", &self.cfg.n_layers)
+            .field("isa", &self.isa)
             .field("cached_len", &self.cached.len())
             .finish()
     }
 }
 
 impl GgufTransformerLm {
-    /// Zero-copy `mmap` load of a GGUF file (0 MB heap copy, `< 0.5 ms` instant load!).
+    /// Load a GGUF file. One that `pack_file` has seen is only mapped; the matrices of any other are
+    /// packed in memory, which takes as much private memory as the file is long.
     pub fn load_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let data = MappedBytes::map_file(path)?;
         Self::from_mapped(data)
@@ -407,6 +229,67 @@ impl GgufTransformerLm {
     }
 
     pub fn from_mapped(data: MappedBytes) -> Result<Self, String> {
+        let mut lm = Self::parse(data)?;
+        lm.pack();
+        Ok(lm)
+    }
+
+    /// Rewrite a model file with its Q8_0 matrices packed, the way the kernels read them. Do this
+    /// once after the file was downloaded or imported, and check its digest before. The size stays
+    /// the same. The old file is replaced at the end, so a crash leaves one or the other. Returns
+    /// whether there was anything to do.
+    pub fn pack_file<P: AsRef<Path>>(path: P) -> Result<bool, String> {
+        let path = path.as_ref();
+        let mut lm = Self::parse(MappedBytes::map_file(path)?)?;
+        if !lm.pack() {
+            return Ok(false);
+        }
+        let mut name = path.as_os_str().to_owned();
+        name.push(".packing");
+        let new = Path::new(&name);
+        let written = std::fs::File::create(new)
+            .and_then(|mut f| f.write_all(&lm.data).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(new, path));
+        written.map(|()| true).map_err(|e| {
+            let _ = std::fs::remove_file(new);
+            format!("failed to write the packed model: {e}")
+        })
+    }
+
+    /// Pack all matrices that are plain Q8_0. False if there are none.
+    fn pack(&mut self) -> bool {
+        let matrices = self.layers.iter_mut().flat_map(|l| {
+            let LayerTensors { attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down, .. } = l;
+            [attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down]
+        });
+        let plain: Vec<&mut TensorView> = [&mut self.token_embd, &mut self.output_weight]
+            .into_iter()
+            .chain(matrices)
+            .filter(|m| m.ggml_type == GgmlType::Q8_0)
+            .collect();
+        if plain.is_empty() {
+            return false;
+        }
+        let mut data = match &mut self.data {
+            MappedBytes::Owned(data) => std::mem::take(data),
+            #[allow(unreachable_patterns)] // where files cannot be mapped
+            mapped => mapped.to_vec(),
+        };
+        for m in plain {
+            m.ggml_type = GgmlType::Packed8;
+            let kind = (GgmlType::Packed8 as u32).to_le_bytes();
+            // The embedding can be the output matrix too.
+            if data[m.type_at..][..4] != kind {
+                data[m.type_at..][..4].copy_from_slice(&kind);
+                let start = self.tensor_data_offset + m.offset;
+                kernels::pack(&mut data[start..start + m.nbytes], m.dims[0]);
+            }
+        }
+        self.data = MappedBytes::Owned(data);
+        true
+    }
+
+    fn parse(data: MappedBytes) -> Result<Self, String> {
         if data.len() < 24 || &data[0..4] != GGUF_MAGIC {
             return Err("invalid GGUF magic".into());
         }
@@ -498,6 +381,7 @@ impl GgufTransformerLm {
                 dims.push(d);
                 n_elems = n_elems.saturating_mul(d);
             }
+            let type_at = r.pos;
             let raw_type = r.u32()?;
             let offset = r.u64()? as usize;
             let ggml_type = GgmlType::from_u32(raw_type).ok_or_else(|| {
@@ -511,6 +395,7 @@ impl GgufTransformerLm {
                     dims,
                     offset,
                     nbytes,
+                    type_at,
                 },
             );
         }
@@ -724,7 +609,7 @@ impl GgufTransformerLm {
         // `dims` are GGUF order: row length first.
         let get_matrix = |name: &str, cols: usize, rows: usize| -> Result<TensorView, String> {
             let tv = get_view(name)?;
-            let quantised = matches!(tv.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0);
+            let quantised = matches!(tv.ggml_type, GgmlType::Q4_0 | GgmlType::Q8_0 | GgmlType::Packed8);
             if tv.dims != [cols, rows] || (quantised && cols % 32 != 0) {
                 return Err(format!("tensor '{name}' is {:?}, expected [{cols}, {rows}]", tv.dims));
             }
@@ -781,11 +666,13 @@ impl GgufTransformerLm {
             });
         }
 
+        // Zeroed pages take no memory until they are written.
+        let cache_slots = max_seq_len + TREES * TREE_SLOTS;
         let k_cache = (0..n_layers)
-            .map(|_| vec![0u16; max_seq_len * kv_dim])
+            .map(|_| vec![0u16; cache_slots * kv_dim])
             .collect();
         let v_cache = (0..n_layers)
-            .map(|_| vec![0u16; max_seq_len * kv_dim])
+            .map(|_| vec![0u16; cache_slots * kv_dim])
             .collect();
 
         // Precompute RoPE `cos`/`sin` tables ONCE at load time (~16 KB, eliminates all per-token trig!).
@@ -818,15 +705,6 @@ impl GgufTransformerLm {
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
-        let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
-        #[cfg(target_arch = "x86_64")]
-        let has_dotprod = is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("f16c");
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let has_dotprod = false;
-
         // Tap decoding is only offered when the whole protocol is known to be reproduced exactly.
         let tap = resolve_tap_tokens(&features, spm.as_ref().map_err(String::as_str), vocab_rows).and_then(|t| {
             if !rope_supported {
@@ -857,14 +735,6 @@ impl GgufTransformerLm {
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
-        let mlp_worker = if has_dotprod && hidden_dim >= 256 {
-            MlpWorker::spawn()
-        } else {
-            None
-        };
-
-        let max_act_dim = dim.max(hidden_dim);
         let logit_cache_cap = next_word_candidates.len().min(1536) + 64;
         Ok(Self {
             data,
@@ -890,33 +760,24 @@ impl GgufTransformerLm {
             tap,
             char_embd,
             forwards: 0,
+            passes: 0,
             next_word_candidates,
             sentinel_token_ids,
             anchor_token_ids,
             space_mode,
-            has_dotprod,
+            isa: Isa::detect(),
             rope_cos,
             rope_sin,
-            #[cfg(target_arch = "aarch64")]
-            mlp_worker,
             cached: Vec::with_capacity(max_seq_len),
             k_cache,
             v_cache,
+            trees: Default::default(),
+            marked: Vec::new(),
             cached_hidden: vec![0.0_f32; dim],
             has_cached_hidden: false,
             cached_tid_logits: HashMap::with_capacity(logit_cache_cap),
             logit_cache_valid: false,
-            buf_x: vec![0.0_f32; dim],
-            buf_xb: vec![0.0_f32; dim],
-            buf_q: vec![0.0_f32; dim],
-            buf_k: vec![0.0_f32; kv_dim],
-            buf_v: vec![0.0_f32; kv_dim],
-            buf_att_out: vec![0.0_f32; dim],
-            buf_hb: vec![0.0_f32; hidden_dim],
-            buf_hb2: vec![0.0_f32; hidden_dim],
-            buf_att_scores: vec![0.0_f32; max_seq_len],
-            buf_xq: vec![0i8; max_act_dim],
-            buf_xs: vec![0.0_f32; max_act_dim / 32 + 1],
+            scratch: Scratch::default(),
         })
     }
 
@@ -959,36 +820,30 @@ impl GgufTransformerLm {
     /// Make the KV cache hold exactly `want`, reusing the longest shared prefix.
     ///
     /// With `need_hidden` the hidden state after the last slot is valid too, which can cost one
-    /// repeated step. `stop` is polled before every step; whatever ends the call early, the slots
-    /// finished so far stay valid and a later call continues from there.
+    /// repeated step. `stop` is polled before every layer; whatever ends the call early, whole
+    /// batches finished so far stay valid and a later call continues from there.
     pub fn sync_slots(
         &mut self,
         want: &[Slot],
         need_hidden: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<(), Halt> {
-        let mut common = self.cached.iter().zip(want).take_while(|(a, b)| a == b).count();
+        let mut common = self.shared_slots(want);
         let complete = common == want.len();
         if complete && need_hidden && !(self.cached.len() == common && self.has_cached_hidden) {
             common = common.saturating_sub(1);
         }
         self.truncate_slots(common);
-        for &slot in &want[common..] {
-            if stop() {
-                return Err(Halt::Stopped);
-            }
-            self.push_slot(slot)
-                .ok_or(Halt::Failed("invalid slot or KV cache full"))?;
-        }
-        Ok(())
+        self.run_batches(&want[common..], &[], need_hidden, stop)
     }
 
-    /// Drop KV slots from `len` on. Their contents are overwritten by the next `push_slot`.
+    /// Drop KV slots from `len` on, and the trees that follow them.
     pub fn truncate_slots(&mut self, len: usize) {
         if len < self.cached.len() {
             self.cached.truncate(len);
             self.forget_hidden();
         }
+        (0..TREES).for_each(|t| self.check_tree(t));
     }
 
     fn forget_hidden(&mut self) {
@@ -997,29 +852,9 @@ impl GgufTransformerLm {
         self.cached_tid_logits.clear();
     }
 
-    /// Append one slot and run the decoder on it. `None` if the cache is full or the slot invalid.
-    pub fn push_slot(&mut self, slot: Slot) -> Option<()> {
-        let pos = self.cached.len();
-        if pos >= self.cfg.max_seq_len {
-            return None;
-        }
-        self.forget_hidden();
-        let ok = match slot {
-            Slot::Token(t) => self.forward_one_token_into_cached(t, pos),
-            Slot::Mix(m) => self.load_mix(&m) && self.run_layers(pos),
-        };
-        if !ok {
-            return None;
-        }
-        self.has_cached_hidden = true;
-        self.cached.push(slot);
-        Some(())
-    }
-
-    /// Weighted sum of `<CHAR_x>` embedding rows into `buf_x`.
-    fn load_mix(&mut self, mix: &CharMix) -> bool {
+    /// Weighted sum of `<CHAR_x>` embedding rows into the zeroed `x`.
+    fn embed_mix(&self, mix: &CharMix, x: &mut [f32]) -> bool {
         let dim = self.cfg.dim;
-        self.buf_x.fill(0.0);
         let mut used = false;
         for (&l, &w) in mix.letters.iter().zip(&mix.weights) {
             let start = l as usize * dim;
@@ -1028,7 +863,7 @@ impl GgufTransformerLm {
             };
             if w > 0.0 {
                 used = true;
-                for (o, &e) in self.buf_x.iter_mut().zip(row) {
+                for (o, &e) in x.iter_mut().zip(row) {
                     *o += w * e;
                 }
             }
@@ -1036,62 +871,7 @@ impl GgufTransformerLm {
         used
     }
 
-    /// Logits over the whole vocabulary after the last pushed slot. `out` must hold `n_logits()`.
-    pub fn logits_into(&mut self, out: &mut [f32]) -> bool {
-        if !self.has_cached_hidden || out.len() != self.n_logits() {
-            return false;
-        }
-        matvec_view_fast(
-            &self.data,
-            self.tensor_data_offset,
-            &self.output_weight,
-            &self.cached_hidden,
-            out,
-            &mut self.buf_xq,
-            &mut self.buf_xs,
-            self.has_dotprod,
-            false,
-            #[cfg(target_arch = "aarch64")]
-            self.mlp_worker.as_ref(),
-        );
-        true
-    }
-
-    /// `f16` values needed to save one KV slot with `save_slot`.
-    pub fn slot_row_len(&self) -> usize {
-        2 * self.cfg.n_layers * self.kv_dim()
-    }
-
-    fn kv_dim(&self) -> usize {
-        self.cfg.dim / self.cfg.n_heads * self.cfg.n_kv_heads
-    }
-
-    /// Append the keys and values of slot `pos` to `out`.
-    pub fn save_slot(&self, pos: usize, out: &mut Vec<u16>) {
-        let kd = self.kv_dim();
-        for (k, v) in self.k_cache.iter().zip(&self.v_cache) {
-            out.extend_from_slice(&k[pos * kd..(pos + 1) * kd]);
-            out.extend_from_slice(&v[pos * kd..(pos + 1) * kd]);
-        }
-    }
-
-    /// Append a slot whose keys and values were saved earlier, without running the decoder.
-    pub fn restore_slot(&mut self, slot: Slot, row: &[u16]) -> Option<()> {
-        let (pos, kd) = (self.cached.len(), self.kv_dim());
-        if pos >= self.cfg.max_seq_len || row.len() != self.slot_row_len() {
-            return None;
-        }
-        for (l, kv) in row.chunks_exact(2 * kd).enumerate() {
-            self.k_cache[l][pos * kd..(pos + 1) * kd].copy_from_slice(&kv[..kd]);
-            self.v_cache[l][pos * kd..(pos + 1) * kd].copy_from_slice(&kv[kd..]);
-        }
-        self.forget_hidden();
-        self.cached.push(slot);
-        Some(())
-    }
-
-    /// The tokens the network was trained on: SentencePiece when the GGUF embeds its tokenizer, otherwise
-    /// [`Self::encode_greedy`].
+    /// SentencePiece encoding when the GGUF embeds its tokenizer, otherwise greedy longest-match (`▁` leading or `inverted_space` trailing) / BPE (`Ġ`).
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<usize> {
         let Some(spm) = self.spm.as_ref().filter(|_| !text.is_empty()) else {
             return self.encode_greedy(text, add_bos);
@@ -1179,10 +959,7 @@ impl GgufTransformerLm {
             target.extend(tail);
         }
         if target.is_empty() {
-            self.cached.clear();
-            self.has_cached_hidden = false;
-            self.logit_cache_valid = false;
-            self.cached_tid_logits.clear();
+            self.truncate_slots(0);
             return;
         }
 
@@ -1206,20 +983,11 @@ impl GgufTransformerLm {
             common = target.len().saturating_sub(1);
         }
 
-        self.cached.truncate(common);
-        self.has_cached_hidden = false;
-        self.logit_cache_valid = false;
-        self.cached_tid_logits.clear();
-        for &tok in &target[common..] {
-            let pos = self.cached.len();
-            if pos >= self.cfg.max_seq_len {
-                break;
-            }
-            if self.forward_one_token_into_cached(tok, pos) {
-                self.has_cached_hidden = true;
-                self.cached.push(Slot::Token(tok));
-            }
-        }
+        self.truncate_slots(common);
+        let known = self.token_embd.dims[1];
+        let missing: Vec<Slot> =
+            target[common..].iter().filter(|&&t| t < known).map(|&t| Slot::Token(t)).collect();
+        let _ = self.run_batches(&missing, &[], true, &|| false);
     }
 
     /// Pre-score top next-word token logits off-thread while the user is typing letters 1..N,
@@ -1230,32 +998,11 @@ impl GgufTransformerLm {
         }
         self.cached_tid_logits.clear();
         #[cfg(target_arch = "aarch64")]
-        let dim = self.cfg.dim;
-        #[cfg(target_arch = "aarch64")]
-        let use_sdot = self.has_dotprod
-            && self.output_weight.ggml_type == GgmlType::Q8_0
-            && dim >= 32
-            && dim % 32 == 0
-            && self.buf_xq.len() >= dim
-            && self.buf_xs.len() >= dim / 32;
-        #[cfg(target_arch = "aarch64")]
-        if use_sdot {
-            let n_blocks = dim / 32;
-            quantize_x_q8_0(&self.cached_hidden, &mut self.buf_xq[..dim], &mut self.buf_xs[..n_blocks]);
-            let slice = view_bytes_raw(&self.data, self.tensor_data_offset, &self.output_weight);
-            let row_bytes = n_blocks * 34;
-            for &(tid, _) in &self.next_word_candidates {
-                let l = unsafe {
-                    dot_q8_0_sdot_row(slice, row_bytes, n_blocks, tid, &self.buf_xq[..dim], &self.buf_xs[..n_blocks])
-                };
-                self.cached_tid_logits.insert(tid, l);
-            }
-            for &sid in &self.sentinel_token_ids {
-                let l = unsafe {
-                    dot_q8_0_sdot_row(slice, row_bytes, n_blocks, sid, &self.buf_xq[..dim], &self.buf_xs[..n_blocks])
-                };
-                self.cached_tid_logits.insert(sid, l);
-            }
+        if self.output_weight.ggml_type == GgmlType::Packed8 {
+            let words = self.next_word_candidates.iter().map(|&(tid, _)| tid);
+            let ids: Vec<usize> = words.chain(self.sentinel_token_ids.iter().copied()).collect();
+            let logits = self.trunk_logits(&ids);
+            self.cached_tid_logits.extend(ids.into_iter().zip(logits));
             self.logit_cache_valid = true;
             return;
         }
@@ -1550,222 +1297,24 @@ impl GgufTransformerLm {
             .collect()
     }
 
-    /// Run a single Llama decoder step for `token_id` at `pos` using pre-allocated scratch buffers
-    /// (ZERO heap allocations per token!), writing final RMSNorm'd hidden state directly into `self.cached_hidden`.
-    fn forward_one_token_into_cached(&mut self, token_id: usize, pos: usize) -> bool {
-        read_embedding_row_into(
-            &self.data,
-            self.tensor_data_offset,
-            &self.token_embd,
-            token_id,
-            &mut self.buf_x,
-        ) && self.run_layers(pos)
-    }
-
-    /// Run the decoder stack on the input embedding already in `buf_x`, writing KV slot `pos`.
-    fn run_layers(&mut self, pos: usize) -> bool {
-        let dim = self.cfg.dim;
-        let hidden_dim = self.cfg.hidden_dim;
-        let n_heads = self.cfg.n_heads;
-        let n_kv_heads = self.cfg.n_kv_heads;
-        let head_dim = dim / n_heads;
-        let kv_dim = head_dim * n_kv_heads;
-        let kv_mul = (n_heads / n_kv_heads).max(1);
-        let seq_len = pos + 1;
-        if seq_len > self.buf_att_scores.len() {
-            return false;
-        }
-
-        self.forwards += 1;
-
-        let data: &[u8] = &self.data;
-        let base_off = self.tensor_data_offset;
-        let rms_eps = self.cfg.rms_eps;
-        let has_dotprod = self.has_dotprod;
-        let rope_half = head_dim / 2;
-        let rope_off = pos * rope_half;
-        let cos_row = &self.rope_cos[rope_off..rope_off + rope_half];
-        let sin_row = &self.rope_sin[rope_off..rope_off + rope_half];
-        #[cfg(target_arch = "aarch64")]
-        let worker = self.mlp_worker.as_ref();
-
-        for l in 0..self.cfg.n_layers {
-            let layer = &self.layers[l];
-            // 1. Pre-attention RMSNorm (NEON accelerated, zero allocations!).
-            rmsnorm(&mut self.buf_xb, &self.buf_x, &layer.attn_norm, rms_eps);
-
-            // 2. Q, K, V projections — quantize shared `buf_xb` ONCE for all 3 matrices!
-            let q_prequant = layer.attn_q.ggml_type == GgmlType::Q8_0;
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.attn_q,
-                &self.buf_xb,
-                &mut self.buf_q,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                false,
-                #[cfg(target_arch = "aarch64")]
-                worker,
-            );
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.attn_k,
-                &self.buf_xb,
-                &mut self.buf_k,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                q_prequant,
-                #[cfg(target_arch = "aarch64")]
-                None,
-            );
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.attn_v,
-                &self.buf_xb,
-                &mut self.buf_v,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                q_prequant || layer.attn_k.ggml_type == GgmlType::Q8_0,
-                #[cfg(target_arch = "aarch64")]
-                None,
-            );
-
-            // 3. Precomputed LUT Rotary Position Embeddings (0 trig calls per token!).
-            apply_rope_lut(&mut self.buf_q, head_dim, cos_row, sin_row);
-            apply_rope_lut(&mut self.buf_k, head_dim, cos_row, sin_row);
-
-            // 4. Write K, V into F16 incremental KV cache (50% less RAM & bandwidth!).
-            let cache_off = pos * kv_dim;
-            let k_dst = &mut self.k_cache[l][cache_off..cache_off + kv_dim];
-            let v_dst = &mut self.v_cache[l][cache_off..cache_off + kv_dim];
-            for i in 0..kv_dim {
-                k_dst[i] = f32_to_f16(self.buf_k[i]);
-                v_dst[i] = f32_to_f16(self.buf_v[i]);
-            }
-
-            // 5. Grouped-Query Causal Self-Attention over F16 KV cache.
-            let scale = 1.0 / (head_dim as f32).sqrt();
-            let att_scores = &mut self.buf_att_scores[..seq_len];
-            for h in 0..n_heads {
-                let qh = &self.buf_q[h * head_dim..(h + 1) * head_dim];
-                let kvh = h / kv_mul;
-                let mut max_s = f32::NEG_INFINITY;
-
-                for t in 0..seq_len {
-                    let koff = t * kv_dim + kvh * head_dim;
-                    let kh = &self.k_cache[l][koff..koff + head_dim];
-                    let s = dot_f32_f16(qh, kh, has_dotprod) * scale;
-                    att_scores[t] = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-
-                let mut sum_e = 0.0_f32;
-                for s in att_scores.iter_mut() {
-                    *s = (*s - max_s).exp();
-                    sum_e += *s;
-                }
-                let inv = 1.0 / sum_e.max(1e-9);
-                for s in att_scores.iter_mut() {
-                    *s *= inv;
-                }
-
-                let out_h = &mut self.buf_att_out[h * head_dim..(h + 1) * head_dim];
-                out_h.fill(0.0);
-                for t in 0..seq_len {
-                    let w = att_scores[t];
-                    let voff = t * kv_dim + kvh * head_dim;
-                    let vh = &self.v_cache[l][voff..voff + head_dim];
-                    axpy_f32_f16(out_h, w, vh, has_dotprod);
-                }
-            }
-
-            // 6. Output projection + residual add.
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.attn_output,
-                &self.buf_att_out,
-                &mut self.buf_xb,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                false,
-                #[cfg(target_arch = "aarch64")]
-                worker,
-            );
-            for i in 0..dim {
-                self.buf_x[i] += self.buf_xb[i];
-            }
-
-            // 7. Pre-FFN RMSNorm + 2-thread parallel SwiGLU MLP — quantize shared `buf_xb` ONCE!
-            rmsnorm(&mut self.buf_xb, &self.buf_x, &layer.ffn_norm, rms_eps);
-            let gate_prequant = layer.ffn_gate.ggml_type == GgmlType::Q8_0;
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.ffn_gate,
-                &self.buf_xb,
-                &mut self.buf_hb,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                false,
-                #[cfg(target_arch = "aarch64")]
-                worker,
-            );
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.ffn_up,
-                &self.buf_xb,
-                &mut self.buf_hb2,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                gate_prequant,
-                #[cfg(target_arch = "aarch64")]
-                worker,
-            );
-            for i in 0..hidden_dim {
-                let g = self.buf_hb[i];
-                let silu = g / (1.0 + (-g).exp());
-                self.buf_hb[i] = silu * self.buf_hb2[i];
-            }
-            matvec_view_fast(
-                data,
-                base_off,
-                &layer.ffn_down,
-                &self.buf_hb,
-                &mut self.buf_xb,
-                &mut self.buf_xq,
-                &mut self.buf_xs,
-                has_dotprod,
-                false,
-                #[cfg(target_arch = "aarch64")]
-                worker,
-            );
-            for i in 0..dim {
-                self.buf_x[i] += self.buf_xb[i];
-            }
-        }
-
-        rmsnorm(&mut self.cached_hidden, &self.buf_x, &self.output_norm, rms_eps);
-        true
-    }
 }
 
 #[inline]
 fn view_bytes_raw<'a>(data: &'a [u8], base_off: usize, tv: &TensorView) -> &'a [u8] {
     let start = base_off + tv.offset;
     &data[start..start + tv.nbytes]
+}
+
+/// One row in the format `dot_quant_row` and `dequantize_row` read.
+fn row_bytes<'a>(data: &'a [u8], base_off: usize, tv: &TensorView, row: usize) -> Option<Cow<'a, [u8]>> {
+    let m = view_bytes_raw(data, base_off, tv);
+    let cols = *tv.dims.first()?;
+    if tv.ggml_type == GgmlType::Packed8 {
+        return kernels::unpack_row(m, cols, row).map(Cow::Owned);
+    }
+    let len = tv.ggml_type.byte_size(cols);
+    let start = row.checked_mul(len)?;
+    m.get(start..start.checked_add(len)?).map(Cow::Borrowed)
 }
 
 fn read_embedding_row_into(
@@ -1775,466 +1324,30 @@ fn read_embedding_row_into(
     row: usize,
     out: &mut [f32],
 ) -> bool {
-    let slice = view_bytes_raw(data, base_off, tv);
-    let cols = tv.dims.first().copied().unwrap_or(out.len());
-    if cols != out.len() {
+    if tv.dims.first() != Some(&out.len()) {
         return false;
     }
-    let row_bytes = tv.ggml_type.byte_size(cols);
-    let Some(start) = row.checked_mul(row_bytes) else {
-        return false;
-    };
-    let Some(end) = start.checked_add(row_bytes) else {
-        return false;
-    };
-    if end > slice.len() {
-        return false;
-    }
-    dequantize_row(tv.ggml_type, &slice[start..end], out);
-    true
+    let bytes = row_bytes(data, base_off, tv, row);
+    bytes.map(|b| dequantize_row(tv.ggml_type, &b, out)).is_some()
 }
 
-#[inline]
 fn dot_view_row_raw(data: &[u8], base_off: usize, tv: &TensorView, row: usize, x: &[f32]) -> f32 {
-    let slice = view_bytes_raw(data, base_off, tv);
-    let cols = x.len();
-    let row_bytes = tv.ggml_type.byte_size(cols);
-    let Some(start) = row.checked_mul(row_bytes) else {
-        return 0.0;
-    };
-    let Some(end) = start.checked_add(row_bytes) else {
-        return 0.0;
-    };
-    if end > slice.len() {
-        return 0.0;
-    }
-    dot_quant_row(tv.ggml_type, &slice[start..end], x)
+    row_bytes(data, base_off, tv, row).map_or(0.0, |b| dot_quant_row(tv.ggml_type, &b, x))
 }
 
-/// High-throughput 4-row blocked matrix-vector multiply with ARM64 `sdot` (`vdotq_s32`)
-/// Q8_0 × Q8_0 acceleration (reusing input activation `x` across 4 weight rows in NEON registers!).
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn matvec_view_fast(
-    data: &[u8],
-    base_off: usize,
-    tv: &TensorView,
-    x: &[f32],
-    out: &mut [f32],
-    buf_xq: &mut [i8],
-    buf_xs: &mut [f32],
-    has_dotprod: bool,
-    reuse_quant_x: bool,
-    #[cfg(target_arch = "aarch64")] worker: Option<&MlpWorker>,
-) {
-    let slice = view_bytes_raw(data, base_off, tv);
-    let cols = x.len();
-    let row_bytes = tv.ggml_type.byte_size(cols);
-
-    #[cfg(target_arch = "aarch64")]
-    if tv.ggml_type == GgmlType::Q8_0
-        && cols >= 32
-        && cols % 32 == 0
-        && has_dotprod
-        && buf_xq.len() >= cols
-        && buf_xs.len() >= cols / 32
-    {
-        let n_blocks = cols / 32;
-        if !reuse_quant_x {
-            quantize_x_q8_0(x, &mut buf_xq[..cols], &mut buf_xs[..n_blocks]);
-        }
-        // SAFETY: `has_dotprod` checked via `is_aarch64_feature_detected!("dotprod")`.
-        unsafe {
-            if let Some(w) = worker {
-                if out.len() >= 256 && out.len().saturating_mul(cols) >= 131_072 {
-                    w.dispatch_and_join_sdot(
-                        slice,
-                        row_bytes,
-                        n_blocks,
-                        &buf_xq[..cols],
-                        &buf_xs[..n_blocks],
-                        out,
-                    );
-                    return;
-                }
-            }
-            matvec_q8_0_sdot_4x(
-                slice,
-                row_bytes,
-                n_blocks,
-                &buf_xq[..cols],
-                &buf_xs[..n_blocks],
-                out,
-            );
-        }
-        return;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if tv.ggml_type == GgmlType::Q8_0 && cols >= 32 && cols % 32 == 0 {
-        let _ = (buf_xq, buf_xs, has_dotprod, reuse_quant_x, worker);
-        unsafe {
-            matvec_q8_0_neon(slice, row_bytes, x, out);
-        }
-        return;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    if tv.ggml_type == GgmlType::Q8_0
-        && cols >= 32
-        && cols % 32 == 0
-        && has_dotprod
-        && buf_xq.len() >= cols
-        && buf_xs.len() >= cols / 32
-    {
-        let n_blocks = cols / 32;
-        // SAFETY: on x86-64 `has_dotprod` means AVX2, FMA and F16C were detected at load.
-        unsafe {
-            if !reuse_quant_x {
-                x86::quantize_x_q8_0(x, &mut buf_xq[..cols], &mut buf_xs[..n_blocks]);
-            }
-            x86::matvec_q8_0(slice, n_blocks, &buf_xq[..cols], &buf_xs[..n_blocks], out);
-        }
-        return;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    let _ = worker;
-    let _ = (buf_xq, buf_xs, has_dotprod, reuse_quant_x);
-    for (r, o) in out.iter_mut().enumerate() {
-        let start = r * row_bytes;
-        let end = start + row_bytes;
-        if end <= slice.len() {
-            *o = dot_quant_row(tv.ggml_type, &slice[start..end], x);
-        } else {
-            *o = 0.0;
-        }
-    }
-}
-
-/// Quantize f32 activation vector `x` into Q8_0 blocks `(scale, i8[32])` ONCE per `matvec` (~1 µs).
-#[cfg(any(target_arch = "aarch64", test))]
+/// Quantize f32 activations into Q8_0 blocks `(scale, i8[32])`. The other quantisers must agree with
+/// this one.
 #[inline]
 pub(crate) fn quantize_x_q8_0(x: &[f32], xq: &mut [i8], xs: &mut [f32]) {
     for (b, (xc, qc)) in x.chunks_exact(32).zip(xq.chunks_exact_mut(32)).enumerate() {
-        let mut amax = 0.0_f32;
-        for &v in xc {
-            let a = v.abs();
-            if a > amax {
-                amax = a;
-            }
-        }
-        let scale = amax / 127.0;
+        // The bits of magnitudes sort like integers, with NaN above everything else. The scale is then
+        // NaN and so is every product with this block.
+        let largest = xc.iter().map(|v| v.abs().to_bits()).max().unwrap_or(0);
+        let scale = f32::from_bits(largest) / 127.0;
         let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         xs[b] = scale;
         for i in 0..32 {
             qc[i] = (xc[i] * inv).round().clamp(-127.0, 127.0) as i8;
-        }
-    }
-}
-
-/// Stable inline ARMv8.2 `sdot` (`vdotq_s32`) helper: computes 4x4 signed i8 dot-products in 1 instruction!
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-#[inline]
-unsafe fn neon_sdot_s32(
-    mut acc: std::arch::aarch64::int32x4_t,
-    a: std::arch::aarch64::int8x16_t,
-    b: std::arch::aarch64::int8x16_t,
-) -> std::arch::aarch64::int32x4_t {
-    std::arch::asm!(
-        "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
-        acc = inout(vreg) acc,
-        a = in(vreg) a,
-        b = in(vreg) b,
-        options(pure, nomem, nostack)
-    );
-    acc
-}
-
-/// 4-row blocked ARMv8.2 `sdot` Q8_0 × Q8_0 kernel:
-/// loads each quantized `x` block ONCE into NEON registers and computes 4 output rows in parallel!
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-pub(crate) unsafe fn matvec_q8_0_sdot_4x(
-    slice: &[u8],
-    row_bytes: usize,
-    n_blocks: usize,
-    xq: &[i8],
-    xs: &[f32],
-    out: &mut [f32],
-) {
-    use std::arch::aarch64::*;
-
-    let n_rows = out.len();
-    let max_full_rows = if row_bytes > 0 {
-        (slice.len() / row_bytes).min(n_rows)
-    } else {
-        0
-    };
-    let mut r = 0usize;
-    let xq_ptr = xq.as_ptr();
-    let base_ptr = slice.as_ptr();
-
-    while r + 4 <= max_full_rows {
-        let r0 = base_ptr.add(r * row_bytes);
-        let r1 = base_ptr.add((r + 1) * row_bytes);
-        let r2 = base_ptr.add((r + 2) * row_bytes);
-        let r3 = base_ptr.add((r + 3) * row_bytes);
-
-        let mut acc0 = 0.0_f32;
-        let mut acc1 = 0.0_f32;
-        let mut acc2 = 0.0_f32;
-        let mut acc3 = 0.0_f32;
-
-        for b in 0..n_blocks {
-            let boff = b * 34;
-            let sx = *xs.get_unchecked(b);
-            let xv0 = vld1q_s8(xq_ptr.add(b * 32));
-            let xv1 = vld1q_s8(xq_ptr.add(b * 32 + 16));
-
-            let p0 = r0.add(boff);
-            let d0 = f16_to_f32(u16::from_le_bytes([*p0, *p0.add(1)])) * sx;
-            let s0 = neon_sdot_s32(
-                neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p0.add(2) as *const i8), xv0),
-                vld1q_s8(p0.add(18) as *const i8),
-                xv1,
-            );
-            acc0 += d0 * (vaddvq_s32(s0) as f32);
-
-            let p1 = r1.add(boff);
-            let d1 = f16_to_f32(u16::from_le_bytes([*p1, *p1.add(1)])) * sx;
-            let s1 = neon_sdot_s32(
-                neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p1.add(2) as *const i8), xv0),
-                vld1q_s8(p1.add(18) as *const i8),
-                xv1,
-            );
-            acc1 += d1 * (vaddvq_s32(s1) as f32);
-
-            let p2 = r2.add(boff);
-            let d2 = f16_to_f32(u16::from_le_bytes([*p2, *p2.add(1)])) * sx;
-            let s2 = neon_sdot_s32(
-                neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p2.add(2) as *const i8), xv0),
-                vld1q_s8(p2.add(18) as *const i8),
-                xv1,
-            );
-            acc2 += d2 * (vaddvq_s32(s2) as f32);
-
-            let p3 = r3.add(boff);
-            let d3 = f16_to_f32(u16::from_le_bytes([*p3, *p3.add(1)])) * sx;
-            let s3 = neon_sdot_s32(
-                neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p3.add(2) as *const i8), xv0),
-                vld1q_s8(p3.add(18) as *const i8),
-                xv1,
-            );
-            acc3 += d3 * (vaddvq_s32(s3) as f32);
-        }
-        *out.get_unchecked_mut(r) = acc0;
-        *out.get_unchecked_mut(r + 1) = acc1;
-        *out.get_unchecked_mut(r + 2) = acc2;
-        *out.get_unchecked_mut(r + 3) = acc3;
-        r += 4;
-    }
-
-    while r < max_full_rows {
-        let rr = base_ptr.add(r * row_bytes);
-        let mut acc = 0.0_f32;
-        for b in 0..n_blocks {
-            let p = rr.add(b * 34);
-            let d = f16_to_f32(u16::from_le_bytes([*p, *p.add(1)])) * *xs.get_unchecked(b);
-            let xv0 = vld1q_s8(xq_ptr.add(b * 32));
-            let xv1 = vld1q_s8(xq_ptr.add(b * 32 + 16));
-            let s = neon_sdot_s32(
-                neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p.add(2) as *const i8), xv0),
-                vld1q_s8(p.add(18) as *const i8),
-                xv1,
-            );
-            acc += d * (vaddvq_s32(s) as f32);
-        }
-        *out.get_unchecked_mut(r) = acc;
-        r += 1;
-    }
-    while r < n_rows {
-        *out.get_unchecked_mut(r) = 0.0;
-        r += 1;
-    }
-}
-
-/// Single-row ARMv8.2 `sdot` dot-product for ultra-fast `output_weight` candidate logit caching!
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "dotprod")]
-unsafe fn dot_q8_0_sdot_row(
-    slice: &[u8],
-    row_bytes: usize,
-    n_blocks: usize,
-    row: usize,
-    xq: &[i8],
-    xs: &[f32],
-) -> f32 {
-    use std::arch::aarch64::*;
-    let Some(start) = row.checked_mul(row_bytes) else {
-        return 0.0;
-    };
-    let Some(end) = start.checked_add(row_bytes) else {
-        return 0.0;
-    };
-    if end > slice.len() {
-        return 0.0;
-    }
-    let rr = slice.as_ptr().add(start);
-    let xq_ptr = xq.as_ptr();
-    let mut acc = 0.0_f32;
-    for b in 0..n_blocks {
-        let p = rr.add(b * 34);
-        let d = f16_to_f32(u16::from_le_bytes([*p, *p.add(1)])) * *xs.get_unchecked(b);
-        let xv0 = vld1q_s8(xq_ptr.add(b * 32));
-        let xv1 = vld1q_s8(xq_ptr.add(b * 32 + 16));
-        let s = neon_sdot_s32(
-            neon_sdot_s32(vdupq_n_s32(0), vld1q_s8(p.add(2) as *const i8), xv0),
-            vld1q_s8(p.add(18) as *const i8),
-            xv1,
-        );
-        acc += d * (vaddvq_s32(s) as f32);
-    }
-    acc
-}
-
-/// NEON f32 FMA row-wise fallback for ARMv8.0 CPUs without `dotprod`.
-#[cfg(target_arch = "aarch64")]
-unsafe fn matvec_q8_0_neon(slice: &[u8], row_bytes: usize, x: &[f32], out: &mut [f32]) {
-    let n_rows = out.len();
-    let max_full_rows = if row_bytes > 0 {
-        (slice.len() / row_bytes).min(n_rows)
-    } else {
-        0
-    };
-    for r in 0..max_full_rows {
-        let start = r * row_bytes;
-        out[r] = dot_q8_0_neon(&slice[start..start + row_bytes], x);
-    }
-    for o in &mut out[max_full_rows..] {
-        *o = 0.0;
-    }
-}
-
-/// AVX2 kernels with the same arithmetic as the `sdot` path: exact integer block sums, scaled and
-/// accumulated in the same order, so both produce identical results.
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn quantize_x_q8_0(x: &[f32], xq: &mut [i8], xs: &mut [f32]) {
-        let sign = _mm256_set1_ps(-0.0);
-        // Largest float below 0.5: adding it and truncating rounds half away from zero.
-        let half = _mm256_set1_ps(0.499_999_97);
-        let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        for ((xc, qc), s) in x.chunks_exact(32).zip(xq.chunks_exact_mut(32)).zip(xs) {
-            let v = [0, 8, 16, 24].map(|i| _mm256_loadu_ps(xc.as_ptr().add(i)));
-            let abs = v.map(|a| _mm256_andnot_ps(sign, a));
-            let m = _mm256_max_ps(_mm256_max_ps(abs[0], abs[1]), _mm256_max_ps(abs[2], abs[3]));
-            let m = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
-            let m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-            let amax = _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps::<1>(m, m)));
-            let scale = amax / 127.0;
-            *s = scale;
-            let inv = _mm256_set1_ps(if scale > 0.0 { 1.0 / scale } else { 0.0 });
-            let q = v.map(|a| {
-                let p = _mm256_mul_ps(a, inv);
-                let bias = _mm256_or_ps(half, _mm256_and_ps(p, sign));
-                _mm256_cvttps_epi32(_mm256_add_ps(p, bias))
-            });
-            let lo = _mm256_packs_epi32(q[0], q[1]);
-            let hi = _mm256_packs_epi32(q[2], q[3]);
-            let bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(lo, hi), order);
-            _mm256_storeu_si256(qc.as_mut_ptr().cast(), bytes);
-        }
-    }
-
-    /// Sum of 32 i8 products as eight i32 lanes. `|w|` fits u8 even for -128, and pairs of
-    /// products stay below i16 saturation (2 * 128 * 127).
-    #[inline]
-    #[target_feature(enable = "avx2,fma,f16c")]
-    unsafe fn dot32(w: *const u8, x: __m256i) -> __m256i {
-        let w = _mm256_loadu_si256(w.cast());
-        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
-        _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
-    }
-
-    #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn matvec_q8_0(m: &[u8], n_blocks: usize, xq: &[i8], xs: &[f32], out: &mut [f32]) {
-        let row_bytes = n_blocks * 34;
-        let rows = (m.len() / row_bytes).min(out.len());
-        let scale_bits = |p: *const u8| i64::from(p.cast::<u16>().read_unaligned());
-        let mut r = 0;
-        while r + 4 <= rows {
-            let base = m.as_ptr().add(r * row_bytes);
-            let mut acc = _mm_setzero_ps();
-            for b in 0..n_blocks {
-                let x = _mm256_loadu_si256(xq.as_ptr().add(b * 32).cast());
-                let p = [0, 1, 2, 3].map(|i| base.add(i * row_bytes + b * 34));
-                let s = p.map(|p| dot32(p.add(2), x));
-                let s = _mm256_hadd_epi32(_mm256_hadd_epi32(s[0], s[1]), _mm256_hadd_epi32(s[2], s[3]));
-                let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
-                let d = scale_bits(p[0])
-                    | scale_bits(p[1]) << 16
-                    | scale_bits(p[2]) << 32
-                    | scale_bits(p[3]) << 48;
-                let d = _mm_mul_ps(_mm_cvtph_ps(_mm_cvtsi64_si128(d)), _mm_set1_ps(xs[b]));
-                acc = _mm_add_ps(acc, _mm_mul_ps(d, _mm_cvtepi32_ps(s)));
-            }
-            _mm_storeu_ps(out.as_mut_ptr().add(r), acc);
-            r += 4;
-        }
-        for r in r..rows {
-            let base = m.as_ptr().add(r * row_bytes);
-            let mut acc = 0.0_f32;
-            for b in 0..n_blocks {
-                let p = base.add(b * 34);
-                let s = dot32(p.add(2), _mm256_loadu_si256(xq.as_ptr().add(b * 32).cast()));
-                let s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
-                let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
-                let s = _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)));
-                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi64_si128(scale_bits(p))));
-                acc += d * xs[b] * s as f32;
-            }
-            out[r] = acc;
-        }
-        out[rows..].fill(0.0);
-    }
-
-    #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn dot_f32_f16(q: &[f32], k16: &[u16]) -> f32 {
-        let n = q.len().min(k16.len());
-        let mut acc = _mm256_setzero_ps();
-        let mut i = 0;
-        while i + 8 <= n {
-            let k = _mm256_cvtph_ps(_mm_loadu_si128(k16.as_ptr().add(i).cast()));
-            acc = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(i)), k, acc);
-            i += 8;
-        }
-        let s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
-        let s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-        let mut sum = _mm_cvtss_f32(_mm_add_ss(s, _mm_shuffle_ps::<1>(s, s)));
-        for i in i..n {
-            sum += q[i] * super::f16_to_f32(k16[i]);
-        }
-        sum
-    }
-
-    #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn axpy_f32_f16(out: &mut [f32], w: f32, v16: &[u16]) {
-        let n = out.len().min(v16.len());
-        let vw = _mm256_set1_ps(w);
-        let mut i = 0;
-        while i + 8 <= n {
-            let v = _mm256_cvtph_ps(_mm_loadu_si128(v16.as_ptr().add(i).cast()));
-            let o = out.as_mut_ptr().add(i);
-            _mm256_storeu_ps(o, _mm256_fmadd_ps(vw, v, _mm256_loadu_ps(o)));
-            i += 8;
-        }
-        for i in i..n {
-            out[i] += w * super::f16_to_f32(v16[i]);
         }
     }
 }
@@ -2258,58 +1371,6 @@ fn decode_f32_or_f16(tv: &TensorView, slice: &[u8]) -> Option<Vec<f32>> {
 }
 
 #[inline]
-fn dot_f32_f16(q: &[f32], k16: &[u16], simd: bool) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    if simd {
-        // SAFETY: `simd` means AVX2, FMA and F16C were detected at load.
-        return unsafe { x86::dot_f32_f16(q, k16) };
-    }
-    let _ = simd;
-    let mut s0 = 0.0_f32;
-    let mut s1 = 0.0_f32;
-    let mut s2 = 0.0_f32;
-    let mut s3 = 0.0_f32;
-    let mut i = 0usize;
-    let n = q.len().min(k16.len());
-    while i + 4 <= n {
-        s0 += q[i] * f16_to_f32(k16[i]);
-        s1 += q[i + 1] * f16_to_f32(k16[i + 1]);
-        s2 += q[i + 2] * f16_to_f32(k16[i + 2]);
-        s3 += q[i + 3] * f16_to_f32(k16[i + 3]);
-        i += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        sum += q[i] * f16_to_f32(k16[i]);
-        i += 1;
-    }
-    sum
-}
-
-#[inline]
-fn axpy_f32_f16(out: &mut [f32], w: f32, v16: &[u16], simd: bool) {
-    #[cfg(target_arch = "x86_64")]
-    if simd {
-        // SAFETY: `simd` means AVX2, FMA and F16C were detected at load.
-        return unsafe { x86::axpy_f32_f16(out, w, v16) };
-    }
-    let _ = simd;
-    let n = out.len().min(v16.len());
-    let mut i = 0usize;
-    while i + 4 <= n {
-        out[i] += w * f16_to_f32(v16[i]);
-        out[i + 1] += w * f16_to_f32(v16[i + 1]);
-        out[i + 2] += w * f16_to_f32(v16[i + 2]);
-        out[i + 3] += w * f16_to_f32(v16[i + 3]);
-        i += 4;
-    }
-    while i < n {
-        out[i] += w * f16_to_f32(v16[i]);
-        i += 1;
-    }
-}
-
-#[inline]
 fn dot_quant_row(t: GgmlType, row_bytes: &[u8], x: &[f32]) -> f32 {
     match t {
         GgmlType::F32 => {
@@ -2326,7 +1387,7 @@ fn dot_quant_row(t: GgmlType, row_bytes: &[u8], x: &[f32]) -> f32 {
             }
             sum
         }
-        GgmlType::Q8_0 => {
+        GgmlType::Q8_0 | GgmlType::Packed8 => {
             // Each block = 2-byte f16 scale + 32 signed i8 weights (34 bytes total).
             #[cfg(target_arch = "aarch64")]
             {
@@ -2415,7 +1476,7 @@ fn dequantize_row(t: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
                 *o = f16_to_f32(u16::from_le_bytes(c.try_into().unwrap()));
             }
         }
-        GgmlType::Q8_0 => {
+        GgmlType::Q8_0 | GgmlType::Packed8 => {
             for (blk, os) in row_bytes.chunks_exact(34).zip(out.chunks_exact_mut(32)) {
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 for i in 0..32 {
@@ -2432,80 +1493,6 @@ fn dequantize_row(t: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
                     os[i + 16] = d * ((((byte >> 4) & 0x0F) as i32 - 8) as f32);
                 }
             }
-        }
-    }
-}
-
-fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
-    let n = x.len();
-    if n == 0 {
-        return;
-    }
-    assert!(out.len() >= n && w.len() >= n, "rmsnorm slice length mismatch");
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut acc0 = vdupq_n_f32(0.0);
-        let mut acc1 = vdupq_n_f32(0.0);
-        let mut i = 0usize;
-        let xp = x.as_ptr();
-        while i + 8 <= n {
-            let v0 = vld1q_f32(xp.add(i));
-            let v1 = vld1q_f32(xp.add(i + 4));
-            acc0 = vfmaq_f32(acc0, v0, v0);
-            acc1 = vfmaq_f32(acc1, v1, v1);
-            i += 8;
-        }
-        let mut ss = vaddvq_f32(vaddq_f32(acc0, acc1));
-        while i < n {
-            let v = *xp.add(i);
-            ss += v * v;
-            i += 1;
-        }
-        let inv = 1.0 / (ss / (n as f32) + eps).sqrt();
-        let vinv = vdupq_n_f32(inv);
-        let wp = w.as_ptr();
-        let op = out.as_mut_ptr();
-        let mut j = 0usize;
-        while j + 8 <= n {
-            let x0 = vld1q_f32(xp.add(j));
-            let x1 = vld1q_f32(xp.add(j + 4));
-            let w0 = vld1q_f32(wp.add(j));
-            let w1 = vld1q_f32(wp.add(j + 4));
-            vst1q_f32(op.add(j), vmulq_f32(vmulq_f32(x0, vinv), w0));
-            vst1q_f32(op.add(j + 4), vmulq_f32(vmulq_f32(x1, vinv), w1));
-            j += 8;
-        }
-        while j < n {
-            *op.add(j) = *xp.add(j) * inv * *wp.add(j);
-            j += 1;
-        }
-        return;
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let ss: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-        let inv = 1.0 / (ss + eps).sqrt();
-        for i in 0..x.len() {
-            out[i] = x[i] * inv * w[i];
-        }
-    }
-}
-
-#[inline]
-fn apply_rope_lut(vec: &mut [f32], head_dim: usize, cos_row: &[f32], sin_row: &[f32]) {
-    let n_heads = vec.len() / head_dim;
-    let half = head_dim / 2;
-    for h in 0..n_heads {
-        let base = h * head_dim;
-        for i in 0..half {
-            let c = cos_row[i];
-            let s = sin_row[i];
-            let p = base + i * 2;
-            let v0 = vec[p];
-            let v1 = vec[p + 1];
-            vec[p] = v0 * c - v1 * s;
-            vec[p + 1] = v0 * s + v1 * c;
         }
     }
 }
@@ -3245,69 +2232,6 @@ mod tests {
                     t.encode("we’re here… e\u{301} ok! ");
                 }
             }
-        }
-    }
-
-    /// The AVX2 kernels must do the arithmetic of the portable Q8_0 x Q8_0 loop bit for bit.
-    #[cfg(target_arch = "x86_64")]
-    #[test]
-    fn avx2_kernels_match_scalar() {
-        if !(is_x86_feature_detected!("avx2")
-            && is_x86_feature_detected!("fma")
-            && is_x86_feature_detected!("f16c"))
-        {
-            return;
-        }
-        let mut seed = 1u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            seed >> 8
-        };
-        for (rows, blocks) in [(1, 1), (3, 2), (4, 1), (7, 3), (64, 16), (13, 48)] {
-            let cols = blocks * 32;
-            let row_bytes = blocks * 34;
-            let mut m = vec![0u8; rows * row_bytes];
-            for block in m.chunks_exact_mut(34) {
-                block[..2].copy_from_slice(&f32_to_f16(next() as f32 * 1e-10).to_le_bytes());
-                block[2..].iter_mut().for_each(|b| *b = next() as u8); // includes -128
-            }
-            let mut x: Vec<f32> = (0..cols).map(|_| next() as f32 / 4e6 - 2.0).collect();
-            // Exact halves after scaling, an all-zero block and extremes.
-            x[..4].copy_from_slice(&[127.0, 0.5, -0.5, -2.5]);
-            if blocks > 1 {
-                x[32..64].fill(0.0);
-            }
-
-            let (mut q, mut s) = (vec![0i8; cols], vec![0f32; blocks]);
-            let (mut q2, mut s2) = (q.clone(), s.clone());
-            quantize_x_q8_0(&x, &mut q, &mut s);
-            unsafe { x86::quantize_x_q8_0(&x, &mut q2, &mut s2) };
-            assert_eq!((&q, &s), (&q2, &s2));
-
-            let want: Vec<f32> = m
-                .chunks_exact(row_bytes)
-                .map(|row| {
-                    row.chunks_exact(34).enumerate().fold(0.0, |acc, (b, blk)| {
-                        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * s[b];
-                        let w = blk[2..].iter().map(|&w| i32::from(w as i8));
-                        let sum: i32 = w.zip(&q[b * 32..]).map(|(w, &x)| w * i32::from(x)).sum();
-                        acc + d * sum as f32
-                    })
-                })
-                .collect();
-            let mut out = vec![9.0; rows + 2];
-            unsafe { x86::matvec_q8_0(&m, blocks, &q, &s, &mut out) };
-            assert_eq!(out[..rows], want[..]);
-            assert_eq!(out[rows..], [0.0, 0.0]);
-
-            let k: Vec<u16> = (0..cols - 3).map(|_| f32_to_f16(next() as f32 / 4e6 - 2.0)).collect();
-            let magnitude: f32 = x.iter().map(|v| v.abs()).sum();
-            let (a, b) = (dot_f32_f16(&x, &k, true), dot_f32_f16(&x, &k, false));
-            assert!((a - b).abs() <= magnitude * 1e-6, "{a} {b}");
-            let (mut u, mut v) = (x.clone(), x.clone());
-            axpy_f32_f16(&mut u, 0.37, &k, true);
-            axpy_f32_f16(&mut v, 0.37, &k, false);
-            assert!(u.iter().zip(&v).all(|(a, b)| (a - b).abs() <= 1e-6 * b.abs().max(1.0)));
         }
     }
 }

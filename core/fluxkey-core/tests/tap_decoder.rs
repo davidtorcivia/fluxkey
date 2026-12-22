@@ -380,7 +380,8 @@ fn empty_context_of_next_word_prediction() {
             // Neither taps nor a real context keep the extra token.
             let before = d.model().forward_count();
             d.set_taps(&[CharMix::letter('t').unwrap()], GO).unwrap();
-            assert_eq!(d.model().forward_count() - before, 2);
+            // `<XBU>` was done together with the prediction.
+            assert_eq!(d.model().forward_count() - before, 1);
             d.clear_taps();
             d.set_context("the", GO).unwrap();
             let next = d.score_next(&["the"], &exact(), GO).unwrap()[0].logp;
@@ -486,16 +487,16 @@ fn steps_are_spent_once() {
     d.set_context("hello the", GO).unwrap();
     let start = steps(&d);
     d.warm_up(GO).unwrap();
-    assert_eq!(steps(&d) - start, 1); // <XBU>
+    assert_eq!(steps(&d) - start, 0); // `set_context` ran <XBU>
     type_word(&mut d, "key");
+    assert_eq!(steps(&d) - start, 3);
+    d.finish(GO).unwrap();
+    d.finish(GO).unwrap();
     assert_eq!(steps(&d) - start, 4);
-    d.finish(GO).unwrap();
-    d.finish(GO).unwrap();
-    assert_eq!(steps(&d) - start, 5);
     // Whole-word tokens need no further steps.
     d.score_detailed(&["the", "hello", "in", "you"], &exact(), GO)
         .unwrap();
-    assert_eq!(steps(&d) - start, 5);
+    assert_eq!(steps(&d) - start, 4);
     // Scoring and searching leave the taps in place: one step for the next tap, none to delete it.
     d.propose(3, GO).unwrap();
     let before = steps(&d);
@@ -505,10 +506,11 @@ fn steps_are_spent_once() {
     assert_eq!(steps(&d) - before, 1);
     // The next word only adds its own tokens to the context.
     d.clear_taps();
-    let before = steps(&d);
+    let (before, passes) = (steps(&d), d.model().pass_count());
     d.set_context("hello the key", GO).unwrap();
     let added = d.model().encode("key", false).len() as u64;
-    assert_eq!(steps(&d) - before, added);
+    assert_eq!(steps(&d) - before, added + 1);
+    assert_eq!(d.model().pass_count() - passes, 1);
 }
 
 #[test]
@@ -788,4 +790,161 @@ fn engine_hands_over_the_word_being_typed() {
         }
         assert_eq!(engine.typed_capitals(), want, "{cases:?}");
     }
+}
+
+/// Recording context and taps and letting `score` run everything at once gives the same bits as
+/// running every step on its own, and takes one pass.
+#[test]
+fn one_pass_equals_single_steps() {
+    let mut rng = Rng(11);
+    let (mut together, mut single) = (decoder(4), decoder(4));
+    let mut taps = Vec::new();
+    for round in 0..12 {
+        if round % 6 == 0 {
+            taps.clear();
+        }
+        taps.push(random_mix(&mut rng));
+        let context = ["say hello to", "in the end"][round / 6];
+        together.record_context(context);
+        together.record_taps(&taps);
+        let before = together.model().pass_count();
+        let a = together.score_detailed(&WORDS, &exact(), GO).unwrap();
+        assert_eq!(together.model().pass_count() - before, 1);
+        assert_eq!(together.score_detailed(&WORDS, &exact(), GO).unwrap(), a);
+        assert_eq!(together.model().pass_count() - before, 1);
+
+        single.set_context(context, GO).unwrap();
+        single.set_taps(&taps, GO).unwrap();
+        single.finish(GO).unwrap();
+        for (word, a) in WORDS.iter().zip(&a) {
+            let b = single.score_detailed(&[word], &exact(), GO).unwrap();
+            assert_eq!(b[0], *a, "{word}");
+        }
+    }
+}
+
+/// The same decoder asked for the first time.
+fn fresh(seed: u64, context: &str, taps: &[CharMix]) -> TapDecoder {
+    let mut d = decoder(seed);
+    d.record_context(context);
+    d.record_taps(taps);
+    d
+}
+
+/// Letters only, so that most words are several tokens long.
+fn random_word(rng: &mut Rng) -> String {
+    (0..2 + rng.below(4)).map(|_| char::from(b'a' + rng.below(26) as u8)).collect()
+}
+
+/// Neither earlier questions nor interruptions show in an answer, whatever the limits.
+#[test]
+fn answers_do_not_depend_on_the_past() {
+    for seed in 0..6 {
+        let mut rng = Rng(100 + seed);
+        let taps: Vec<CharMix> = (0..3).map(|_| random_mix(&mut rng)).collect();
+        let mut d = fresh(seed, "hello the", &taps);
+        for call in 0..60 {
+            let mut words: Vec<String> = (0..1 + rng.below(20)).map(|_| random_word(&mut rng)).collect();
+            if call % 10 == 9 {
+                words.push("abcdefghijklmnopqrstuvwxyz".repeat(1 + rng.below(8)));
+            }
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let opts = ScoreOptions {
+                prune_margin: [12.0, 1e9][rng.below(2)],
+                max_steps: [3, 8, 64, usize::MAX][rng.below(4)],
+                ..Default::default()
+            };
+            let left = Cell::new(rng.below(40));
+            let stop = || left.replace(left.get().saturating_sub(1)) == 0;
+            let first = d.score_detailed(&words, &opts, &stop);
+            let got = first.or_else(|_| d.score_detailed(&words, &opts, GO)).unwrap();
+            assert_eq!(d.score_detailed(&words, &opts, GO).unwrap(), got);
+            let want = fresh(seed, "hello the", &taps).score_detailed(&words, &opts, GO).unwrap();
+            assert_eq!(got, want, "seed {seed} call {call} {opts:?} {words:?}");
+        }
+    }
+}
+
+/// More prefixes than a tree holds: the call ends, and following 128 of them is what it does.
+#[test]
+fn a_call_can_outgrow_the_tree() {
+    let mut rng = Rng(5);
+    let words: Vec<String> = (0..400).map(|_| random_word(&mut rng)).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let taps = [random_mix(&mut rng)];
+    let mut d = fresh(2, "in the", &taps);
+    let got = d.score_detailed(&words, &exact(), GO).unwrap();
+    assert!(got.iter().any(|s| s.exact) && got.iter().any(|s| !s.exact));
+    assert_eq!(d.score_detailed(&words, &exact(), GO).unwrap(), got);
+    // Which 128 are followed is not a matter of the order of the words.
+    let mut back: Vec<&str> = words.clone();
+    back.reverse();
+    let mut again = fresh(2, "in the", &taps).score_detailed(&back, &exact(), GO).unwrap();
+    again.reverse();
+    assert_eq!(again, got);
+}
+
+/// One round is one pass, scores every word as spelled, and the full call then adds the rest.
+#[test]
+fn the_first_round_comes_early() {
+    let mut rng = Rng(8);
+    let mut refined = 0;
+    for seed in 0..8 {
+        let taps = [random_mix(&mut rng), random_mix(&mut rng)];
+        let mut d = fresh(seed, "say", &taps);
+        let once = ScoreOptions { max_rounds: 1, prune_margin: 1e9, ..Default::default() };
+        let full = ScoreOptions { max_rounds: usize::MAX, ..once };
+        let early = d.score_detailed(&WORDS, &once, GO).unwrap();
+        assert_eq!(d.model().pass_count(), 1);
+        let late = d.score_detailed(&WORDS, &full, GO).unwrap();
+        assert_eq!(late, fresh(seed, "say", &taps).score_detailed(&WORDS, &full, GO).unwrap());
+        let spelled = d.score_detailed(&WORDS, &exact(), GO).unwrap();
+        for ((e, l), s) in early.iter().zip(&late).zip(&spelled) {
+            assert!(l.exact && e.logp >= l.logp - 1e-4 && e.logp >= s.logp - 1e-4, "{e:?} {l:?} {s:?}");
+            assert!(!e.exact || (e.logp - l.logp).abs() < 2e-3, "{e:?} {l:?}");
+            refined += usize::from(!e.exact);
+        }
+    }
+    assert!(refined > 0);
+}
+
+#[test]
+fn a_panic_in_stop_does_no_lasting_harm() {
+    let taps = [CharMix::letter('t').unwrap()];
+    let want = fresh(3, "hello", &taps).score(&WORDS, GO).unwrap();
+    for polls in 0..4 {
+        let mut d = fresh(3, "hello", &taps);
+        let left = Cell::new(polls);
+        let stop = || {
+            assert!(left.get() > 0, "expected in this test");
+            left.set(left.get() - 1);
+            false
+        };
+        let call = std::panic::AssertUnwindSafe(|| d.score(&WORDS, &stop));
+        assert!(std::panic::catch_unwind(call).is_err());
+        assert_eq!(d.score(&WORDS, GO).unwrap(), want);
+    }
+}
+
+/// `pack_file` changes how the weights are stored and nothing else.
+#[test]
+fn packed_files_give_the_same_scores() {
+    let path = std::env::temp_dir().join(format!("fluxkey_pack_{}.gguf", std::process::id()));
+    let file = build(&Spec::default()).1;
+    std::fs::write(&path, &file).unwrap();
+    let scores = || {
+        let mut d = TapDecoder::new(GgufTransformerLm::load_file(&path).unwrap()).unwrap();
+        type_word(&mut d, "thi");
+        let old = d.model_mut().score_candidates("the", &["hello".into(), "in the".into(), "in".into()]);
+        (d.score(&WORDS, GO).unwrap(), d.predict_next(3, GO).unwrap(), old)
+    };
+    let want = scores();
+    assert_eq!(GgufTransformerLm::pack_file(&path), Ok(true));
+    let packed = std::fs::read(&path).unwrap();
+    assert!(packed.len() == file.len() && packed != file);
+    assert_eq!(scores(), want);
+    assert_eq!(GgufTransformerLm::pack_file(&path), Ok(false));
+    assert!(std::fs::read(&path).unwrap() == packed);
+    std::fs::remove_file(&path).unwrap();
+    assert!(GgufTransformerLm::pack_file(&path).is_err());
 }

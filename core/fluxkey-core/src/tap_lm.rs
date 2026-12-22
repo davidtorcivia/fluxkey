@@ -12,20 +12,29 @@
 //! the tap section the same network continues the context, which gives next-word prediction.
 //!
 //! The model's KV cache is the only expensive state. `TapDecoder` keeps the wanted slot sequence and
-//! the model reuses the longest prefix it already holds, so typing a letter costs one transformer
-//! step, backspace costs none, and a changed context is recomputed exactly as far as needed.
+//! the model reuses the longest prefix it already holds: a changed context or tap is recomputed
+//! exactly as far as needed, and backspace costs nothing.
 //!
-//! Everything that runs the network takes a `stop` closure polled before each step (a step is the
-//! unit of latency) and returns `Halt::Stopped` once it fires. Partial results are never returned;
-//! finished KV slots are kept, so asking again resumes the work. `Halt::Failed` means the request
-//! itself cannot be answered and must not be retried.
+//! What a call costs is mostly the number of *passes* over the weights and the number of tokens
+//! (*steps*) in them. A tap, the end of the taps and all candidate words fit one pass, so to score
+//! words after a tap, record the tap with `record_taps` and let `score_detailed` run everything
+//! together. `push_tap` followed by `score_detailed` gives the same scores in two passes. While more
+//! taps are to come, `ScoreOptions::max_rounds: 1` saves the second round about half of the calls need
+//! for other-case variants. After the word, `set_context` runs all that can be known before the next
+//! tap; with next-word suggestions, `record_context` and `predict_next` do so in one pass as well.
+//!
+//! Everything that runs the network takes a `stop` closure polled several times per pass and returns
+//! `Halt::Stopped` once it fires. Partial results are never returned; finished passes are kept, so
+//! asking again resumes the work. `Halt::Failed` means the request itself cannot be answered and
+//! must not be retried.
 
 pub use crate::gguf_lm::Halt;
-use crate::gguf_lm::{CharMix, GgufTransformerLm, Slot, TapTokens};
+use crate::gguf_lm::{After, Branch, CharMix, GgufTransformerLm, Slot, TapTokens};
+use crate::gguf_lm::{TREES, TREE_SLOTS};
 use crate::spatial::SpatialModel;
 use crate::types::{letter_idx, KeyGeom, TapPoint};
 
-/// Polled before every transformer step; returning `true` abandons the call.
+/// Polled several times per pass; returning `true` abandons the call.
 pub type Stop<'a> = &'a dyn Fn() -> bool;
 
 /// `CharMix::from_spatial` sharpness that comes closest to the shares the network was trained on.
@@ -37,11 +46,14 @@ pub const MAX_WORD_TOKENS: usize = 10;
 
 /// Steps `propose` may add to look at what its beam dropped. Only unsure predictions use them.
 const EXTRA_STEPS: usize = 12;
+/// How many of those are computed in one pass, before it is known that all are needed.
+const EXTRA_BATCH: usize = 4;
+/// `ScoreOptions::max_steps` beyond this has no effect: the steps a call follows must fit a tree.
+const MAX_FOLLOWED: usize = TREE_SLOTS / 2;
 /// A letter must hold this share of a tap to be passed to the model.
 const MIN_LETTER_SHARE: f32 = 0.05;
 /// A case variant this many nats behind (under 0.1%) is not worth a step.
 const NEGLIGIBLE: f32 = 7.0;
-const BAD_STEP: Halt = Halt::Failed("the network rejected a token");
 /// Radius of the disc a tap covers, in key widths.
 const TAP_RADIUS: f64 = 0.292;
 
@@ -67,9 +79,16 @@ pub struct ScoreOptions {
     pub require_end: bool,
     /// Give up on words whose prefix is already this many nats behind the best complete word.
     pub prune_margin: f32,
-    /// Upper bound on transformer steps for the call, spent on the most probable prefixes first. A
-    /// small limit leaves words without a usable score: see `WordScore::exact`.
+    /// How many prefixes to follow at most, up to 128, the most probable ones first. A small limit
+    /// leaves words without a usable score: see `WordScore::exact`. The passes may contain further
+    /// steps, up to as many again each, that were started before their probability was known.
     pub max_steps: usize,
+    /// Return after this many rounds, at least one. The first round follows every word as spelled by
+    /// the caller. In about half of all calls a second one refines the scores with other-case
+    /// variants. So `max_rounds: 1` gives nearly final scores soonest, and the same call without the
+    /// limit later runs only what is missing. The scores then depend on what was asked before; they
+    /// do not without the limit.
+    pub max_rounds: usize,
 }
 
 impl Default for ScoreOptions {
@@ -79,6 +98,7 @@ impl Default for ScoreOptions {
             require_end: false,
             prune_margin: 12.0,
             max_steps: 64,
+            max_rounds: usize::MAX,
         }
     }
 }
@@ -90,7 +110,8 @@ pub struct WordScore {
     /// False if the word was not followed to its end. `logp` is then the probability of the part
     /// that was, which is an upper bound. If `prune_margin` ended it, the unknown part is at least
     /// that far below the best word. If `max_steps` ran out or the KV cache is full, the bound says
-    /// little: it can lie above the best word, so do not rank by it.
+    /// little: it can lie above the best word, so do not rank by it. After `max_rounds` only an
+    /// other-case variant can be open, unless the call needed more than `max_steps`.
     pub exact: bool,
 }
 
@@ -104,13 +125,13 @@ pub struct Proposal {
     pub canonical: bool,
 }
 
-/// What precedes the word being scored.
+/// What precedes the word being scored. The value is the tree its tokens go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Context and taps.
-    Taps,
     /// Context only.
-    Next,
+    Next = 0,
+    /// Context and taps.
+    Taps = 1,
 }
 
 /// Where in a word the next token goes.
@@ -124,14 +145,6 @@ const PLACE_ROOT: Place = Place {
     word_start: true,
     prev: None,
 };
-
-/// Log-softmax over the whole vocabulary.
-#[derive(Default)]
-struct Dist {
-    lp: Vec<f32>,
-    /// Probability of all tokens containing a symbol, `<XEC>` excluded.
-    symbol_mass: f32,
-}
 
 // Token classes.
 const SYMBOL: u8 = 1; // contains a symbol: its probability counts as "the word ends here"
@@ -152,14 +165,14 @@ fn is_symbol(c: char) -> bool {
 /// Which tokens may follow, and with what probability.
 struct Rules {
     class: Vec<u8>,
-    symbols: Vec<usize>,
     tok: TapTokens,
     dash: Option<usize>,
     caps: Capitals,
 }
 
 impl Rules {
-    fn new(lm: &GgufTransformerLm, tok: TapTokens) -> Self {
+    /// Also marks the symbols in the model, whose probabilities count as the end of a word.
+    fn new(lm: &mut GgufTransformerLm, tok: TapTokens) -> Self {
         let mut class = vec![BANNED; lm.n_logits()];
         let mut symbols = Vec::new();
         for (id, (c, p)) in class.iter_mut().zip(lm.pieces()).enumerate() {
@@ -180,9 +193,9 @@ impl Rules {
                 symbols.push(id);
             }
         }
+        lm.mark_tokens(symbols);
         Self {
             class,
-            symbols,
             dash: lm.pieces().iter().position(|p| p == "-"),
             tok,
             caps: Capitals::Any,
@@ -198,23 +211,6 @@ impl Rules {
             word_start: self.ends_word(tok),
             prev: Some(tok),
         }
-    }
-
-    /// Fill `dist` from the logits after the model's last slot.
-    fn load(&self, lm: &mut GgufTransformerLm, dist: &mut Dist) -> Result<(), Halt> {
-        dist.lp.resize(lm.n_logits(), 0.0);
-        if !lm.logits_into(&mut dist.lp) {
-            return Err(Halt::Failed("no logits after the last slot"));
-        }
-        let max = dist.lp.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let sum: f64 = dist.lp.iter().map(|&l| f64::from((l - max).exp())).sum();
-        if !(sum.is_finite() && sum > 0.0) {
-            return Err(Halt::Failed("logits are not finite"));
-        }
-        let norm = max + sum.ln() as f32;
-        dist.lp.iter_mut().for_each(|l| *l -= norm);
-        dist.symbol_mass = self.symbols.iter().map(|&i| dist.lp[i].exp()).sum();
-        Ok(())
     }
 
     /// May the protocol produce `tok` at `at`?
@@ -250,23 +246,19 @@ impl Rules {
             })
     }
 
-    /// Log-probability of `tok` at `at`, or `-inf` if it is not allowed there.
+    /// Log-probability of a token whose raw logit is `logit`, assuming it is allowed. `sums` are the
+    /// node's `node_sums`, `xec` the logit of `<XEC>`.
     #[inline]
-    fn logp(&self, dist: &Dist, tok: usize, at: Place, mode: Mode) -> f32 {
-        if !self.allowed(tok, at, mode) {
-            return f32::NEG_INFINITY;
+    fn logp(&self, tok: usize, logit: f32, sums: (f32, f32), xec: f32, mode: Mode) -> f32 {
+        let (all, symbols) = sums;
+        if tok != self.tok.space {
+            return logit - all;
         }
-        if tok == self.tok.space {
-            // "word," and "word?" are the word ending, so symbols count as the space. Outside the
-            // tap section `<XEC>` is just another symbol.
-            let xec = if mode == Mode::Next {
-                dist.lp[self.tok.xec].exp()
-            } else {
-                0.0
-            };
-            return (dist.lp[tok].exp() + dist.symbol_mass + xec).ln();
-        }
-        dist.lp[tok]
+        // "word," and "word?" are the word ending, so symbols count as the space. Outside the tap
+        // section `<XEC>` is just another symbol.
+        let ends = log_add(logit, symbols);
+        let ends = if mode == Mode::Next { log_add(ends, xec) } else { ends };
+        ends - all
     }
 }
 
@@ -276,6 +268,15 @@ struct Hyp {
     tok: usize,
     logp: f32,
     depth: usize,
+    /// Index in the model's tree once its step has run.
+    node: Option<usize>,
+}
+
+/// Logits over the vocabulary after some tree nodes.
+#[derive(Default)]
+struct Full {
+    nodes: Vec<usize>,
+    logits: Vec<f32>,
 }
 
 /// A tap-decoding session. Owns its model: the KV cache is private to one user at a time. Load the
@@ -288,40 +289,27 @@ pub struct TapDecoder {
     ctx: Vec<Slot>,
     /// What next-word prediction adds to an empty context: the text " ", which is a token of its own
     /// or nothing, depending on the tokenizer. The tap protocol leaves an empty context out.
-    blank: Vec<Slot>,
+    blank: Vec<usize>,
     taps: Vec<CharMix>,
     /// Scratch for the slot sequence handed to the model.
     want: Vec<Slot>,
-    /// Distributions of the first word token, after the taps and after the bare context.
-    tap_root: Dist,
-    tap_root_ok: bool,
-    next_root: Dist,
-    next_root_ok: bool,
-    /// Distributions along the current path while scoring, one per depth.
-    path: Vec<Dist>,
-    /// Saved KV rows of beam hypotheses.
-    rows: Vec<u16>,
+    full: Full,
 }
 
 impl TapDecoder {
     /// Fails if the model was not trained for tap decoding.
-    pub fn new(lm: GgufTransformerLm) -> Result<Self, String> {
+    pub fn new(mut lm: GgufTransformerLm) -> Result<Self, String> {
         let tok = *lm.tap_tokens()?;
         let ctx = vec![Slot::Token(lm.bos_token())];
         Ok(Self {
-            rules: Rules::new(&lm, tok),
-            blank: lm.encode(" ", false).into_iter().map(Slot::Token).collect(),
+            rules: Rules::new(&mut lm, tok),
+            blank: lm.encode(" ", false),
             lm,
             window: String::new(),
             ctx,
             taps: Vec::new(),
             want: Vec::new(),
-            tap_root: Dist::default(),
-            tap_root_ok: false,
-            next_root: Dist::default(),
-            next_root_ok: false,
-            path: Vec::new(),
-            rows: Vec::new(),
+            full: Full::default(),
         })
     }
 
@@ -350,8 +338,16 @@ impl TapDecoder {
     }
 
     /// Set the text before the word being typed (without the partial word itself) and bring the KV
-    /// cache up to date. See `context_window` for how much of it is used.
+    /// cache up to date, the `<XBU>` step before the first tap included. See `context_window` for how
+    /// much of the text is used.
     pub fn set_context(&mut self, text: &str, stop: Stop) -> Result<(), Halt> {
+        self.record_context(text);
+        self.warm_up(stop)
+    }
+
+    /// Set the text before the word being typed without running the network. The next call that
+    /// needs it computes it, together with whatever else is missing.
+    pub fn record_context(&mut self, text: &str) {
         let window = context_window(text, &self.window);
         if window != self.window {
             // Leave room for `<XBU>`, the taps, `<XBC>` and a word with its end marker.
@@ -367,45 +363,37 @@ impl TapDecoder {
                     .map(|&t| Slot::Token(t)),
             );
             self.window = window;
-            self.tap_root_ok = false;
-            self.next_root_ok = false;
-        }
-        if self.taps.is_empty() {
-            self.lm.sync_slots(&self.ctx, false, stop)
-        } else {
-            self.warm_up(stop)
+            (0..TREES).for_each(|t| self.lm.clear_tree(t));
         }
     }
 
     /// Bring the KV cache up to date with context and taps. Before the first tap this runs the
     /// `<XBU>` step early.
     pub fn warm_up(&mut self, stop: Stop) -> Result<(), Halt> {
-        self.build_want(false);
-        self.lm.sync_slots(&self.want, false, stop)
+        self.build_want();
+        self.lm.extend(&self.want, &[], stop)
     }
 
-    fn build_want(&mut self, finished: bool) {
+    fn build_want(&mut self) {
         self.want.clear();
         self.want.extend_from_slice(&self.ctx);
         self.want.push(Slot::Token(self.rules.tok.xbu));
         self.want
             .extend(self.taps.iter().take(MAX_TAPS).map(|&m| Slot::Mix(m)));
-        if finished {
-            self.want.push(Slot::Token(self.rules.tok.xbc));
-        }
     }
 
-    /// Append a tap and run its step. The tap is recorded even if `stop` fires.
+    /// Append a tap and run its step. The tap is recorded even if `stop` fires. If words are to be
+    /// scored right away, `record_taps` saves a pass.
     pub fn push_tap(&mut self, mix: CharMix, stop: Stop) -> Result<(), Halt> {
         self.taps.push(mix);
-        self.tap_root_ok = false;
+        self.lm.clear_tree(Mode::Taps as usize);
         self.warm_up(stop)
     }
 
     /// Remove the last tap. Runs no steps.
     pub fn pop_tap(&mut self) -> Option<CharMix> {
         let last = self.taps.pop()?;
-        self.tap_root_ok = false;
+        self.lm.clear_tree(Mode::Taps as usize);
         Some(last)
     }
 
@@ -415,65 +403,81 @@ impl TapDecoder {
             .taps
             .get_mut(index)
             .ok_or(Halt::Failed("no such tap"))? = mix;
-        self.tap_root_ok = false;
+        self.lm.clear_tree(Mode::Taps as usize);
         self.warm_up(stop)
     }
 
     /// Replace the whole tap sequence, recomputing from the first difference. This alone covers
     /// typing, backspace and edits when the caller works from snapshots.
     pub fn set_taps(&mut self, taps: &[CharMix], stop: Stop) -> Result<(), Halt> {
+        self.record_taps(taps);
+        self.warm_up(stop)
+    }
+
+    /// Replace the whole tap sequence without running the network. The next call that needs the taps
+    /// computes them, together with whatever else is missing.
+    pub fn record_taps(&mut self, taps: &[CharMix]) {
         if self.taps != taps {
             self.taps.clear();
             self.taps.extend_from_slice(taps);
-            self.tap_root_ok = false;
+            self.lm.clear_tree(Mode::Taps as usize);
         }
-        self.warm_up(stop)
     }
 
     pub fn clear_taps(&mut self) {
         self.taps.clear();
-        self.tap_root_ok = false;
+        self.lm.clear_tree(Mode::Taps as usize);
     }
 
     /// Close the tap section (one step) and compute the distribution of the first word token.
     /// Cached until context or taps change. Fails without taps.
     pub fn finish(&mut self, stop: Stop) -> Result<(), Halt> {
-        if self.taps.is_empty() {
-            return Err(Halt::Failed("no taps"));
-        }
-        if !self.tap_root_ok {
-            self.build_want(true);
-            self.lm.sync_slots(&self.want, true, stop)?;
-            self.rules.load(&mut self.lm, &mut self.tap_root)?;
-            self.tap_root_ok = true;
-        }
-        Ok(())
+        self.run(Mode::Taps, &[], stop)?;
+        self.finish_nodes(Mode::Taps, stop)
     }
 
-    /// Make the root distribution of `mode` valid and the KV cache hold exactly its prefix.
-    /// Returns the prefix length.
-    fn enter(&mut self, mode: Mode, stop: Stop) -> Result<usize, Halt> {
-        match mode {
-            Mode::Taps => {
-                self.finish(stop)?;
-                self.build_want(true);
-                self.lm.sync_slots(&self.want, false, stop)?;
-                Ok(self.want.len())
+    /// The tokens between trunk and word, and the trunk slots before them. In the tree of `mode`
+    /// they are the first nodes, and the last of them is where words start.
+    fn root(&self, mode: Mode) -> (Vec<usize>, usize) {
+        let ctx = self.ctx.len();
+        match (mode, self.ctx.last()) {
+            (Mode::Taps, _) => (vec![self.rules.tok.xbc], ctx + 1 + self.taps.len().min(MAX_TAPS)),
+            (Mode::Next, _) if self.window.is_empty() && !self.blank.is_empty() => {
+                (self.blank.clone(), ctx)
             }
-            Mode::Next => {
-                self.want.clear();
-                self.want.extend_from_slice(&self.ctx);
-                if self.window.is_empty() {
-                    self.want.extend_from_slice(&self.blank);
-                }
-                self.lm.sync_slots(&self.want, !self.next_root_ok, stop)?;
-                if !self.next_root_ok {
-                    self.rules.load(&mut self.lm, &mut self.next_root)?;
-                    self.next_root_ok = true;
-                }
-                Ok(self.want.len())
+            // The last context token once more, this time for its output.
+            (Mode::Next, Some(&Slot::Token(last))) => (vec![last], ctx - 1),
+            (Mode::Next, _) => unreachable!("the context starts with <s>"),
+        }
+    }
+
+    /// Bring the KV cache up to date and add the root of `mode`, if it is missing, and `branches`,
+    /// given as (parent node, token). All in one pass if it fits.
+    fn run(&mut self, mode: Mode, branches: &[(usize, usize)], stop: Stop) -> Result<(), Halt> {
+        if mode == Mode::Taps && self.taps.is_empty() {
+            return Err(Halt::Failed("no taps"));
+        }
+        self.build_want();
+        let tree = mode as usize;
+        let mut add = Vec::with_capacity(branches.len() + 1);
+        if self.lm.tree_len(tree) == 0 {
+            let (tokens, prefix) = self.root(mode);
+            for (i, token) in tokens.into_iter().enumerate() {
+                let after = i.checked_sub(1).map_or(After::Trunk(prefix), After::Node);
+                add.push(Branch { tree, after, token });
             }
         }
+        let tokens = branches.iter();
+        add.extend(tokens.map(|&(parent, token)| Branch { tree, after: After::Node(parent), token }));
+        self.lm.extend(&self.want, &add, stop)
+    }
+
+    /// Compute the sums of all nodes that have none yet.
+    fn finish_nodes(&mut self, mode: Mode, stop: Stop) -> Result<(), Halt> {
+        let tree = mode as usize;
+        let nodes = 0..self.lm.tree_len(tree);
+        let open: Vec<usize> = nodes.filter(|&n| self.lm.node_sums(tree, n).is_none()).collect();
+        self.lm.finish_nodes(tree, &open, None, stop)
     }
 
     /// `ln P(word | context, taps)` for each word with the default options. Words that are not
@@ -485,7 +489,8 @@ impl TapDecoder {
 
     /// Score words against the taps. Each word is spelled the way the tokenizer spells it, and words
     /// sharing leading tokens share their steps: a word that is a single token costs nothing beyond
-    /// `finish`, others one step per distinct proper prefix.
+    /// `finish`, others one step per distinct proper prefix. Steps already done for these taps are
+    /// not repeated, so asking again with a few other words is cheap.
     pub fn score_detailed(
         &mut self,
         words: &[&str],
@@ -495,7 +500,8 @@ impl TapDecoder {
         self.score_in(Mode::Taps, words, opts, stop)
     }
 
-    /// Like `score_detailed`, but given the context alone. Discards the KV slots of current taps.
+    /// Like `score_detailed`, but given the context alone. Does not depend on the taps and leaves them
+    /// in place.
     pub fn score_next(
         &mut self,
         words: &[&str],
@@ -513,12 +519,14 @@ impl TapDecoder {
         stop: Stop,
     ) -> Result<Vec<WordScore>, Halt> {
         let mut seqs: Vec<(Vec<usize>, usize)> = Vec::with_capacity(words.len() * 2);
+        // The words as given, without other-case variants.
+        let mut given: Vec<Vec<usize>> = Vec::with_capacity(words.len());
         for (i, word) in words.iter().enumerate() {
             let other = opts
                 .fold_initial_case
                 .then(|| toggled_initial(word))
                 .flatten();
-            for w in std::iter::once(*word).chain(other.as_deref()) {
+            for (n, w) in std::iter::once(*word).chain(other.as_deref()).enumerate() {
                 let mut ids = self.lm.encode(w, false);
                 if !self.rules.spells(&ids, mode) {
                     continue;
@@ -526,31 +534,62 @@ impl TapDecoder {
                 if opts.require_end && mode == Mode::Taps {
                     ids.push(self.rules.tok.xec);
                 }
+                if n == 0 {
+                    given.push(ids.clone());
+                }
                 seqs.push((ids, i));
             }
         }
+
+        let tree = mode as usize;
+        let (chain, prefix) = self.root(mode);
+        let root = chain.len() - 1;
+        let room = self.lm.max_slots().saturating_sub(prefix + chain.len());
         // Sorted, every trie node is a contiguous range.
         seqs.sort();
         seqs.dedup();
+        let seqs = &seqs[..];
 
-        let base = self.enter(mode, stop)?;
-        let mut run = ScoreRun {
-            seqs,
-            mode,
-            base,
-            margin: opts.prune_margin,
-            steps_left: opts.max_steps,
-            best: f32::NEG_INFINITY,
-            done: vec![f32::NEG_INFINITY; words.len()],
-            bound: vec![f32::NEG_INFINITY; words.len()],
+        // All words as given go into the first pass. Other-case variants are left out: on recorded
+        // typing they cost 4 to 5 extra steps for every second pass they saved. The result does not
+        // depend on such guesses, nor on earlier questions: `score_range` looks only at the nodes it
+        // would have asked for, and the loop ends when it has all of them.
+        let max_steps = opts.max_steps.min(MAX_FOLLOWED);
+        let first = |d: &Self| d.missing_steps(mode, root, room, given.iter().map(|ids| &ids[..]));
+        let mut ahead = first(self);
+        let mut most = max_steps;
+        let (mut rounds, mut cleared) = (0, false);
+        let run = loop {
+            ahead.truncate(most);
+            if self.lm.tree_len(tree) + chain.len() + ahead.len() > TREE_SLOTS {
+                // Full of earlier questions, or, the second time, of guesses for this one. From then
+                // on run only the one step known to be needed. Those fit.
+                most = if cleared { 1 } else { max_steps };
+                cleared = true;
+                self.lm.clear_tree(tree);
+                ahead = first(self);
+                continue;
+            }
+            self.run(mode, &ahead, stop)?;
+            self.finish_nodes(mode, stop)?;
+            rounds += 1;
+            let mut run = ScoreRun {
+                seqs,
+                mode,
+                margin: opts.prune_margin,
+                steps_left: max_steps,
+                best: f32::NEG_INFINITY,
+                done: vec![f32::NEG_INFINITY; words.len()],
+                bound: vec![f32::NEG_INFINITY; words.len()],
+                missing: Vec::new(),
+            };
+            self.score_range(&mut run, 0..seqs.len(), 0, root, 0.0, PLACE_ROOT);
+            let missing = run.missing.iter().flat_map(|r| &seqs[r.clone()]);
+            ahead = self.missing_steps(mode, root, room, missing.map(|s| &s.0[..]));
+            if ahead.is_empty() || rounds >= opts.max_rounds {
+                break run;
+            }
         };
-        let mut path = std::mem::take(&mut self.path);
-        let all = 0..run.seqs.len();
-        let result = self.score_range(&mut run, &mut path, all, 0, 0.0, PLACE_ROOT, stop);
-        self.path = path;
-        self.lm.truncate_slots(base);
-        result?;
-
         let scores = run.done.iter().zip(&run.bound).map(|(&done, &bound)| {
             let logp = log_add(done, bound);
             // An unfinished case variant does not matter if it cannot add anything visible.
@@ -562,83 +601,99 @@ impl TapDecoder {
         Ok(scores.collect())
     }
 
-    /// Score `seqs[range]`, which all start with the `depth` tokens now following the prefix.
-    #[allow(clippy::too_many_arguments)]
+    /// The steps that `seqs` need and the tree of `mode` does not have, as `run` takes them. Leaves out
+    /// what lies more than `room` tokens after the root.
+    fn missing_steps<'a>(
+        &self,
+        mode: Mode,
+        root: usize,
+        room: usize,
+        seqs: impl Iterator<Item = &'a [usize]>,
+    ) -> Vec<(usize, usize)> {
+        let tree = mode as usize;
+        // `run` adds the root first if there is none.
+        let first = self.lm.tree_len(tree).max(root + 1);
+        let mut add: Vec<(usize, usize)> = Vec::new();
+        for ids in seqs {
+            let mut node = root;
+            for &tok in ids[..ids.len() - 1].iter().take(room) {
+                let new = add.iter().position(|&a| a == (node, tok)).map(|i| first + i);
+                node = self.lm.find_node(tree, Some(node), tok).or(new).unwrap_or_else(|| {
+                    add.push((node, tok));
+                    first + add.len() - 1
+                });
+            }
+        }
+        add
+    }
+
+    /// Score `seqs[range]`, which all start with the `depth` tokens that lead to `node`.
     fn score_range(
         &mut self,
         run: &mut ScoreRun,
-        path: &mut Vec<Dist>,
         range: std::ops::Range<usize>,
         depth: usize,
+        node: usize,
         logp: f32,
         at: Place,
-        stop: Stop,
-    ) -> Result<(), Halt> {
-        // Children that still need a step: (log-probability so far, range of longer sequences).
-        let mut open: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
+    ) {
+        let tree = run.mode as usize;
+        let seqs = run.seqs;
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
         let mut lo = range.start;
         while lo < range.end {
-            let tok = run.seqs[lo].0[depth];
-            let len = run.seqs[lo..range.end]
-                .iter()
-                .take_while(|s| s.0[depth] == tok)
-                .count();
-            let dist = match (depth, run.mode) {
-                (0, Mode::Taps) => &self.tap_root,
-                (0, Mode::Next) => &self.next_root,
-                _ => &path[depth - 1],
+            let tok = seqs[lo].0[depth];
+            let len = seqs[lo..range.end].iter().take_while(|s| s.0[depth] == tok).count();
+            groups.push(lo..lo + len);
+            lo += len;
+        }
+        let mut tokens: Vec<usize> = groups.iter().map(|g| seqs[g.start].0[depth]).collect();
+        tokens.push(self.rules.tok.xec);
+        let logits = self.lm.node_logits(tree, node, &tokens);
+        let sums = self.lm.node_sums(tree, node).unwrap_or_default();
+
+        // Children that still need a step: (log-probability so far, range of longer sequences).
+        let mut open: Vec<(f32, std::ops::Range<usize>)> = Vec::new();
+        for ((group, &tok), &logit) in groups.into_iter().zip(&tokens).zip(&logits) {
+            let child = if self.rules.allowed(tok, at, run.mode) {
+                logp + self.rules.logp(tok, logit, sums, logits[tokens.len() - 1], run.mode)
+            } else {
+                f32::NEG_INFINITY
             };
-            let child = logp + self.rules.logp(dist, tok, at, run.mode);
-            let mut i = lo;
-            while i < lo + len && run.seqs[i].0.len() == depth + 1 {
-                let w = run.seqs[i].1;
+            let mut i = group.start;
+            while i < group.end && seqs[i].0.len() == depth + 1 {
+                let w = seqs[i].1;
                 run.done[w] = log_add(run.done[w], child);
                 run.best = run.best.max(run.done[w]);
                 i += 1;
             }
-            if i < lo + len && child > f32::NEG_INFINITY {
-                open.push((child, i..lo + len));
+            if i < group.end && child > f32::NEG_INFINITY {
+                open.push((child, i..group.end));
             }
-            lo += len;
         }
         open.sort_by(|a, b| b.0.total_cmp(&a.0));
         for (child, range) in open {
-            if run.seqs[range.clone()]
+            if seqs[range.clone()]
                 .iter()
                 .all(|&(_, w)| run.done[w] > child + NEGLIGIBLE)
             {
                 // Only other-case variants of words already scored without them.
                 continue;
             }
-            let full = run.base + depth >= self.lm.max_slots();
-            if child < run.best - run.margin || run.steps_left == 0 || full {
-                for &(_, w) in &run.seqs[range] {
-                    run.bound[w] = log_add(run.bound[w], child);
+            let hopeless = child < run.best - run.margin;
+            if !hopeless && run.steps_left > 0 {
+                run.steps_left -= 1;
+                let tok = seqs[range.start].0[depth];
+                if let Some(next) = self.lm.find_node(tree, Some(node), tok) {
+                    self.score_range(run, range, depth + 1, next, child, self.rules.after(tok));
+                    continue;
                 }
-                continue;
+                run.missing.push(range.clone());
             }
-            if stop() {
-                return Err(Halt::Stopped);
+            for &(_, w) in &seqs[range] {
+                run.bound[w] = log_add(run.bound[w], child);
             }
-            run.steps_left -= 1;
-            let tok = run.seqs[range.start].0[depth];
-            self.lm.truncate_slots(run.base + depth);
-            self.lm.push_slot(Slot::Token(tok)).ok_or(BAD_STEP)?;
-            if path.len() <= depth {
-                path.push(Dist::default());
-            }
-            self.rules.load(&mut self.lm, &mut path[depth])?;
-            self.score_range(
-                run,
-                path,
-                range,
-                depth + 1,
-                child,
-                self.rules.after(tok),
-                stop,
-            )?;
         }
-        Ok(())
     }
 
     /// The `k` most probable words for the taps, most probable first.
@@ -646,14 +701,14 @@ impl TapDecoder {
         self.beam(Mode::Taps, k, "", stop)
     }
 
-    /// The `k` most probable next words after the context. Discards the KV slots of current taps.
+    /// The `k` most probable next words after the context.
     pub fn predict_next(&mut self, k: usize, stop: Stop) -> Result<Vec<Proposal>, Halt> {
         self.beam(Mode::Next, k, "", stop)
     }
 
     /// The most probable next words starting with `prefix` (ASCII case ignored). The protocol has no
     /// completion mode; this filters next-word prediction and takes the prefix literally, so it is
-    /// for text whose letters are certain. Discards the KV slots of current taps.
+    /// for text whose letters are certain.
     pub fn complete(&mut self, prefix: &str, k: usize, stop: Stop) -> Result<Vec<Proposal>, Halt> {
         self.beam(Mode::Next, k, prefix, stop)
     }
@@ -668,42 +723,37 @@ impl TapDecoder {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let base = self.enter(mode, stop)?;
-        let mut path = std::mem::take(&mut self.path);
-        if path.is_empty() {
-            path.push(Dist::default());
+        // At most so many nodes are needed. Longer lists come from what the search passes anyway.
+        let width = k.clamp(3, 20);
+        let tree = mode as usize;
+        if self.lm.tree_len(tree) + width * MAX_WORD_TOKENS + EXTRA_STEPS + EXTRA_BATCH > TREE_SLOTS {
+            self.lm.clear_tree(tree);
         }
-        let mut rows = std::mem::take(&mut self.rows);
-        rows.clear();
-        let found = self.beam_from(base, mode, k, prefix, &mut path[0], &mut rows, stop);
-        self.path = path;
-        self.rows = rows;
-        self.lm.truncate_slots(base);
+        let mut full = std::mem::take(&mut self.full);
+        let found = self.beam_from(mode, k, width, prefix, &mut full, stop);
+        self.full = full;
         found
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn beam_from(
         &mut self,
-        base: usize,
         mode: Mode,
         k: usize,
+        width: usize,
         prefix: &str,
-        dist: &mut Dist,
-        rows: &mut Vec<u16>,
+        full: &mut Full,
         stop: Stop,
     ) -> Result<Vec<Proposal>, Halt> {
-        let width = k.max(3);
-        let row_len = self.lm.slot_row_len();
-        // Expanded hypotheses come first and own `rows[i * row_len..]`.
         let mut hyps: Vec<Hyp> = Vec::new();
         let mut next: Vec<Hyp> = Vec::new();
         let mut found: Vec<Proposal> = Vec::new();
-        let root = match mode {
-            Mode::Taps => &self.tap_root,
-            Mode::Next => &self.next_root,
-        };
-        self.extend(root, mode, None, &hyps, width, prefix, &mut next);
+        let root = self.root(mode).0.len() - 1;
+        self.run(mode, &[], stop)?;
+        full.nodes.clear();
+        full.nodes.push(root);
+        full.logits.clear();
+        self.lm.finish_nodes(mode as usize, &full.nodes, Some(&mut full.logits), stop)?;
+        self.extend(full, mode, None, &hyps, width, prefix, &mut next);
 
         // Hypotheses beyond the beam width.
         let mut spare: Vec<Hyp> = Vec::new();
@@ -726,34 +776,40 @@ impl TapDecoder {
                     list.push(h);
                 }
             }
-            for i in first_new..hyps.len() {
-                if found.len() >= k && hyps[i].logp <= found[k - 1].logp {
-                    // Still give it a row so that indices and rows stay aligned.
-                    rows.resize((i + 1) * row_len, 0);
-                    continue;
-                }
-                self.expand(base, &hyps, i, rows, dist, stop)?;
-                self.extend(dist, mode, Some(i), &hyps, width, prefix, &mut next);
+            if found.len() >= k {
+                let worst = found[k - 1].logp;
+                hyps.retain(|h| h.node.is_some() || h.logp > worst);
             }
-            if next.is_empty() {
+            if hyps.len() == first_new {
                 break;
+            }
+            full.nodes.clear();
+            full.logits.clear();
+            let (old, new) = hyps.split_at_mut(first_new);
+            self.expand(mode, root, old, new, full, stop)?;
+            for i in first_new..hyps.len() {
+                self.extend(full, mode, Some(i), &hyps, width, prefix, &mut next);
             }
         }
 
         // The beam can drop the start of a word that would beat the last one found. Try those too,
         // most probable first. A confident model leaves none.
-        for _ in 0..EXTRA_STEPS {
-            let best = (0..spare.len()).max_by(|&a, &b| spare[a].logp.total_cmp(&spare[b].logp));
-            let Some(h) = best.map(|i| spare.swap_remove(i)) else {
+        for step in 0..EXTRA_STEPS {
+            spare.sort_by(|a, b| b.logp.total_cmp(&a.logp));
+            if found.len() >= k {
+                let worst = found[k - 1].logp;
+                spare.retain(|h| h.logp > worst);
+            }
+            let Some(best) = spare.first() else {
                 break;
             };
-            if found.len() >= k && h.logp <= found[k - 1].logp {
-                break;
+            if best.node.is_none() {
+                // The next few are probably needed as well.
+                let batch = EXTRA_BATCH.min(EXTRA_STEPS - step).min(spare.len());
+                self.expand(mode, root, &hyps, &mut spare[..batch], full, stop)?;
             }
-            let i = hyps.len();
-            hyps.push(h);
-            self.expand(base, &hyps, i, rows, dist, stop)?;
-            self.extend(dist, mode, Some(i), &hyps, width, prefix, &mut next);
+            hyps.push(spare.remove(0));
+            self.extend(full, mode, Some(hyps.len() - 1), &hyps, width, prefix, &mut next);
             for h in next.drain(..) {
                 if h.tok == self.rules.tok.xec || self.rules.ends_word(h.tok) {
                     self.add_found(&mut found, &hyps, &h);
@@ -766,39 +822,42 @@ impl TapDecoder {
         Ok(found)
     }
 
-    /// Run the step of hypothesis `i`, the first without a row in `rows`, and load what may follow it.
+    /// Run the steps of `new`, whose parents are in `hyps`, in one pass and add the logits after them
+    /// to `full`. Those among `new` that have a node already are there.
     fn expand(
         &mut self,
-        base: usize,
+        mode: Mode,
+        root: usize,
         hyps: &[Hyp],
-        i: usize,
-        rows: &mut Vec<u16>,
-        dist: &mut Dist,
+        new: &mut [Hyp],
+        full: &mut Full,
         stop: Stop,
     ) -> Result<(), Halt> {
-        if stop() {
-            return Err(Halt::Stopped);
+        let tree = mode as usize;
+        let first = self.lm.tree_len(tree);
+        let (mut add, mut nodes) = (Vec::new(), Vec::new());
+        for h in new.iter_mut().filter(|h| h.node.is_none()) {
+            let parent = h.parent.map_or(Some(root), |p| hyps[p].node);
+            let parent = parent.expect("parents are expanded first");
+            let node = self.lm.find_node(tree, Some(parent), h.tok).unwrap_or_else(|| {
+                add.push((parent, h.tok));
+                first + add.len() - 1
+            });
+            h.node = Some(node);
+            nodes.push(node);
         }
-        let row_len = self.lm.slot_row_len();
-        self.lm.truncate_slots(base);
-        for a in ancestors(hyps, i).into_iter().filter(|&a| a != i) {
-            let row = &rows[a * row_len..(a + 1) * row_len];
-            self.lm
-                .restore_slot(Slot::Token(hyps[a].tok), row)
-                .ok_or(BAD_STEP)?;
-        }
-        self.lm
-            .push_slot(Slot::Token(hyps[i].tok))
-            .ok_or(BAD_STEP)?;
-        self.lm.save_slot(base + hyps[i].depth - 1, rows);
-        self.rules.load(&mut self.lm, dist)
+        self.run(mode, &add, stop)?;
+        self.lm.finish_nodes(tree, &nodes, Some(&mut full.logits), stop)?;
+        full.nodes.extend(nodes);
+        Ok(())
     }
 
-    /// Append the most probable continuations of hypothesis `parent` to `out`.
+    /// Append the most probable continuations of hypothesis `parent`, or of the root, to `out`. Their
+    /// logits must be in `full`.
     #[allow(clippy::too_many_arguments)]
     fn extend(
         &self,
-        dist: &Dist,
+        full: &Full,
         mode: Mode,
         parent: Option<usize>,
         hyps: &[Hyp],
@@ -825,11 +884,20 @@ impl TapDecoder {
         let n = (2 * width).max(16);
         let mut top: [Vec<(f32, usize)>; 2] =
             [Vec::with_capacity(n + 1), Vec::with_capacity(n + 1)];
-        for tok in 0..self.rules.class.len() {
-            let lp = self.rules.logp(dist, tok, at, mode);
+        let node = parent.and_then(|p| hyps[p].node);
+        let entry = node.map_or(Some(0), |n| full.nodes.iter().position(|&m| m == n));
+        let entry = entry.expect("expanded before");
+        let size = self.lm.n_logits();
+        let logits = &full.logits[entry * size..(entry + 1) * size];
+        let Some(sums) = self.lm.node_sums(mode as usize, full.nodes[entry]) else {
+            return;
+        };
+        let xec = logits[self.rules.tok.xec];
+        for (tok, &logit) in logits.iter().enumerate() {
+            let lp = self.rules.logp(tok, logit, sums, xec, mode);
             let ends = tok == self.rules.tok.xec || self.rules.ends_word(tok);
             let list = &mut top[usize::from(ends)];
-            if lp == f32::NEG_INFINITY || (list.len() == n && lp <= list[n - 1].0) {
+            if (list.len() == n && lp <= list[n - 1].0) || !self.rules.allowed(tok, at, mode) {
                 continue;
             }
             if !rest.is_empty() && !agrees(&self.lm.pieces()[tok], rest) {
@@ -844,6 +912,7 @@ impl TapDecoder {
             tok,
             logp: base_lp + lp,
             depth: depth + 1,
+            node: None,
         }));
     }
 
@@ -881,11 +950,10 @@ impl TapDecoder {
     }
 }
 
-struct ScoreRun {
+struct ScoreRun<'a> {
     /// Token sequences to score with the index of the word each belongs to, sorted.
-    seqs: Vec<(Vec<usize>, usize)>,
+    seqs: &'a [(Vec<usize>, usize)],
     mode: Mode,
-    base: usize,
     margin: f32,
     steps_left: usize,
     best: f32,
@@ -893,6 +961,8 @@ struct ScoreRun {
     done: Vec<f32>,
     /// Per word: log-sum of the prefix probabilities of its abandoned sequences.
     bound: Vec<f32>,
+    /// Sequences whose next step has not been computed.
+    missing: Vec<std::ops::Range<usize>>,
 }
 
 /// Indices from the first token's hypothesis to `i`.
