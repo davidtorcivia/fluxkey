@@ -28,6 +28,7 @@ impl Boost {
         Self(Session::open())
     }
 
+    /// Only for work that ran the network and was finished. Shorter times would look like a clock that is too high.
     pub fn worked(&self, time: Duration) {
         if let Some(session) = &self.0 {
             session.report(time);
@@ -68,8 +69,10 @@ mod android {
     use std::ffi::{c_char, c_int, c_void};
     use std::time::Duration;
 
-    /// How long a burst of work should take: more than one that is reported makes the system speed up.
-    const TARGET: Duration = Duration::from_millis(20);
+    /// How long a burst of work should take. The system raises the clock when it takes longer and may lower it
+    /// when it takes much less. A call is one pass of a few milliseconds, so this asks for all there is: every
+    /// millisecond counts between the last letter and Space, and there are only a few calls per word.
+    const TARGET: Duration = Duration::from_millis(2);
 
     const RTLD_NOW: c_int = 2;
 

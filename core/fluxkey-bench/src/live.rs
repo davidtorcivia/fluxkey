@@ -1,5 +1,5 @@
 //! The engine as the app runs it, in real time: one thread types at human speed, the model works on
-//! another. Shows what a tap and Space cost the typing thread, how often the scores are there when Space
+//! another. Shows what a tap and Space cost the typing thread, how often the model has answered when Space
 //! comes, and what the predicted next words are worth.
 //!
 //!   fluxkey-bench live corpus.txt [--gguf F] [--tap-ms 150] [--limit WORDS] [--busy THREADS]
@@ -13,7 +13,7 @@ use fluxkey_core::shared::SharedEngine;
 use fluxkey_core::spatial::default_qwerty_layout;
 use fluxkey_core::types::{letter_idx, TapPoint};
 
-use crate::eval::{alpha, load_corpus, same_word};
+use crate::eval::{alpha, load_corpus, same_word, ModelShare};
 use crate::Rng;
 
 #[derive(Default)]
@@ -87,7 +87,7 @@ pub fn main(args: &[String]) {
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
     let (mut taps, mut commits, mut waits) = (Times::default(), Times::default(), Times::default());
-    let (mut words, mut ready, mut complete, mut right) = (0usize, 0usize, 0usize, 0usize);
+    let (mut words, mut right, mut model) = (0usize, 0usize, ModelShare::default());
     let (mut shown, mut shown_right) = (0usize, 0usize);
     'typing: for sentence in &sentences {
         shared.run(|e| e.reset_sentence());
@@ -114,21 +114,19 @@ pub fn main(args: &[String]) {
             }
             let pause = tap_ms * (1.0 + 0.3 * rng.normal()).clamp(0.3, 3.0);
             std::thread::sleep(Duration::from_secs_f32(pause / 1000.0));
-            let (scored, all) = shared.run(|e| e.model.scored()).expect("no panic");
-            ready += usize::from(scored);
-            complete += usize::from(all);
             let act = commits.time(|| shared.run(|e| e.commit_word(now()))).expect("no panic");
             right += usize::from(same_word(want, &act.committed));
+            model.count(shared.run(|e| e.decoder.consulted).expect("no panic"));
         }
     }
     println!("{words} words, one tap about every {tap_ms} ms, {right} right at once");
     taps.print("tap");
     commits.print("Space");
     if gguf.is_some() {
-        let call = shared.run(|e| e.model.call_ms()).unwrap_or(0.0);
+        let (call, passes) = shared.run(|e| (e.model.call_ms(), e.model.passes())).unwrap_or_default();
         let pct = |n: usize| 100.0 * n as f64 / words.max(1) as f64;
         println!("  typical scoring call {call:.1} ms");
-        println!("  at Space: scores there {:.1}%, final {:.1}%", pct(ready), pct(complete));
+        model.print(words, passes);
         waits.print("next word");
         println!(
             "  next word shown for {:.1}% of the words, right in {:.1}%",

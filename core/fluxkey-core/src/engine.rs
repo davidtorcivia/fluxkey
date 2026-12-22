@@ -4,13 +4,12 @@
 use std::path::Path;
 
 use crate::brain::{alpha_key, has_inner_capital, BrainSnapshot, PersonalBrain};
-use crate::decoder::{picked_up_casing, LatticeSlot, WordDecoder, LATTICE_HISTORY};
-use crate::gguf_lm::CharMix;
+use crate::decoder::{picked_up_casing, recased, LatticeSlot, WordDecoder, LATTICE_HISTORY};
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
 use crate::model_worker::{Inline, Job, ModelLink, When};
 use crate::spatial::SpatialModel;
-use crate::tap_lm::{Capitals, TapDecoder, SHARPNESS};
+use crate::tap_lm::{Capitals, TapDecoder};
 use crate::text_before::TextBefore;
 use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, LetterCase, Posture, TapPoint};
 
@@ -62,6 +61,14 @@ struct TakenBack {
     after: Option<String>,
 }
 
+/// `text` with its last word `old` replaced by `new`. `None` if it does not end with that word, or with it and
+/// a comma or the like.
+fn with_last_word(text: &str, old: &str, new: &str) -> Option<String> {
+    let front = text.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'').strip_suffix(old)?;
+    let whole = !front.ends_with(|c: char| c.is_alphanumeric() || c == '\'');
+    whole.then(|| format!("{front}{new}{}", &text[front.len() + old.len()..]))
+}
+
 /// Identifies a serialized brain by its trailing checksum.
 fn snapshot_id(blob: &[u8]) -> Option<u32> {
     blob.last_chunk().map(|c| u32::from_le_bytes(*c))
@@ -84,6 +91,9 @@ pub struct FluxKeyEngine {
     last_commit_raw: String,
     /// Pending word awaiting survival before being recorded into `PersonalBrain`.
     pending_obs: Option<PendingBrainObs>,
+    /// The word before that one, if the last commit changed it. It is learned with the first letter of the next
+    /// word: until then the user can take the change back.
+    edited_obs: Option<PendingBrainObs>,
     /// Deleted lattice slots (up to 10) so Swipe-Up restore brings back saved autocorrect options too!
     /// The newest word also keeps the observation that deleting it put on hold.
     deleted_slots: Vec<(LatticeSlot, Option<PendingBrainObs>)>,
@@ -136,6 +146,7 @@ impl FluxKeyEngine {
             last_commit_original_winner: String::new(),
             last_commit_raw: String::new(),
             pending_obs: None,
+            edited_obs: None,
             deleted_slots: Vec::with_capacity(10),
             taken_back: None,
             before: TextBefore::default(),
@@ -159,6 +170,7 @@ impl FluxKeyEngine {
         self.last_commit_original_winner.clear();
         self.last_commit_raw.clear();
         self.pending_obs = None;
+        self.edited_obs = None;
         self.deleted_slots.clear();
         self.taken_back = None;
         self.before.set("");
@@ -238,26 +250,36 @@ impl FluxKeyEngine {
     }
 
     pub(crate) fn work_in_place(&mut self) {
-        if let Some(opts) = self.model.in_place() {
-            let job = self.model_job(opts.ask.words);
+        if self.model.in_place().is_some() {
+            let job = self.model_job();
             self.model.work_in_place(job);
         }
     }
 
-    /// The present state for the model, with the best `most` candidates.
-    pub fn model_job(&self, most: usize) -> Job {
-        if !self.is_shown() || self.decoder.taps().is_empty() {
-            return self.model.job(Vec::new(), Capitals::Any, Vec::new());
+    /// The present state for the model.
+    pub fn model_job(&self) -> Job {
+        let mut job = self.model.job();
+        if !self.is_shown() {
+            return job;
         }
-        let words = self.decoder.candidate_words(
-            &self.spatial,
-            &self.lexicon,
-            &self.lm,
-            &self.brain,
-            self.current_app,
-            most,
-        );
-        self.model.job(self.tap_mixes(), self.model_capitals(), words)
+        let (last, others) = self.decoder.other_last_words(&self.lexicon, &self.brain);
+        let with = |other: String| {
+            let window = with_last_word(&job.window, &last, &recased(&other, &last))?;
+            Some((other, window))
+        };
+        job.others = others.into_iter().filter_map(with).collect();
+        job.typing = !self.decoder.taps().is_empty();
+        if job.typing {
+            (job.words, job.open) = self.decoder.candidate_words(
+                &self.spatial,
+                &self.lexicon,
+                &self.lm,
+                &self.brain,
+                self.current_app,
+            );
+            job.capitals = self.model_capitals();
+        }
+        job
     }
 
     /// The candidates are in lower case and get their capitals later. Asked for capitals only, the model
@@ -343,11 +365,13 @@ impl FluxKeyEngine {
             // must not be left with learning still enabled.
             self.incognito = true;
             self.post(false);
+            self.learn_edited_word();
             self.learn_pending_observation();
         } else if !incognito && self.incognito {
             // Wipe transient incognito history so nothing typed privately can leak as `prev1`/`prev2`
             // into the next normal field's personal bigrams/trigrams!
             self.pending_obs = None;
+            self.edited_obs = None;
             self.taken_back = None;
             self.decoder.clear_current_word();
             self.decoder.lattice.clear();
@@ -597,6 +621,7 @@ impl FluxKeyEngine {
     pub fn push_letter(&mut self, tap: TapPoint, case: LetterCase) -> (String, String) {
         self.last_commit_active = false;
         if let Some(tap) = sanitize_tap(tap) {
+            self.learn_edited_word();
             if self.decoder.is_empty() {
                 self.spatial.predict_drifts(tap.timestamp_ms);
             }
@@ -613,6 +638,7 @@ impl FluxKeyEngine {
     /// Push an explicit mid-word apostrophe (`don` + `'` + `t` -> `don't`) without breaking composing!
     pub fn push_apostrophe(&mut self) -> (String, String) {
         self.last_commit_active = false;
+        self.learn_edited_word();
         self.decoder.push_apostrophe();
         self.post(false);
         let raw = self.decoder.raw_literal(&self.spatial);
@@ -633,11 +659,6 @@ impl FluxKeyEngine {
         (raw, preview)
     }
 
-    /// Input for a neural tap decoder working on the same word: see [`crate::tap_lm::TapDecoder`].
-    pub fn tap_mixes(&self) -> Vec<CharMix> {
-        self.decoder.tap_mixes(&self.spatial, SHARPNESS)
-    }
-
     pub fn typed_capitals(&self) -> Capitals {
         self.decoder.typed_capitals()
     }
@@ -651,6 +672,7 @@ impl FluxKeyEngine {
     /// lattice/sentence context to `preceding_text` so stale words never cause phantom merges!
     pub fn seed_prefix(&mut self, prefix: &str, preceding_text: &str, now_ms: u64) {
         self.hold_if_changed(&format!("{preceding_text}{prefix}"), true);
+        self.hold_edited_if_gone(preceding_text);
         self.set_words(&context_words(preceding_text));
         self.note_symbol_before(preceding_text);
         self.before.shorten_to(preceding_text);
@@ -663,6 +685,7 @@ impl FluxKeyEngine {
     /// the last word is gone, that word still stands.
     pub fn on_char_deleted(&mut self, text: &str) {
         self.hold_if_changed(text, false);
+        self.hold_edited_if_gone(text);
         self.set_words(&context_words(text));
         self.note_symbol_before(text);
         self.before.shorten_to(text);
@@ -696,15 +719,39 @@ impl FluxKeyEngine {
         self.taken_back = self.pending_obs.take().map(|obs| TakenBack { obs, after });
     }
 
+    /// Something is deleted right after the last commit changed the word before. Without a model that is rare,
+    /// and the word counts as accepted unless the change itself is taken back.
+    fn note_deletion(&mut self) {
+        if !self.model.is_loaded() {
+            self.learn_edited_word();
+        }
+    }
+
+    /// The same for a word that the last commit changed, once it is not one of the last two in `text`.
+    fn hold_edited_if_gone(&mut self, text: &str) {
+        self.note_deletion();
+        let words = context_words(text);
+        let is_there = |obs: &mut PendingBrainObs| words.iter().rev().take(2).any(|w| w.eq_ignore_ascii_case(&obs.word));
+        if let Some(obs) = self.edited_obs.take_if(|obs| !is_there(obs)) {
+            // Without what is left of it.
+            let is_rest = |w: &&String| obs.word.to_ascii_lowercase().starts_with(&w.to_ascii_lowercase());
+            let rest = !text.ends_with(' ') && words.last().as_ref().is_some_and(is_rest);
+            let after = words.into_iter().rev().nth(rest.into());
+            self.taken_back = Some(TakenBack { obs, after });
+        }
+    }
+
     /// Forget about the last word: neither did it survive, nor did the user reject it. For when the cursor
     /// moves elsewhere.
     pub fn discard_pending_observation(&mut self) {
+        self.learn_edited_word();
         self.pending_obs = None;
         self.taken_back = None;
     }
 
     /// Flush surviving pending observation into `PersonalBrain` (called on clean sentence boundary).
     pub fn flush_pending_observation(&mut self) {
+        self.learn_edited_word();
         self.taken_back = None;
         if self.incognito {
             self.pending_obs = None;
@@ -713,8 +760,18 @@ impl FluxKeyEngine {
         self.learn_pending_observation();
     }
 
+    fn learn_edited_word(&mut self) {
+        let obs = self.edited_obs.take();
+        self.learn(obs);
+    }
+
     fn learn_pending_observation(&mut self) {
-        if let Some(obs) = self.pending_obs.take() {
+        let obs = self.pending_obs.take();
+        self.learn(obs);
+    }
+
+    fn learn(&mut self, obs: Option<PendingBrainObs>) {
+        if let Some(obs) = obs {
             let corrected = !obs.raw_literal.eq_ignore_ascii_case(&obs.word);
             let unknown_literal = !self.is_learnable(&obs.raw_literal)
                 && !self.lexicon.misspellings.contains_key(&alpha_key(&obs.raw_literal));
@@ -851,6 +908,7 @@ impl FluxKeyEngine {
 
     /// Commit current word via Space / Swipe Right / Punctuation.
     pub fn commit_word(&mut self, now_ms: u64) -> CommitAction {
+        self.learn_edited_word();
         let insisted = self.note_retyped_word();
         self.decoder.insisted = insisted;
         let typed_inner_capital = self.decoder.has_typed_inner_capital();
@@ -887,18 +945,19 @@ impl FluxKeyEngine {
         // BEFORE flushing so PersonalBrain never records an obsolete or partial previous word!
         if action.merged_prev_word {
             self.pending_obs = None;
-        } else if let Some(ref retro) = action.retroactive {
-            if let Some(ref mut p) = self.pending_obs {
-                p.word = retro.new_word.clone();
-            }
         }
+        let edited = self.pending_obs.take_if(|_| action.retroactive.is_some());
         self.flush_pending_observation();
+
+        let own_words = action.committed.split_whitespace().count();
+        let (prev1, prev2) = self.decoder.preceding_words(own_words);
+        if let Some(retro) = &action.retroactive {
+            self.edited_obs = edited.map(|obs| PendingBrainObs { word: retro.new_word.clone(), ..obs });
+        }
 
         // Queue this committed word as pending — it will ONLY enter PersonalBrain if it survives
         // without being deleted or rewritten, AND is a real dictionary/learned word (never in incognito!).
         if !self.incognito && !action.committed.is_empty() && !action.expanded_snippet {
-            let own_words = action.committed.split_whitespace().count();
-            let (prev1, prev2) = self.decoder.preceding_words(own_words);
             self.pending_obs = Some(PendingBrainObs {
                 word: action.committed.clone(),
                 raw_literal: action.raw_literal.clone(),
@@ -941,6 +1000,7 @@ impl FluxKeyEngine {
         if !self.last_commit_active {
             return None;
         }
+        self.learn_edited_word();
         let prev_word = if self.decoder.lattice.len() >= 2 {
             Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
         } else {
@@ -991,6 +1051,7 @@ impl FluxKeyEngine {
         if !self.last_commit_active {
             return None;
         }
+        self.learn_edited_word();
         let prev_word = if self.decoder.lattice.len() >= 2 {
             Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
         } else {
@@ -1041,7 +1102,8 @@ impl FluxKeyEngine {
         Some((old_word, raw_cased, learned_new))
     }
 
-    /// Keep Rust lattice & sentence_words in sync when user Swipes Up to undo a retroactive 1-word fix.
+    /// Keep Rust lattice & sentence_words in sync when user Swipes Up to undo a retroactive 1-word fix, or if it
+    /// could not be made in the text. The word is not changed again, and it is learned as it is now.
     pub fn revert_retroactive_in_lattice(&mut self, restored_prev_word: &str) {
         if self.decoder.lattice.len() >= 2 {
             let idx = self.decoder.lattice.len() - 2;
@@ -1056,6 +1118,9 @@ impl FluxKeyEngine {
         }
         if let Some(ref mut p) = self.pending_obs {
             p.prev1 = Some(restored_prev_word.to_string());
+        }
+        if let Some(p) = &mut self.edited_obs {
+            p.word = restored_prev_word.to_string();
         }
     }
 
@@ -1089,6 +1154,7 @@ impl FluxKeyEngine {
     /// Only pops `lattice.last()` if it actually matches the deleted word so deleting digits (`123`)
     /// or clipboard pastes never pops an unrelated earlier word out of the saved candidate lattice!
     pub fn on_word_deleted_matching(&mut self, deleted_word: &str) {
+        self.note_deletion();
         self.decoder.sentence_boundary = false;
         let clean = deleted_word.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'');
         let matches_top = if deleted_word.is_empty() {
@@ -1105,7 +1171,8 @@ impl FluxKeyEngine {
             let popped = self.decoder.lattice.pop();
             self.decoder.sentence_words.pop();
             if let Some(popped) = popped {
-                let on_hold = self.pending_obs.take_if(|p| p.word.eq_ignore_ascii_case(&popped.committed));
+                let is_popped = |p: &mut PendingBrainObs| p.word.eq_ignore_ascii_case(&popped.committed);
+                let on_hold = self.pending_obs.take_if(is_popped).or_else(|| self.edited_obs.take_if(is_popped));
                 if let Some(obs) = on_hold.clone() {
                     self.taken_back = Some(TakenBack { obs, after: self.decoder.preceding_words(0).0 });
                 }

@@ -95,11 +95,11 @@ impl SharedEngine {
     pub fn use_model(&self, decoder: TapDecoder) -> Option<usize> {
         let size = decoder.model().vocab_size();
         let engine = Arc::downgrade(&self.inner);
-        let look = move |words: usize| {
+        let look = move || {
             let inner = engine.upgrade()?;
             let guard = inner.lock();
             // It only reads, so after a panic the engine is as it was.
-            let job = catch_unwind(AssertUnwindSafe(|| guard.model_job(words)));
+            let job = catch_unwind(AssertUnwindSafe(|| guard.model_job()));
             if job.is_err() {
                 inner.panics.fetch_add(1, Ordering::Relaxed);
             }
