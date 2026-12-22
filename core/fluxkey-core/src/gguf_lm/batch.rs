@@ -247,7 +247,7 @@ impl GgufTransformerLm {
             return Err(FULL);
         }
         if !slots.is_empty() {
-            self.forget_hidden();
+            self.has_cached_hidden = false;
         }
         let mut x = std::mem::take(&mut self.scratch.x);
         x.clear();
@@ -315,22 +315,6 @@ impl GgufTransformerLm {
 
     fn embed(&self, token: usize, x: &mut [f32]) -> bool {
         read_embedding_row_into(&self.data, self.tensor_data_offset, &self.token_embd, token, x)
-    }
-
-    /// One token at `pos`, seeing the trunk slots before it. Its slot does not become part of the
-    /// trunk; its final state goes to `cached_hidden`.
-    pub(super) fn forward_one_token_into_cached(&mut self, token: usize, pos: usize) -> bool {
-        let mut x = std::mem::take(&mut self.scratch.x);
-        x.clear();
-        x.resize(self.cfg.dim, 0.0);
-        let known = self.embed(token, &mut x);
-        self.scratch.x = x;
-        let row = Row { prefix: pos + 1, slot: pos, pos, needs_output: true, ..Row::default() };
-        let ok = known && pos < self.cfg.max_seq_len && self.run_layers(&mut vec![row], &|| false).is_ok();
-        if ok {
-            self.cached_hidden.copy_from_slice(&self.scratch.x[..self.cfg.dim]);
-        }
-        ok
     }
 
     /// Run all layers on the embeddings in `scratch.x`. Afterwards it holds the normalised final
@@ -492,14 +476,6 @@ impl GgufTransformerLm {
         let dim = self.cfg.dim;
         let w = Weights { data: &self.data, base: self.tensor_data_offset, isa: self.isa };
         let state = &self.trees[tree].hidden[node * dim..(node + 1) * dim];
-        w.some_rows(&self.output_weight, tokens, state, &mut self.scratch.rounded)
-    }
-
-    /// Logits of `tokens` after the last trunk slot whose state is in `cached_hidden`.
-    #[allow(dead_code)] // only used on ARM
-    pub(super) fn trunk_logits(&mut self, tokens: &[usize]) -> Vec<f32> {
-        let w = Weights { data: &self.data, base: self.tensor_data_offset, isa: self.isa };
-        let state = &self.cached_hidden;
         w.some_rows(&self.output_weight, tokens, state, &mut self.scratch.rounded)
     }
 

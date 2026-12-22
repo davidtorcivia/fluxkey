@@ -1000,6 +1000,15 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_committed_with_or_without_the_engine() {
+        let h = SharedEngine::new();
+        type_word(&h, "teh");
+        assert_eq!(committed(&commit_word(&h, 1000)), "the");
+        assert_eq!(committed(&commit_word(&h, 1000)), "", "no word");
+        assert_eq!(h.panics(), 0);
+    }
+
+    #[test]
     fn literal_fallback_matches_the_commit_wire_layout() {
         let fields = |w: &str| w.split('\u{1F}').map(str::to_string).collect::<Vec<_>>();
         assert_eq!(fields(&literal_commit_wire("Don't")), ["Don't", "Don't", "0", "", "", "", ""]);

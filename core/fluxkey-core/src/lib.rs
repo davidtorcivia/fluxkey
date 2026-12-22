@@ -20,7 +20,7 @@ pub use types::{AppCategory, Candidate, CommitAction, KeyGaussianDebug, KeyGeom,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf_lm::GgufTransformerLm;
+    use crate::gguf_lm::{GgufTransformerLm, Slot};
     use crate::spatial::default_qwerty_layout;
     use crate::types::letter_idx;
 
@@ -362,9 +362,16 @@ mod tests {
     fn gguf_v3_minimal_llama_kv_cache_smoke_test() {
         // Proves our pure-Rust GGUF parser + RoPE + GQA + KV-cache forward pass works.
         let mut model = GgufTransformerLm::from_bytes(tiny_gguf()).expect("parse minimal GGUF");
-        let scores = model.score_candidates("hello", &["world".into(), "hello".into()]);
-        assert_eq!(scores.len(), 2);
-        assert!(scores[0].is_finite() && scores[1].is_finite());
+        let mut logits = vec![0.0; model.n_logits()];
+        model.sync_slots(&[Slot::Token(1), Slot::Token(2)], true, &|| false).unwrap();
+        assert!(model.logits_into(&mut logits) && logits.iter().all(|v| v.is_finite()));
+        let whole = logits.clone();
+        // The same in two steps.
+        model.truncate_slots(0);
+        model.sync_slots(&[Slot::Token(1)], false, &|| false).unwrap();
+        model.sync_slots(&[Slot::Token(1), Slot::Token(2)], true, &|| false).unwrap();
+        assert!(model.logits_into(&mut logits));
+        assert_eq!(logits, whole);
     }
 
     #[test]
@@ -822,7 +829,7 @@ mod tests {
 mod reliability_tests {
     use super::*;
     use crate::brain::crc32;
-    use crate::gguf_lm::GgufTransformerLm;
+    use crate::gguf_lm::{GgufTransformerLm, Slot};
     use crate::lexicon::Lexicon;
     use crate::lm::NgramLm;
     use crate::spatial::default_qwerty_layout;
@@ -1251,9 +1258,13 @@ mod reliability_tests {
                 continue;
             };
             ran += 1;
-            m.score_candidates("hello", &["world".into(), "hello world".into(), String::new()]);
-            m.sync_context("hello world hello");
-            m.predict_next_word_from_cached();
+            let mut logits = vec![0.0; m.n_logits()];
+            for ids in [&[0, 1, 2][..], &[0, 2], &[usize::MAX], &[3; 200]] {
+                let slots: Vec<Slot> = ids.iter().map(|&t| Slot::Token(t)).collect();
+                if m.sync_slots(&slots, true, &|| false).is_ok() {
+                    m.logits_into(&mut logits);
+                }
+            }
         }
         assert!(ran > 100, "only {ran} corrupted models got past the loader");
 

@@ -62,18 +62,14 @@ fn capability_follows_the_features() {
         (common::FEATURES, vec![("llama.rope.scaling.type", "yarn")]),
         ("inverted_space xbu_char_autocorrect_v1 char_embed_mixing_v1 experiment_linear_208_209_210", vec![]),
     ] {
-        let mut lm = model(&Spec { features, extra, ..Spec::default() });
+        let lm = model(&Spec { features, extra, ..Spec::default() });
         assert!(lm.tap_tokens().is_err(), "{features}");
-        // Context re-ranking keeps working without the capability.
-        let s = lm.score_candidates("the", &["hello".into(), "keyboard".into(), "in the".into()]);
-        assert!(s.len() == 3 && s.iter().all(|v| v.is_finite()));
         assert!(TapDecoder::new(lm).is_err());
     }
 }
 
-/// The old context re-ranker does not need the embedded tokenizer.
 #[test]
-fn tokenizer_problems_only_disable_tap_decoding() {
+fn tokenizer_problems_disable_tap_decoding() {
     let good = build(&Spec::default()).1;
     let find = |from: usize, what: &[u8]| {
         let at = good[from..].windows(what.len()).position(|w| w == what);
@@ -97,15 +93,12 @@ fn tokenizer_problems_only_disable_tap_decoding() {
     for (at, bytes, reason) in damage {
         let mut file = good.clone();
         file[at..at + bytes.len()].copy_from_slice(bytes);
-        let mut lm = GgufTransformerLm::from_bytes(file).unwrap();
+        let lm = GgufTransformerLm::from_bytes(file).unwrap();
         assert!(!lm.supports_tap_decoding());
         let error = lm.tap_tokens().unwrap_err();
         assert!(error.contains(reason), "{error}");
-        let ids = lm.encode("the hello", false);
-        let texts: Vec<&str> = ids.iter().map(|&i| lm.pieces()[i].as_str()).collect();
-        assert_eq!(texts, ["the\u{2581}", "hello\u{2581}"]);
-        let s = lm.score_candidates("the", &["hello".into(), "keyboard".into(), "in the".into()]);
-        assert!(s.len() == 3 && s.iter().all(|v| v.is_finite()), "{s:?}");
+        assert_eq!(lm.encode("the hello", false), []);
+        assert!(TapDecoder::new(lm).is_err());
     }
 }
 
@@ -183,10 +176,7 @@ fn edits_equal_a_fresh_computation() {
             4 => drop(d.propose(2, GO)),
             5 => drop(d.predict_next(2, GO)),
             // Other users of the same model may run in between.
-            6 => drop(
-                d.model_mut()
-                    .score_candidates("hello", &["the".into(), "thing".into()]),
-            ),
+            6 => d.model_mut().sync_slots(&[Slot::Token(1), Slot::Token(7)], true, GO).unwrap(),
             _ => d.push_tap(random_mix(&mut rng), GO).unwrap(),
         }
         if step % 5 != 0 || d.taps().is_empty() {
@@ -626,7 +616,8 @@ fn damaged_files_are_errors() {
             continue;
         };
         loaded += 1;
-        lm.score_candidates("the key", &["hello".into(), "in the".into()]);
+        let slots: Vec<Slot> = lm.encode("the key hello in the", true).into_iter().map(Slot::Token).collect();
+        let _ = lm.sync_slots(&slots, true, GO);
         if let Ok(mut d) = TapDecoder::new(lm) {
             let _ = d.set_context("hello the", GO);
             let _ = d.push_tap(CharMix::letter('t').unwrap(), GO);
@@ -969,8 +960,7 @@ fn packed_files_give_the_same_scores() {
     let scores = || {
         let mut d = TapDecoder::new(GgufTransformerLm::load_file(&path).unwrap()).unwrap();
         type_word(&mut d, "thi");
-        let old = d.model_mut().score_candidates("the", &["hello".into(), "in the".into(), "in".into()]);
-        (d.score(&WORDS, GO).unwrap(), d.predict_next(3, GO).unwrap(), old)
+        (d.score(&WORDS, GO).unwrap(), d.predict_next(3, GO).unwrap())
     };
     let want = scores();
     assert_eq!(GgufTransformerLm::pack_file(&path), Ok(true));

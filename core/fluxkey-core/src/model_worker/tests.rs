@@ -346,15 +346,16 @@ fn next_word_answers_once_it_is_clear() {
     assert_eq!(engine.next_word(Duration::from_millis(30)), None);
     assert!(start.elapsed() >= Duration::from_millis(30));
     s.trouble.store(20_000, Ordering::Relaxed);
-    for change in [
-        |e: &SharedEngine| drop(e.run(|e| e.set_context_text("the "))),
-        |e: &SharedEngine| drop(e.run(|e| tap(e, 't', 7000))),
-        |e: &SharedEngine| e.unload_model(),
-    ] {
+    let changes: [&(dyn Fn() + Sync); 3] = [
+        &|| assert!(engine.run(|e| e.set_context_text("the ")).is_some()),
+        &|| assert!(engine.run(|e| tap(e, 't', 7000)).is_some()),
+        &|| engine.unload_model(),
+    ];
+    for change in changes {
         std::thread::scope(|scope| {
             scope.spawn(|| at_once(&engine));
             std::thread::sleep(Duration::from_millis(5));
-            change(&engine);
+            change();
         });
     }
 }
@@ -452,10 +453,10 @@ fn everything_at_once() {
             }
             let word = words[i * 7 % words.len()];
             match i % 11 {
-                3 => drop(engine.run(|e| e.set_context_text(["", "hello the ", "I "][i % 3]))),
-                5 => drop(engine.run(|e| e.set_incognito(i % 2 == 0))),
-                7 => drop(engine.run(|e| e.reset_sentence())),
-                9 => drop(engine.run(|_| if i % 4 == 0 { panic!("a bug in the engine") })),
+                3 => _ = engine.run(|e| e.set_context_text(["", "hello the ", "I "][i % 3])),
+                5 => _ = engine.run(|e| e.set_incognito(i % 2 == 0)),
+                7 => _ = engine.run(|e| e.reset_sentence()),
+                9 => _ = engine.run(|_| if i % 4 == 0 { panic!("a bug in the engine") }),
                 _ => {}
             }
             for (k, c) in word.chars().enumerate() {

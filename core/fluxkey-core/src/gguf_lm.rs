@@ -1,5 +1,5 @@
 //! Pure-Rust GGUF (v2/v3) quantized Llama causal Transformer inference engine
-//! with true incremental KV-cache for ultra-low-latency keyboard candidate reranking.
+//! with an incremental KV cache. `tap_lm.rs` decodes taps with it.
 //!
 //! Supports `F32`, `F16`, `Q8_0`, and `Q4_0` weights (compatible with tiny ~15-40M
 //! English keyboard GGUF models such as FUTO's Llama-arch English LM or custom
@@ -99,16 +99,6 @@ struct LayerTensors {
     ffn_down: TensorView,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SpaceMode {
-    /// Standard SentencePiece: leading `▁` (e.g. `▁hello`).
-    LeadingSp,
-    /// Keyboard LM `inverted_space` (e.g. FUTO tap models): trailing `▁` (e.g. `hello▁`, `don't▁`).
-    TrailingSp,
-    /// GPT-2 / Llama-3 BPE: leading `Ġ` (e.g. `Ġhello`).
-    LeadingBpe,
-}
-
 /// Why a call that runs the network returned no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Halt {
@@ -160,8 +150,7 @@ pub struct GgufTransformerLm {
     output_norm: Vec<f32>,
     layers: Vec<LayerTensors>,
     cfg: LlamaConfig,
-    token_to_id: HashMap<String, usize>,
-    /// Embedded SentencePiece model; `None` falls back to greedy longest-match over the GGUF vocab.
+    /// Embedded SentencePiece model.
     spm: Option<SpmTokenizer>,
     /// Token texts by id.
     pieces: Vec<String>,
@@ -172,15 +161,6 @@ pub struct GgufTransformerLm {
     /// Transformer steps run since load.
     forwards: u64,
     passes: u64,
-    /// Pre-indexed list of clean alphabetic whole-word tokens `(token_id, word)` for ultra-fast
-    /// NEON next-word prediction directly from `cached_hidden`!
-    next_word_candidates: Vec<(usize, String)>,
-    /// Competition sentinels (`<eos>`, `.`, `,`, `?`, `!`, `a`, `I`) so next-word ghost chips
-    /// never fire when a sentence ended or a 1-letter word (`a`/`I`) dominates.
-    sentinel_token_ids: Vec<usize>,
-    /// Compact anchor token set (~36 tokens) for fast local log-partition estimation on multi-subword probes.
-    anchor_token_ids: Vec<usize>,
-    space_mode: SpaceMode,
     isa: Isa,
     /// Precomputed RoPE `cos` & `sin` tables `[max_seq_len * (head_dim / 2)]` (0 trig calls per token!).
     rope_cos: Vec<f32>,
@@ -196,10 +176,6 @@ pub struct GgufTransformerLm {
     marked: Vec<usize>,
     cached_hidden: Vec<f32>, // Final RMSNorm'd hidden state after `cached`
     has_cached_hidden: bool,
-    /// Pre-scored token logits for `cached_hidden` computed during background prewarm,
-    /// turning ambiguous Spacebar neural reranking into an O(1) ~15 ns lookup!
-    cached_tid_logits: HashMap<usize, f32>,
-    logit_cache_valid: bool,
 
     scratch: Scratch,
 }
@@ -504,11 +480,6 @@ impl GgufTransformerLm {
             .copied()
             .filter(|_| !wants_taps)
             .unwrap_or(1) as usize;
-        let eos_token_id = kv_u32
-            .get("tokenizer.ggml.eos_token_id")
-            .copied()
-            .unwrap_or(2) as usize;
-
         let vocab_size = if !tokens.is_empty() {
             tokens.len()
         } else {
@@ -517,78 +488,6 @@ impl GgufTransformerLm {
                 .and_then(|t| t.dims.get(1).copied())
                 .ok_or("cannot determine vocab_size")?
         };
-
-        let mut token_to_id = HashMap::with_capacity(tokens.len());
-        let mut lead_sp = 0usize;
-        let mut trail_sp = 0usize;
-        let mut lead_bpe = 0usize;
-        for (i, tok) in tokens.iter().enumerate() {
-            if tok.ends_with('\u{2581}') && tok.len() > '\u{2581}'.len_utf8() {
-                trail_sp += 1;
-            } else if tok.starts_with('\u{2581}') && tok.len() > '\u{2581}'.len_utf8() {
-                lead_sp += 1;
-            } else if tok.starts_with('\u{0120}') && tok.len() > '\u{0120}'.len_utf8() {
-                lead_bpe += 1;
-            }
-            token_to_id.insert(tok.clone(), i);
-        }
-        let space_mode = if features.contains(&"inverted_space") {
-            SpaceMode::TrailingSp
-        } else if trail_sp >= lead_sp && trail_sp >= lead_bpe && trail_sp > 0 {
-            SpaceMode::TrailingSp
-        } else if lead_bpe > lead_sp {
-            SpaceMode::LeadingBpe
-        } else {
-            SpaceMode::LeadingSp
-        };
-
-        // Pre-index top ~1,200 clean everyday whole-word tokens for blazing-fast (< 0.8ms)
-        // next-word ghost completion during background KV prewarming!
-        let mut next_word_candidates: Vec<(usize, String)> = Vec::with_capacity(1200);
-        let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(1200);
-        for (id, tok) in tokens.iter().enumerate() {
-            if next_word_candidates.len() >= 1200 {
-                break;
-            }
-            let clean = match space_mode {
-                SpaceMode::TrailingSp => tok.strip_suffix('\u{2581}'),
-                SpaceMode::LeadingSp => tok.strip_prefix('\u{2581}'),
-                SpaceMode::LeadingBpe => tok.strip_prefix('\u{0120}'),
-            };
-            if let Some(w) = clean {
-                if w.len() >= 2
-                    && w.len() <= 14
-                    && w.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && !w.ends_with('\'')
-                    && w.chars().all(|c| c.is_ascii_alphabetic() || c == '\'')
-                {
-                    let lower = w.to_ascii_lowercase();
-                    if seen_lower.insert(lower) {
-                        next_word_candidates.push((id, w.to_string()));
-                    }
-                }
-            }
-        }
-
-        // Pre-resolve sentinel tokens (`<eos>`, sentence punctuation, 1-letter words `a`/`I`)
-        // so next-word prediction suppresses itself when a sentence ended or `a`/`I` wins.
-        let mut sentinel_token_ids: Vec<usize> = Vec::with_capacity(24);
-        if eos_token_id < vocab_size {
-            sentinel_token_ids.push(eos_token_id);
-        }
-        let sentinel_pieces = [
-            ".", ",", "?", "!", "a", "I", "i",
-            ".\u{2581}", ",\u{2581}", "?\u{2581}", "!\u{2581}", "a\u{2581}", "I\u{2581}", "i\u{2581}",
-            "\u{2581}.", "\u{2581},", "\u{2581}?", "\u{2581}!", "\u{2581}a", "\u{2581}I", "\u{2581}i",
-            "\u{0120}a", "\u{0120}I", "\u{0120}i",
-        ];
-        for piece in sentinel_pieces {
-            if let Some(&tid) = token_to_id.get(piece) {
-                if !sentinel_token_ids.contains(&tid) {
-                    sentinel_token_ids.push(tid);
-                }
-            }
-        }
 
         // Validate every tensor slice fits inside `data` and pre-resolve per-layer views/norms
         // so inference performs zero HashMap lookups or format! allocations!
@@ -692,19 +591,6 @@ impl GgufTransformerLm {
             }
         }
 
-        // Build compact anchor token set (~36 tokens) for fast multi-subword log-partition estimation.
-        let mut anchor_token_ids: Vec<usize> = Vec::with_capacity(40);
-        for &sid in &sentinel_token_ids {
-            if !anchor_token_ids.contains(&sid) {
-                anchor_token_ids.push(sid);
-            }
-        }
-        for &(tid, _) in next_word_candidates.iter().take(24) {
-            if !anchor_token_ids.contains(&tid) {
-                anchor_token_ids.push(tid);
-            }
-        }
-
         // Tap decoding is only offered when the whole protocol is known to be reproduced exactly.
         let tap = resolve_tap_tokens(&features, spm.as_ref().map_err(String::as_str), vocab_rows).and_then(|t| {
             if !rope_supported {
@@ -735,7 +621,6 @@ impl GgufTransformerLm {
             }
         }
 
-        let logit_cache_cap = next_word_candidates.len().min(1536) + 64;
         Ok(Self {
             data,
             tensor_data_offset,
@@ -754,17 +639,12 @@ impl GgufTransformerLm {
                 rms_eps,
                 bos_token_id,
             },
-            token_to_id,
             spm: spm.ok(),
             pieces: tokens,
             tap,
             char_embd,
             forwards: 0,
             passes: 0,
-            next_word_candidates,
-            sentinel_token_ids,
-            anchor_token_ids,
-            space_mode,
             isa: Isa::detect(),
             rope_cos,
             rope_sin,
@@ -775,8 +655,6 @@ impl GgufTransformerLm {
             marked: Vec::new(),
             cached_hidden: vec![0.0_f32; dim],
             has_cached_hidden: false,
-            cached_tid_logits: HashMap::with_capacity(logit_cache_cap),
-            logit_cache_valid: false,
             scratch: Scratch::default(),
         })
     }
@@ -841,15 +719,9 @@ impl GgufTransformerLm {
     pub fn truncate_slots(&mut self, len: usize) {
         if len < self.cached.len() {
             self.cached.truncate(len);
-            self.forget_hidden();
+            self.has_cached_hidden = false;
         }
         (0..TREES).for_each(|t| self.check_tree(t));
-    }
-
-    fn forget_hidden(&mut self) {
-        self.has_cached_hidden = false;
-        self.logit_cache_valid = false;
-        self.cached_tid_logits.clear();
     }
 
     /// Weighted sum of `<CHAR_x>` embedding rows into the zeroed `x`.
@@ -871,432 +743,14 @@ impl GgufTransformerLm {
         used
     }
 
-    /// SentencePiece encoding when the GGUF embeds its tokenizer, otherwise greedy longest-match (`▁` leading or `inverted_space` trailing) / BPE (`Ġ`).
+    /// Tokens of `text` as in training: words are separated and terminated by one space. Nothing but
+    /// `<s>` if the model does not embed its tokenizer.
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<usize> {
-        let Some(spm) = self.spm.as_ref().filter(|_| !text.is_empty()) else {
-            return self.encode_greedy(text, add_bos);
-        };
-        // Words are separated and terminated by one space, as in training.
-        let words = spm.encode(&format!("{} ", text.trim()));
         let bos = Some(self.cfg.bos_token_id).filter(|&t| add_bos && t < self.cfg.vocab_size);
-        bos.into_iter().chain(words).collect()
+        let words = self.spm.as_ref().filter(|_| !text.is_empty());
+        let words = words.map(|spm| spm.encode(&format!("{} ", text.trim())));
+        bos.into_iter().chain(words.into_iter().flatten()).collect()
     }
-
-    /// Greedy longest match over the GGUF vocabulary: `▁` leading or (`inverted_space`) trailing, or
-    /// BPE with `Ġ`. Context re-ranking (`sync_context`, `score_candidates`) splits words this way
-    /// even if the model embeds a tokenizer, so that its results stay what they were.
-    fn encode_greedy(&self, text: &str, add_bos: bool) -> Vec<usize> {
-        let mut ids = Vec::new();
-        if add_bos && self.cfg.bos_token_id < self.cfg.vocab_size {
-            ids.push(self.cfg.bos_token_id);
-        }
-        if text.is_empty() || self.token_to_id.is_empty() {
-            return ids;
-        }
-        let sp = match self.space_mode {
-            SpaceMode::TrailingSp => {
-                // In inverted_space keyboard LMs, every completed word ends with `▁` (`"I▁"`, `"want▁"`).
-                let mut s = String::with_capacity(text.len() + 16);
-                for (idx, w) in text.split_whitespace().enumerate() {
-                    if idx > 0 || !w.is_empty() {
-                        s.push_str(w);
-                        s.push('\u{2581}');
-                    }
-                }
-                s
-            }
-            SpaceMode::LeadingSp => {
-                if !text.starts_with(' ') {
-                    format!("\u{2581}{}", text.replace(' ', "\u{2581}"))
-                } else {
-                    text.replace(' ', "\u{2581}")
-                }
-            }
-            SpaceMode::LeadingBpe => text.replace(' ', "\u{0120}"),
-        };
-        self.encode_prepared(&sp, &mut ids);
-        ids
-    }
-
-    fn encode_prepared(&self, sp: &str, ids: &mut Vec<usize>) {
-        let bytes = sp.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let mut best_len = 0usize;
-            let mut best_id = None;
-            let max_end = (i + 32).min(bytes.len());
-            for end in (i + 1..=max_end).rev() {
-                if !sp.is_char_boundary(end) {
-                    continue;
-                }
-                let piece = &sp[i..end];
-                if let Some(&tid) = self.token_to_id.get(piece) {
-                    best_len = end - i;
-                    best_id = Some(tid);
-                    break;
-                }
-            }
-            if let Some(tid) = best_id {
-                ids.push(tid);
-                i += best_len;
-            } else {
-                let ch_len = sp[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-                i += ch_len;
-            }
-        }
-    }
-
-    /// Sync the persistent KV cache to `context_text` reusing the longest shared token prefix!
-    pub fn sync_context(&mut self, context_text: &str) {
-        let mut target = self.encode_greedy(context_text, true);
-        if target.len() >= self.cfg.max_seq_len {
-            let keep = self.cfg.max_seq_len - 5;
-            let tail = target[target.len() - keep..].to_vec();
-            target.clear();
-            if self.cfg.bos_token_id < self.cfg.vocab_size {
-                target.push(self.cfg.bos_token_id);
-            }
-            target.extend(tail);
-        }
-        if target.is_empty() {
-            self.truncate_slots(0);
-            return;
-        }
-
-        let mut common = 0usize;
-        while common < self.cached.len()
-            && common < target.len()
-            && self.cached[common] == Slot::Token(target[common])
-        {
-            common += 1;
-        }
-
-        if common == target.len()
-            && self.cached.len() == target.len()
-            && self.has_cached_hidden
-        {
-            return;
-        }
-        // If `target` is a strict prefix of `cached` (new sentence `[BOS]`, word deleted,
-        // or cursor moved back), back up 1 token and recompute just the final token reusing KV 0..common!
-        if common == target.len() {
-            common = target.len().saturating_sub(1);
-        }
-
-        self.truncate_slots(common);
-        let known = self.token_embd.dims[1];
-        let missing: Vec<Slot> =
-            target[common..].iter().filter(|&&t| t < known).map(|&t| Slot::Token(t)).collect();
-        let _ = self.run_batches(&missing, &[], true, &|| false);
-    }
-
-    /// Pre-score top next-word token logits off-thread while the user is typing letters 1..N,
-    /// using pre-quantized ARM64 `sdot` (~3x faster!) so Spacebar reranking is an O(1) ~15 ns lookup!
-    pub fn warm_logit_cache(&mut self) {
-        if !self.has_cached_hidden || self.logit_cache_valid || self.next_word_candidates.is_empty() {
-            return;
-        }
-        self.cached_tid_logits.clear();
-        #[cfg(target_arch = "aarch64")]
-        if self.output_weight.ggml_type == GgmlType::Packed8 {
-            let words = self.next_word_candidates.iter().map(|&(tid, _)| tid);
-            let ids: Vec<usize> = words.chain(self.sentinel_token_ids.iter().copied()).collect();
-            let logits = self.trunk_logits(&ids);
-            self.cached_tid_logits.extend(ids.into_iter().zip(logits));
-            self.logit_cache_valid = true;
-            return;
-        }
-        for &(tid, _) in &self.next_word_candidates {
-            let l = dot_view_row_raw(
-                &self.data,
-                self.tensor_data_offset,
-                &self.output_weight,
-                tid,
-                &self.cached_hidden,
-            );
-            self.cached_tid_logits.insert(tid, l);
-        }
-        for &sid in &self.sentinel_token_ids {
-            let l = dot_view_row_raw(
-                &self.data,
-                self.tensor_data_offset,
-                &self.output_weight,
-                sid,
-                &self.cached_hidden,
-            );
-            self.cached_tid_logits.insert(sid, l);
-        }
-        self.logit_cache_valid = true;
-    }
-
-    /// Predict the single best next word directly from the already-cached hidden state AND
-    /// simultaneously populate `cached_tid_logits` (with `sdot` acceleration) for zero-wait Spacebar reranking!
-    pub fn predict_next_word_from_cached(&mut self) -> Option<(String, f32)> {
-        if !self.has_cached_hidden || self.next_word_candidates.is_empty() {
-            return None;
-        }
-        if !self.logit_cache_valid {
-            self.warm_logit_cache();
-        }
-        let mut best_word = "";
-        let mut best_logit = f32::NEG_INFINITY;
-        let mut second_logit = f32::NEG_INFINITY;
-
-        for (tid, word) in &self.next_word_candidates {
-            let l = if let Some(&cached) = self.cached_tid_logits.get(tid) {
-                cached
-            } else {
-                let v = dot_view_row_raw(
-                    &self.data,
-                    self.tensor_data_offset,
-                    &self.output_weight,
-                    *tid,
-                    &self.cached_hidden,
-                );
-                self.cached_tid_logits.insert(*tid, v);
-                v
-            };
-            if l > best_logit {
-                second_logit = best_logit;
-                best_logit = l;
-                best_word = word.as_str();
-            } else if l > second_logit {
-                second_logit = l;
-            }
-        }
-
-        let mut sentinel_max = f32::NEG_INFINITY;
-        for &sid in &self.sentinel_token_ids {
-            let l = if let Some(&cached) = self.cached_tid_logits.get(&sid) {
-                cached
-            } else {
-                dot_view_row_raw(
-                    &self.data,
-                    self.tensor_data_offset,
-                    &self.output_weight,
-                    sid,
-                    &self.cached_hidden,
-                )
-            };
-            if l > sentinel_max {
-                sentinel_max = l;
-            }
-        }
-
-        let runner_up = second_logit.max(sentinel_max);
-        if best_word.is_empty() || !best_logit.is_finite() || !runner_up.is_finite() {
-            return None;
-        }
-        let margin = best_logit - runner_up;
-        let conf = 1.0 / (1.0 + (-margin * 0.9).exp());
-        if margin >= 1.15 && best_word.len() >= 2 {
-            Some((best_word.to_string(), conf))
-        } else {
-            None
-        }
-    }
-
-    /// Score candidate words against the already-cached context hidden state!
-    /// - Single-token candidates hit `cached_tid_logits` in O(1) (~15 ns) when prewarmed mid-word.
-    /// - Multi-subword / split candidates (`"in the"`, `"don't"`, `"you're"`) run temporary
-    ///   incremental KV-cache probe steps to compute true exact joint log-prob `log P(t0) + sum log P(tj|ctx,t<j)`!
-    pub fn score_candidates(&mut self, context_text: &str, candidates: &[String]) -> Vec<f32> {
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        self.sync_context(context_text);
-        if !self.has_cached_hidden {
-            return vec![0.0; candidates.len()];
-        }
-
-        let mut first_logits = Vec::with_capacity(candidates.len());
-        let mut extra_penalties = vec![0.0_f32; candidates.len()];
-        // Store `(cand_idx, toks, is_split, trailing_sp_only)` for all multi-token candidates,
-        // INCLUDING `trailing_sp_only` siblings so prefix-colliding groups score symmetrically!
-        let mut cand_tokens: Vec<(usize, Vec<usize>, bool, bool)> =
-            Vec::with_capacity(candidates.len());
-        let mut tid0_counts: HashMap<usize, u8> = HashMap::with_capacity(candidates.len());
-
-        for (idx, cand) in candidates.iter().enumerate() {
-            let mut toks = Vec::new();
-            let mut trailing_sp_only = false;
-            match self.space_mode {
-                SpaceMode::TrailingSp => {
-                    let with_sp = format!("{}\u{2581}", cand.replace(' ', "\u{2581}"));
-                    if let Some(&tid) = self.token_to_id.get(&with_sp) {
-                        toks.push(tid);
-                    } else {
-                        self.encode_prepared(&with_sp, &mut toks);
-                        if toks.len() == 2 {
-                            if let Some(&sp_id) = self.token_to_id.get("\u{2581}") {
-                                trailing_sp_only = toks[1] == sp_id;
-                            }
-                        }
-                    }
-                }
-                SpaceMode::LeadingSp | SpaceMode::LeadingBpe => {
-                    let probe = if context_text.is_empty() {
-                        cand.clone()
-                    } else {
-                        format!(" {cand}")
-                    };
-                    toks = self.encode_greedy(&probe, false);
-                }
-            }
-
-            if toks.is_empty() {
-                first_logits.push(-6.0);
-                continue;
-            }
-
-            let tid0 = toks[0];
-            *tid0_counts.entry(tid0).or_insert(0) += 1;
-            let l0 = if let Some(&cached) = self.cached_tid_logits.get(&tid0) {
-                cached
-            } else {
-                let v = dot_view_row_raw(
-                    &self.data,
-                    self.tensor_data_offset,
-                    &self.output_weight,
-                    tid0,
-                    &self.cached_hidden,
-                );
-                self.cached_tid_logits.insert(tid0, v);
-                v
-            };
-            first_logits.push(l0);
-
-            if toks.len() > 1 {
-                let is_split = cand.contains(' ');
-                toks.truncate(3);
-                cand_tokens.push((idx, toks, is_split, trailing_sp_only));
-            }
-        }
-
-        let max_l = first_logits
-            .iter()
-            .copied()
-            .fold(f32::NEG_INFINITY, f32::max);
-
-        // Group contending multi-token candidates by shared `tid0` (prefix collision groups +
-        // contending multi-word splits). Running ONE shared KV probe per `tid0` group both cuts
-        // Transformer steps in half AND includes every colliding sibling's `toks[1]` in the
-        // `logsumexp` denominator (eliminating mid-word LSE saturation & truncation bias!).
-        let mut probe_groups: Vec<(usize, Vec<(usize, Vec<usize>, bool)>, bool)> = Vec::new();
-        for (idx, toks, is_split, trailing_sp_only) in cand_tokens {
-            let tid0 = toks[0];
-            let collides = tid0_counts.get(&tid0).copied().unwrap_or(0) >= 2;
-            if !collides && (!is_split || trailing_sp_only) {
-                continue;
-            }
-            if first_logits[idx] < max_l - 4.0 {
-                continue;
-            }
-            if let Some(grp) = probe_groups.iter_mut().find(|g| g.0 == tid0) {
-                grp.1.push((idx, toks, is_split));
-                grp.2 |= collides;
-            } else if probe_groups.len() < 2
-                && self.cached.len() + 2 < self.cfg.max_seq_len
-            {
-                probe_groups.push((tid0, vec![(idx, toks, is_split)], collides));
-            }
-        }
-
-        // True multi-subword continuation scoring via temporary KV probe (restores `saved_len` + `saved_hidden`,
-        // leaving KV slots `0..saved_len` and `cached_tid_logits` 100% intact!).
-        if !probe_groups.is_empty() {
-            let saved_len = self.cached.len();
-            let saved_hidden = self.cached_hidden.clone();
-            for (tid0, members, is_collision_group) in probe_groups {
-                if saved_len >= self.cfg.max_seq_len {
-                    break;
-                }
-                if self.forward_one_token_into_cached(tid0, saved_len) {
-                    // Score every sibling's `toks[1]` from this SINGLE shared step-1 hidden state!
-                    let mut step1_logits: Vec<(usize, usize, f32)> = Vec::with_capacity(members.len());
-                    let mut max_s1 = f32::NEG_INFINITY;
-                    for &(idx, ref toks, _) in &members {
-                        let next_tid = toks[1];
-                        let lt = dot_view_row_raw(
-                            &self.data,
-                            self.tensor_data_offset,
-                            &self.output_weight,
-                            next_tid,
-                            &self.cached_hidden,
-                        );
-                        if lt > max_s1 {
-                            max_s1 = lt;
-                        }
-                        step1_logits.push((idx, next_tid, lt));
-                    }
-
-                    // Include BOTH all distinct sibling `toks[1]` tokens AND `anchor_token_ids` in
-                    // the log-partition denominator so mid-word subword siblings compete directly!
-                    let mut anc_logits = [0.0_f32; 40];
-                    let mut n_anc = 0usize;
-                    let mut max_all = max_s1;
-                    for &aid in &self.anchor_token_ids {
-                        if n_anc >= anc_logits.len()
-                            || step1_logits.iter().any(|&(_, tid, _)| tid == aid)
-                        {
-                            continue;
-                        }
-                        let la = dot_view_row_raw(
-                            &self.data,
-                            self.tensor_data_offset,
-                            &self.output_weight,
-                            aid,
-                            &self.cached_hidden,
-                        );
-                        anc_logits[n_anc] = la;
-                        n_anc += 1;
-                        if la > max_all {
-                            max_all = la;
-                        }
-                    }
-
-                    let mut seen_tids: Vec<usize> = Vec::with_capacity(step1_logits.len());
-                    let mut sum_exp = 0.0_f32;
-                    for &(_, tid, lt) in &step1_logits {
-                        if !seen_tids.contains(&tid) {
-                            seen_tids.push(tid);
-                            sum_exp += (lt - max_all).exp();
-                        }
-                    }
-                    for &la in &anc_logits[..n_anc] {
-                        sum_exp += (la - max_all).exp();
-                    }
-                    let lse_s1 = max_all + sum_exp.max(1e-9).ln();
-                    let weight = if is_collision_group && members.len() >= 2 {
-                        0.85
-                    } else {
-                        0.45
-                    };
-
-                    for (idx, _, lt) in step1_logits {
-                        let lp1 = (lt - lse_s1).clamp(-2.8, 0.0);
-                        extra_penalties[idx] = (weight * lp1).clamp(-2.2, 0.0);
-                    }
-                }
-                self.cached.truncate(saved_len);
-                self.cached_hidden.copy_from_slice(&saved_hidden);
-            }
-        }
-
-        let lse = max_l
-            + first_logits
-                .iter()
-                .map(|&v| (v - max_l).exp())
-                .sum::<f32>()
-                .max(1e-9)
-                .ln();
-        first_logits
-            .into_iter()
-            .zip(extra_penalties.into_iter())
-            .map(|(v, pen)| ((v - lse) + pen).clamp(-4.2, 0.0))
-            .collect()
-    }
-
 }
 
 #[inline]
@@ -1329,10 +783,6 @@ fn read_embedding_row_into(
     }
     let bytes = row_bytes(data, base_off, tv, row);
     bytes.map(|b| dequantize_row(tv.ggml_type, &b, out)).is_some()
-}
-
-fn dot_view_row_raw(data: &[u8], base_off: usize, tv: &TensorView, row: usize, x: &[f32]) -> f32 {
-    row_bytes(data, base_off, tv, row).map_or(0.0, |b| dot_quant_row(tv.ggml_type, &b, x))
 }
 
 /// Quantize f32 activations into Q8_0 blocks `(scale, i8[32])`. The other quantisers must agree with
