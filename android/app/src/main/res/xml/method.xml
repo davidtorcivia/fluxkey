@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:settingsActivity="dev.fluxkey.ime.SettingsActivity"
-    android:supportsSwitchingToNextInputMethod="true">
+    android:supportsInlineSuggestions="true"
+    android:supportsInlineSuggestionsWithTouchExploration="true"
+    android:supportsSwitchingToNextInputMethod="true"
+    tools:targetApi="33">
 
     <subtype
         android:icon="@drawable/ic_launcher"

@@ -2,6 +2,7 @@ package dev.fluxkey.ime
 
 import android.app.Application
 import android.content.Context
+import android.inputmethodservice.InputMethodService
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
@@ -9,9 +10,15 @@ import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
+import androidx.autofill.inline.Renderer
+import dev.fluxkey.ime.autofill.RemoteChip
+import dev.fluxkey.ime.autofill.chipViews
+import dev.fluxkey.ime.autofill.response
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNoException
 import org.junit.Before
@@ -27,6 +34,7 @@ import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Duration
+import javax.xml.parsers.DocumentBuilderFactory
 
 /**
  * Types into the real service with the real engine. Needs `libfluxkey` built for the host:
@@ -108,9 +116,10 @@ class FluxKeyImeServiceTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun open(type: Int = TEXT, text: String = "") {
+    private fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") {
         ed = FakeEditor(app, text)
-        val info = field(type).apply {
+        val info = field(type, pkg).apply {
+            fieldId = id
             initialSelStart = ed.selStart
             initialSelEnd = ed.selEnd
         }
@@ -642,6 +651,305 @@ class FluxKeyImeServiceTest {
         // This correction has alternatives, so the pill has no room for the typed word.
         assertTrue(hud(), hud().startsWith("the | Down "))
         assertEquals(listOf("Autocorrected teh to the"), spoken)
+    }
+
+    // --- Autofill
+
+    private fun pick() {
+        val chip = RemoteChip(200)
+        ime.onInlineSuggestionsResponse(response(chip))
+        settle()
+        chip.tap()
+        settle()
+        assertEquals(-1, ed.composingStart)
+    }
+
+    /** Taps a suggestion, then lets the password manager write [text], as an app reports it. */
+    private fun fill(text: String, restart: Boolean = false) {
+        pick()
+        report { ed.set("$text|") }
+        if (restart) restart()
+        later(500)
+    }
+
+    /** What rotation does, a return to the app, or an app that changed the text. */
+    private fun restart(type: Int = TEXT, id: Int = 1) {
+        val info = field(type).apply {
+            fieldId = id
+            initialSelStart = ed.selStart
+            initialSelEnd = ed.selEnd
+        }
+        ime.onStartInput(info, true)
+        ime.onStartInputView(info, true)
+    }
+
+    /**
+     * The saved memory after [steps] with an empty one. All of it, since the inspector leaves out word
+     * pairs, but sorted and without its checksum: the file has no fixed order for equally frequent ones.
+     */
+    private fun brainAfter(steps: () -> Unit): List<Byte> {
+        stopService()
+        app.filesDir.listFiles()!!.forEach { it.deleteRecursively() }
+        setUp()
+        steps()
+        ime.onFinishInputView(true); settle()
+        return brainFile.readBytes().dropLast(4).sorted()
+    }
+
+    @Test fun `filled text is neither corrected nor continued`() {
+        for (restart in listOf(false, true)) {
+            open()
+            type("te")
+            fill("teh wolrd", restart)
+            assertEquals("teh wolrd|", ed.toString())
+            type("s")
+            assertEquals("teh wolrds|", ed.toString())
+            assertEquals(-1, ed.composingStart)
+            type(" ")
+            assertEquals("teh wolrds |", ed.toString())
+            // What the user types after it is corrected as always.
+            type("teh ")
+            assertEquals("teh wolrds the |", ed.toString())
+        }
+    }
+
+    @Test fun `gestures leave filled text alone`() {
+        open()
+        type("wolrd ")
+        fill("world")
+        ime.onSwipeDownCycle()
+        assertEquals("world|", ed.toString())
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("world|", ed.toString())
+        type("'")
+        assertEquals("world'|", ed.toString())
+        assertEquals(-1, ed.composingStart)
+    }
+
+    @Test fun `deleting and restoring filled text teaches nothing`() {
+        fun steps(filled: String) = brainAfter {
+            open()
+            type("hello there ")
+            ime.onSwipeLeftDeleteWord()
+            fill(filled)
+            ime.onSwipeLeftDeleteWord()
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("$filled|", ed.toString())
+        }
+        assertEquals(steps("zebra"), steps("tiger"))
+        val typed = brainAfter { open(); type("hello there "); ime.onSwipeLeftDeleteWord() }
+        assertEquals(typed, steps("tiger"))
+    }
+
+    @Test fun `the word typed after filled text is not learned as following it`() {
+        fun steps(filled: String) = brainAfter { open(); fill(filled); type("kind regards ") }
+        assertEquals(steps("Hunter "), steps("Correct horse "))
+        // So that this compares something: typed words are learned as pairs.
+        val typed = { word: String -> brainAfter { open(text = "$word "); type("kind regards ") } }
+        assertNotEquals(typed("Hunter"), typed("Correct"))
+    }
+
+    @Test fun `filled text stays protected when the field restarts after a letter`() {
+        open()
+        fill("teh wolr")
+        ime.onKeyTouchDown()
+        type("l")
+        restart()
+        type("d")
+        assertEquals("teh wolrld|", ed.toString())
+        assertEquals(-1, ed.composingStart)
+        type(" ")
+        assertEquals("teh wolrld |", ed.toString())
+    }
+
+    @Test fun `filled text stays protected when the user comes back to it`() {
+        for (minutes in listOf(0L, 60L)) {
+            open(id = 1)
+            fill("recieve")
+            open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, id = 2)
+            for (c in "abc") { ime.onKeyTouchDown(); type(c.toString()) }
+            open(text = "Teh stret", id = 3)
+            type("s")
+            assertEquals("filled by the same tap", "Teh strets|", ed.toString())
+            assertEquals(-1, ed.composingStart)
+            later(minutes * 60_000)
+            open(text = "recieve", id = 1)
+            type("d\n")
+            assertEquals("recieved|", ed.toString())
+        }
+    }
+
+    @Test fun `coming back to filled text teaches nothing about it`() {
+        fun steps(filled: String) = brainAfter {
+            open(id = 1)
+            fill(filled)
+            open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, id = 2)
+            ime.onKeyTouchDown()
+            type("abc")
+            open(text = filled, id = 1)
+            type("s kind regards ")
+        }
+        assertEquals(steps("hunter"), steps("tiger"))
+    }
+
+    @Test fun `other fields are as before`() {
+        open(id = 1)
+        fill("recieve")
+        later(3000)
+        // Empty when it was opened, so all of its text is the user's, also after a restart.
+        open(id = 2)
+        report { type("hello wol") }
+        restart(id = 2)
+        type("r")
+        assertEquals("Hello wolr|", ed.toString())
+        assertEquals("continued as a word", 6, ed.composingStart)
+        open(text = "hel", id = 2, pkg = "com.example.other")
+        type("p")
+        assertTrue(ed.composingStart >= 0)
+
+        // Long after the form, only the filled fields themselves are left out. In a web page they share an id.
+        later(3_600_000)
+        for (id in 1..2) {
+            open(text = "hel", id = id)
+            type("p")
+            assertTrue(ed.composingStart >= 0)
+        }
+    }
+
+    @Test fun `a key between the tap and the text does not get mixed in`() {
+        for (delay in listOf(20L, 100L, 200L, 300L)) for (next in listOf("a", " ")) {
+            open()
+            pick()
+            type("s")
+            report(delay) { ed.set("hunter|") }
+            type(next)
+            assertEquals("$delay ms", "hunter$next|", ed.toString())
+            assertEquals(-1, ed.composingStart)
+
+            // The same after a trip to the password manager to unlock it.
+            open()
+            pick()
+            open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, pkg = "com.example.vault")
+            type("abc")
+            open()
+            type("s")
+            report(delay) { ed.set("hunter|") }
+            type(next)
+            assertEquals("$delay ms", "hunter$next|", ed.toString())
+        }
+    }
+
+    @Test fun `filled text that equals the typed word is not doubled`() {
+        open(text = "x ")
+        pick()
+        type("hunter")
+        report(20) { ed.set("x hunter|") }
+        type("a")
+        assertEquals("x huntera|", ed.toString())
+    }
+
+    @Test fun `while filled text is awaited typing goes on as usual`() {
+        open()
+        pick()
+        open()
+        type("hello wo")
+        // An editor that is behind: this is the space.
+        ime.onUpdateSelection(5, 5, 6, 6, -1, -1)
+        type("lrd teh ")
+        assertEquals("Hello world the |", ed.toString())
+        report { type("wolrd") }
+        report { type(" ") }
+        assertEquals("Hello world the world |", ed.toString())
+    }
+
+    @Test fun `the paste chip still pastes after a fill`() {
+        open()
+        val action = FluxKeyImeService::class.java.getDeclaredField("currentHudAction").apply { isAccessible = true }
+        val paste = Class.forName("dev.fluxkey.ime.FluxKeyImeService\$HudAction\$PasteClipboard")
+            .getDeclaredConstructor(String::class.java).apply { isAccessible = true }
+        action.set(ime, paste.newInstance("482913"))
+        kv.showGhostHud("Paste 482913", "OTP", null, 5000L)
+        fill("me@example.com")
+        assertTrue(hud(), hud().startsWith("Paste 482913"))
+        // The same if the user moves the cursor.
+        later(4000)
+        report(400) { ed.set("me@example.com |") }
+        assertTrue(hud(), hud().startsWith("Paste 482913"))
+        ime.onHudPillTap()
+        assertEquals("me@example.com 482913|", ed.toString())
+    }
+
+    @Test fun `a hint about the last word goes when the cursor moves away`() {
+        open()
+        report { type("hello teh ") }
+        assertTrue(hud(), hud().startsWith("the"))
+        later(1000)
+        report(400) { ed.set("he|llo the ") }
+        assertFalse(kv.hud.isVisible)
+    }
+
+    @Test fun `snippets expand unless their trigger was filled`() {
+        FluxPrefs(app).putSnippet("@@", "me@example.com")
+        FluxPrefs(app).putSnippet("x@@", "wrong")
+        open(id = 1)
+        fill("x@@")
+        type(" ")
+        assertEquals("x@@ |", ed.toString())
+        type("@@ ")
+        assertEquals("x@@ me@example.com |", ed.toString())
+        open(id = 2)
+        type("@@ ")
+        assertEquals("me@example.com |", ed.toString())
+        // Filled along with the first field.
+        open(id = 3, text = "x@@")
+        type(" ")
+        assertEquals("x@@ |", ed.toString())
+    }
+
+    @Test fun `the strip belongs to the input window and its insets`() {
+        val extras = Renderer.getSupportedInlineUiVersionsAsBundle()
+        assertNotNull(ime.onCreateInlineSuggestionsRequest(extras))
+        ime.setInputView(kv)
+        val host = kv.parent as InlineSuggestionHost
+        val top = 300
+        fun place(): InputMethodService.Insets {
+            host.measure(
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.AT_MOST),
+            )
+            host.layout(0, top, 1080, top + host.measuredHeight)
+            return InputMethodService.Insets().also(ime::onComputeInsets)
+        }
+        fun check(insets: InputMethodService.Insets) {
+            val at = IntArray(2)
+            host.getLocationInWindow(at)
+            assertEquals(at[1], insets.contentTopInsets)
+            assertEquals(at[1], insets.visibleTopInsets)
+            assertEquals(InputMethodService.Insets.TOUCHABLE_INSETS_VISIBLE, insets.touchableInsets)
+        }
+        open()
+        check(place())
+        val closed = host.height
+        assertTrue(ime.onInlineSuggestionsResponse(response(RemoteChip(200))))
+        settle()
+        check(place())
+        assertEquals(closed + 132, host.height)
+
+        // Leaving the field takes the chips away at once, hiding the keyboard the strip as well.
+        ime.onFinishInputView(true)
+        assertEquals(0, chipViews(host).size)
+        ime.onFinishInputView(false)
+        place()
+        assertEquals(closed, host.height)
+    }
+
+    @Test fun `the system is told that suggestions are supported, also with TalkBack`() {
+        val assets = File(System.getProperty("fluxkey.assets") ?: "src/main/assets")
+        val method = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File(assets, "../res/xml/method.xml")).documentElement
+        val ns = "http://schemas.android.com/apk/res/android"
+        assertEquals("true", method.getAttributeNS(ns, "supportsInlineSuggestions"))
+        assertEquals("true", method.getAttributeNS(ns, "supportsInlineSuggestionsWithTouchExploration"))
     }
 
     // --- Cursor reports

@@ -103,6 +103,8 @@ dependencies {
     // Nothing below ships in the APK.
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.18.1")
+    // The reference for the hand-written style in InlineSuggestionStyle.
+    testImplementation("androidx.autofill:autofill:1.3.0")
 }
 
 if (!hasReleaseSigning) {

@@ -1,12 +1,17 @@
 package dev.fluxkey.ime
 
+import android.annotation.TargetApi
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
+import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
 import java.io.File
 import java.util.concurrent.Executors
@@ -30,6 +35,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var keyboardView: KeyboardCanvasView? = null
+    private var autofill: InlineAutofill? = null
+    private val filledText = FilledText()
     private var activeRawWord = StringBuilder()
     private var midWordRawEdit = false
     private var assetsLoaded = false
@@ -94,6 +101,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         } finally {
             lastInternalEditMs = SystemClock.uptimeMillis()
             internalEditDepth = (internalEditDepth - 1).coerceAtLeast(0)
+            filledText.onOwnEdit(currentInputConnection)
         }
     }
 
@@ -102,6 +110,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         prefs = FluxPrefs(this)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
         clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) autofill = InlineAutofill(this, prefs, ::onAutofillPicked)
         brainStore = BrainStore.get(this)
         brain = brainStore.openSession(engine)
         brainStore.attachLive(brain) { loadBrainAsync() }
@@ -110,6 +119,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onDestroy() {
         clipboardMonitor.stop()
+        autofill?.onKeyboardHidden()
         mainHandler.removeCallbacksAndMessages(null)
         // Saved right here: a job queued behind a model load could run too late.
         engine.flushPendingObs()
@@ -127,13 +137,59 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         return view
     }
 
+    override fun setInputView(view: View) =
+        super.setInputView((view as? KeyboardCanvasView)?.let { autofill?.wrap(it) } ?: view)
+
+    @TargetApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? =
+        autofill?.createRequest(uiExtras)
+
+    @TargetApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        autofill?.onResponse(response)
+        return autofill != null
+    }
+
+    /** The password manager is about to replace the text, here and maybe in other fields. */
+    private fun onAutofillPicked() {
+        haptics.tap()
+        filledText.onPicked(currentInputConnection)
+        forgetWord()
+    }
+
+    private fun onAutofillArrived(cursor: Int) {
+        forgetWord()
+        suppressDoubleSpaceOnce = true
+        lastTrackedCursor = cursor
+        setContext("")
+        refreshAutoShift()
+    }
+
+    private fun forgetWord() {
+        withInternalEdit { currentInputConnection?.finishComposingText() }
+        // The next report is not an echo of our own edit.
+        lastInternalEditMs = 0L
+        activeRawWord.clear()
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        engine.clearWord()
+        engine.discardPendingObs()
+        lastAction = LastAction.None
+        knownAtCleanWordBoundary = false
+        contextEpoch++
+        if (currentHudAction !is HudAction.PasteClipboard) {
+            currentHudAction = HudAction.None
+            keyboardView?.clearGhostHud()
+        }
+    }
+
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
         val kv = keyboardView ?: return
         if (kv.visibility == View.VISIBLE && kv.height > 0) {
-            kv.getLocationInWindow(tmpLoc)
+            ((kv.parent as? InlineSuggestionHost) ?: kv).getLocationInWindow(tmpLoc)
             outInsets.contentTopInsets = tmpLoc[1]
             outInsets.visibleTopInsets = tmpLoc[1]
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
@@ -151,6 +207,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onStartInput(attribute, restarting)
         withInternalEdit { currentInputConnection?.finishComposingText() }
         icBridge.onStartInput(attribute, prefs.correctEverywhere)
+        if (!restarting) autofill?.onFieldChanged()
+        filledText.onInputStarted(attribute, icBridge.isPasswordField, restarting, lastTrackedCursor, currentInputConnection)
         engine.flushPendingObs()
         engine.setAppPackage(icBridge.currentPackage)
         engine.setIncognito(icBridge.isIncognitoField)
@@ -165,7 +223,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         lastTrackedCursor = attribute?.initialSelStart ?: -1
 
         val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
-        engine.setContextText(ctx)
+        setContext(ctx)
         contextEpoch++
 
         val wantMode = when (icBridge.fieldKind) {
@@ -187,6 +245,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onStartInputView(info, restarting)
         icBridge.onStartInput(info, prefs.correctEverywhere)
         haptics.enabled = prefs.hapticsEnabled
+        autofill?.applyTheme()
 
         engine.flushPendingObs()
         engine.setAppPackage(icBridge.currentPackage)
@@ -198,7 +257,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (brain.needsLoad) loadBrainAsync()
 
         val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
-        engine.setContextText(ctx)
+        setContext(ctx)
         contextEpoch++
         prewarmNeuralAsync(showNextWordChip = false)
 
@@ -251,6 +310,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        val composingLost = activeRawWord.isNotEmpty() && candidatesStart < 0
+        if (filledText.hasArrived(currentInputConnection, newSelStart, composingLost)) {
+            onAutofillArrived(newSelStart)
+            return
+        }
         val now = SystemClock.uptimeMillis()
 
         val mayBeOurEdit = internalEditDepth > 0 || (now - lastInternalEditMs) < 240L
@@ -308,11 +372,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             engine.clearWord()
             engine.discardPendingObs()
             lastAction = LastAction.None
-            currentHudAction = HudAction.None
+            if (currentHudAction !is HudAction.PasteClipboard) {
+                if (currentHudAction != HudAction.None) keyboardView?.clearGhostHud()
+                currentHudAction = HudAction.None
+            }
             suppressDoubleSpaceOnce = true
             knownAtCleanWordBoundary = false
             contextEpoch++
-            engine.setContextText(before)
+            setContext(before)
             syncLastActionFromText(before, showHud = false)
             prewarmNeuralAsync(showNextWordChip = false)
             setAutoShiftFromText(before)
@@ -354,6 +421,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         midWordRawEdit = false
         knownAtCleanWordBoundary = false
+        if (finishingInput) autofill?.onFieldChanged() else autofill?.onKeyboardHidden()
         // The last word has survived once the keyboard closes: learn it before saving.
         engine.flushPendingObs()
         runCatching { ioExecutor.execute { brain.save() } }
@@ -382,6 +450,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onOneHandedModeChanged(mode: Int) {
         engine.setOneHandedMode(mode)
+        autofill?.onDockChanged()
     }
 
     /** Instant tactile click the exact millisecond glass meets finger (~2 ms vs ~65 ms on ACTION_UP)! */
@@ -430,7 +499,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (activeRawWord.isEmpty() && !midWordRawEdit && !knownAtCleanWordBoundary) {
             val snap = icBridge.getSurroundingSnapshot(ic, 96, 1)
             val charAfter = snap?.after?.firstOrNull()
-            if (charAfter != null && (charAfter.isLetter() || charAfter == '\'')) {
+            if (charAfter != null && (charAfter.isLetter() || charAfter == '\'') ||
+                snap != null && filledText.isContinuedAfter(snap.before)
+            ) {
                 midWordRawEdit = true
                 engine.discardPendingObs()
             } else if (snap != null) {
@@ -504,7 +575,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         if (hasUserSnippets && !knownAtCleanWordBoundary && !icBridge.isPasswordField) {
             val snippetHit = withInternalEdit {
-                icBridge.tryExpandTrailingSnippet(ic) { engine.expandSnippet(it) }
+                icBridge.tryExpandTrailingSnippet(ic) { if (filledText.startsToken(it)) null else engine.expandSnippet(it) }
             }
             if (snippetHit != null) {
                 haptics.autocorrect()
@@ -667,7 +738,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val word = pair?.word?.substring(res.mergedOld.length + 1) ?: res.raw
         withInternalEdit { icBridge.commitWord(ic, word, appendSpace) }
         engine.discardPendingObs()
-        engine.setContextText(icBridge.readContextBeforeCursor(ic, 96))
+        setContext(icBridge.readContextBeforeCursor(ic, 96))
         lastAction = LastAction.None
         currentHudAction = HudAction.None
         contextEpoch++
@@ -686,7 +757,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // First-class mid-word apostrophe (`don` + `'` + `t` -> `don't`, `David` + `'` + `s` -> `David's`):
         // never splits composing or mangles the trailing letter into a separate word!
         if (text == "'" && !icBridge.isRawField && !midWordRawEdit) {
-            if (activeRawWord.isEmpty() && !knownAtCleanWordBoundary) {
+            if (activeRawWord.isEmpty() && !knownAtCleanWordBoundary && !filledText.isActive) {
                 val reattached = withInternalEdit { icBridge.pullTrailingWordPrefixIntoComposing(ic) }
                 if (reattached != null) {
                     val (prefix, precedingContext) = reattached
@@ -800,6 +871,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val updatedBefore = withInternalEdit { icBridge.deleteSingleCharAndReadBefore(ic) }
         if (updatedBefore != null) {
             engine.onCharDeleted(updatedBefore)
+            if (filledText.isActive) setContext("")
             syncLastActionFromText(updatedBefore, showHud = true)
             setAutoShiftFromText(updatedBefore)
         } else {
@@ -814,7 +886,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
      */
     private fun syncLastActionFromText(before: String, showHud: Boolean) {
         // Raw fields have nothing to cycle or learn, even if a word matches one typed elsewhere.
-        if (activeRawWord.isNotEmpty() || icBridge.isRawField) return
+        if (activeRawWord.isNotEmpty() || icBridge.isRawField || filledText.isActive) return
         val slot = engine.peekLastSlot() ?: return
         val (trailing, matchLen) = when {
             icBridge.endsWithSpaceAware(before, "${slot.word} ") -> " " to (slot.word.length + 1)
@@ -971,7 +1043,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             val restored = deletedWordStack.removeLast()
             withInternalEdit { ic.commitText(restored, 1) }
             knownAtCleanWordBoundary = restored.endsWith(' ')
-            if (restored.any { it.isLetterOrDigit() }) {
+            if (restored.any { it.isLetterOrDigit() } && !filledText.isActive) {
                 engine.onWordRestored(restored.trim())
                 syncLastActionFromLattice(ic, showHud = false)
             }
@@ -1055,7 +1127,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     knownAtCleanWordBoundary = true
                     lastAction = LastAction.None
                     val before = icBridge.readContextBeforeCursor(ic, 96)
-                    engine.setContextText(before)
+                    setContext(before)
                     syncLastActionFromText(before, showHud = false)
                     setAutoShiftKnown(false)
                     keyboardView?.showGhostHud("Reverted period", "", null, 1200L)
@@ -1124,7 +1196,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         mainHandler.postDelayed({
             if (scrubEpoch == contextEpoch && activeRawWord.isEmpty()) {
                 val before = icBridge.readContextBeforeCursor(currentInputConnection, 96)
-                engine.setContextText(before)
+                setContext(before)
                 syncLastActionFromText(before, showHud = false)
                 setAutoShiftFromText(before)
             }
@@ -1175,7 +1247,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 haptics.autocorrect()
                 withInternalEdit { ic.commitText("${act.word} ", 1) }
                 val before = icBridge.readContextBeforeCursor(ic, 96)
-                engine.setContextText(before)
+                setContext(before)
                 lastAction = LastAction.None
                 suppressDoubleSpaceOnce = false
                 knownAtCleanWordBoundary = true
@@ -1224,6 +1296,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private fun consumeOneShotShift(kv: KeyboardCanvasView) {
         if (kv.shiftMode == ShiftMode.ONE_SHOT && !icBridge.capsEveryLetter) kv.setShift(ShiftMode.LOWER)
     }
+
+    /** Filled text is not context for the user's next word. */
+    private fun setContext(before: String) = engine.setContextText(if (filledText.isActive) "" else before)
 
     private fun prewarmNeuralAsync(showNextWordChip: Boolean) {
         val epoch = contextEpoch
