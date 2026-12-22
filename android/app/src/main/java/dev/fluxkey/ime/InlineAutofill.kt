@@ -61,7 +61,7 @@ internal class InlineAutofill(
     fun createRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
         dismissed = false
         val theme = theme()
-        strip.setPillColor(theme.keyBgColor)
+        strip.setPillColors(theme)
         val width = host?.width?.takeIf { it > 0 } ?: context.resources.displayMetrics.widthPixels
         return InlineSuggestionStyle.createRequest(context, uiExtras, theme, width)
     }

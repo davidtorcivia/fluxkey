@@ -41,6 +41,7 @@ internal class InlineSuggestionStrip(context: Context, onClose: () -> Unit) : Li
     }
     private val pinnedRow = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
     private var pillColor = 0
+    private var pillEdgeColor = 0
 
     val heightPx: Int get() = (HEIGHT_DP * density).toInt()
     val isEmpty: Boolean get() = row.childCount == 0 && pinnedRow.childCount == 0
@@ -59,9 +60,10 @@ internal class InlineSuggestionStrip(context: Context, onClose: () -> Unit) : Li
         closeButton.setColors(theme.hintTextColor, theme.keyPressedBgColor)
     }
 
-    /** The colour behind the chips. It has to fit the text colours that were sent with the request. */
-    fun setPillColor(color: Int) {
-        pillColor = color
+    /** The colours behind the chips. They have to fit the text colours that were sent with the request. */
+    fun setPillColors(theme: KeyboardTheme) {
+        pillColor = theme.keyBgColor
+        pillEdgeColor = theme.keyEdgeColor
     }
 
     /** Takes the taps between the chips. Not by being clickable, which would make it a stop for TalkBack. */
@@ -112,6 +114,7 @@ internal class InlineSuggestionStrip(context: Context, onClose: () -> Unit) : Li
     private fun pill() = InsetDrawable(
         GradientDrawable().apply {
             setColor(pillColor)
+            if (pillEdgeColor != 0) setStroke(density.toInt().coerceAtLeast(1), pillEdgeColor)
             cornerRadius = heightPx.toFloat()
         },
         0, (PILL_INSET_DP * density).toInt(), 0, (PILL_INSET_DP * density).toInt(),

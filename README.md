@@ -5,6 +5,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
 ## Highlights
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
 - **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, categorized Emoji picker with live keyword search, automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
+- **Close-Up Settings:** Every settings screen is a close-up of your own keys. Seven themes plus Match system, and gestures that play on the keys.
 - **Inline Autofill:** Logins, passkeys, and addresses from any password manager that supports Android's inline suggestions, above the keys (Android 11+).
 - **Fleksy-Class Gestures & Hardened Incognito:**
   - **Swipe Left:** Delete previous word (hold to repeat; Swipe Up restores up to 10 deleted words).
@@ -19,7 +20,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - Position- & velocity-aware spatial + cognitive/phonetic A* trie decoder (fat-finger misses, insertions, deletions, transpositions, contractions, missed-space splitting, and accidental-space merging).
   - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`).
   - Zero-parse `mmap` binary assets: `FLX2` lexicon (`1.40 MB`, 46.7k words) + `FLN3` bigram/trigram model (`1.04 MB`), plus an optional pure-Rust **GGUF Llama Q8_0/Q4_0** neural reranker with precomputed RoPE LUT, F16 KV cache, ARMv8 `sdot`, and 2-thread MLP worker (`< 1 ms/token`).
-  - Portable local brain backup (`brain.flb`), Brain Inspector, Guided Calibration, and Debug X-Ray Gaussian overlay.
+  - Portable local backup (`brain.flb`) of learned words, shortcuts and touch calibration, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install
 Requires JDK 21, Android SDK/NDK, Rust (`cargo-ndk` + `aarch64-linux-android` & `x86_64-linux-android` targets), and Gradle.

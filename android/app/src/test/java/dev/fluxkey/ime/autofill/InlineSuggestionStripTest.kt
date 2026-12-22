@@ -3,6 +3,8 @@ package dev.fluxkey.ime.autofill
 import android.app.Activity
 import android.graphics.Insets
 import android.graphics.Rect
+import android.graphics.drawable.InsetDrawable
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
@@ -31,6 +33,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.shadows.ShadowLooper
 import java.util.concurrent.TimeUnit
+import org.robolectric.util.ReflectionHelpers
 
 private const val LANDSCAPE = "w891dp-h411dp-land-notnight-420dpi"
 
@@ -232,6 +235,19 @@ class InlineSuggestionStripTest {
         val pinned = chipViews(pinnedRow).single()
         assertEquals(box(pinned), painted(pinned))
         assertEquals(host.width - dp(6), box(pinned).right)
+    }
+
+    @Test fun `on black keys a chip is outlined like a key`() {
+        fun outline(theme: Int): Int {
+            start { themeId = theme }
+            autofill.createRequest(Bundle())
+            show(RemoteChip(300))
+            val pill = (chipViews(host).single().background as InsetDrawable).drawable
+            val state = ReflectionHelpers.getField<Any>(pill, "mGradientState")
+            return ReflectionHelpers.getField(state, "mStrokeWidth")
+        }
+        assertTrue(outline(theme = 1) >= 1)
+        assertTrue(outline(theme = 0) < 1)
     }
 
     @Test fun `a new set starts with its first suggestion, a late one keeps the place`() {
