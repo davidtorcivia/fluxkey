@@ -139,7 +139,21 @@ class SettingsTest {
 
     // ---- Preferences ----
 
+    private fun putModel() = File(app.filesDir, "semantic_lm.gguf").apply {
+        writeText("model")
+        prefs.ggufModelPath = path
+    }
+
+    @Test fun `the next word is a setting only with a model`() {
+        start("Typing")
+        assertNull(a.find("Suggest the next word"))
+        putModel()
+        a.refresh()
+        assertNotNull(a.find("Suggest the next word"))
+    }
+
     @Test fun `each typing switch changes its own setting`() {
+        putModel()
         start("Typing")
         val switches = mapOf<String, () -> Boolean>(
             "Show corrections above the keys" to { prefs.showGhostHud },
@@ -163,6 +177,7 @@ class SettingsTest {
 
     @Test fun `what shares the strip above the keys is off with it`() {
         prefs.showGhostHud = false
+        putModel()
         start("Typing")
         assertFalse(a.find("Suggest the next word")!!.isEnabled)
         assertFalse(a.find("Offer to paste what you copied")!!.isEnabled)
@@ -297,8 +312,7 @@ class SettingsTest {
     }
 
     @Test fun `an installed model can be removed`() {
-        val file = File(app.filesDir, "semantic_lm.gguf").apply { writeText("model") }
-        prefs.ggufModelPath = file.path
+        val file = putModel()
         start("Language model")
         assertNull(a.find("Download, 38 MB"))
         a.tap("Remove")
@@ -308,8 +322,7 @@ class SettingsTest {
     }
 
     @Test fun `the speed of the model is shown once it is known`() {
-        val file = File(app.filesDir, "semantic_lm.gguf").apply { writeText("model") }
-        prefs.ggufModelPath = file.path
+        putModel()
         start("Language model")
         assertNull(a.find("Speed"))
         for ((ms, text) in listOf(6.4f to "6 ms per tap", 0.2f to "1 ms per tap", 41.7f to "42 ms per tap")) {

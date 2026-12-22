@@ -59,7 +59,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             val state = ModelDownloader.state
             val file = host.modelFile()
             val busy = state.active || FileWork.importing
-            about.text = "Improves corrections and next word suggestions. " +
+            about.text = "Improves corrections and suggests the next word. " +
                 if (file == null) "Runs on this phone." else "Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
             button.visibility = visible(state.active || file == null)
             download.visibility = visible(!state.active)

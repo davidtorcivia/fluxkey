@@ -1647,6 +1647,20 @@ class FluxKeyImeServiceTest {
         assertFalse(old.isOpen)
     }
 
+    @Test fun `how fast the model was is known after typing`() {
+        installModel()
+        open()
+        assertTrue(isModelLoaded())
+        assertEquals(0f, FluxPrefs(app).modelTapMs, 0f)
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+        do {
+            type("the ")
+            Thread.sleep(30)
+        } while (engine.stats().modelTapMs == 0f && System.nanoTime() < end)
+        ime.onFinishInputView(true); settle()
+        assertTrue(FluxPrefs(app).modelTapMs > 0f)
+    }
+
     /** Puts what the model would answer in its place, as the tiny one is never sure of anything. */
     private fun suggest(word: String) {
         FluxKeyImeService::class.java.getDeclaredMethod("offerNextWord").apply { isAccessible = true }.invoke(ime)
@@ -1703,5 +1717,9 @@ class FluxKeyImeServiceTest {
         prefs.nextWordGhost = true
         type("there ")
         assertEquals(true, wanted())
+        // The strip it would be shown in.
+        prefs.showGhostHud = false
+        type("you ")
+        assertEquals(false, wanted())
     }
 }

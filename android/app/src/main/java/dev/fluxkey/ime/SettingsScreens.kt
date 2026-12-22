@@ -394,11 +394,16 @@ private class TypingPage(host: SettingsActivity) : Page(host, "Typing") {
             kit.sync()
             host.preview.refresh()
         })
-        aboveKeys += kit.switch("Suggest the next word", read = { prefs.nextWordGhost }) { prefs.nextWordGhost = it }
+        val nextWord = kit.switch("Suggest the next word", read = { prefs.nextWordGhost }) { prefs.nextWordGhost = it }
+        aboveKeys += nextWord
         aboveKeys += kit.switch("Offer to paste what you copied", read = { prefs.clipboardGhost }) { prefs.clipboardGhost = it }
         aboveKeys.forEach(::add)
         // The keyboard shows both in the same strip as the corrections, so without it they do nothing.
-        kit.synced { aboveKeys.forEach { it.isEnabled = prefs.showGhostHud } }
+        kit.synced {
+            aboveKeys.forEach { it.isEnabled = prefs.showGhostHud }
+            // Only the language model knows next words.
+            nextWord.visibility = visible(host.modelFile() != null)
+        }
         add(kit.switch("Period after two spaces", read = { prefs.doubleSpacePeriod }) { prefs.doubleSpacePeriod = it })
         add(kit.switch("Swipe up for numbers", read = { prefs.quickFlickNumbers }) { prefs.quickFlickNumbers = it })
         add(kit.switch("Vibration", read = { prefs.hapticsEnabled }) { prefs.hapticsEnabled = it })
