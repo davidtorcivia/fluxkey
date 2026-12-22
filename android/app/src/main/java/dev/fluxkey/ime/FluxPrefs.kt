@@ -48,7 +48,7 @@ object FluxThemes {
             accentColor = 0xFFFFFFFF.toInt(),
             hudBgColor = 0xF2141414.toInt(),
             trailColor = 0x80FFFFFF.toInt(),
-            keyEdgeColor = 0xFF3A3A3A.toInt(),
+            keyEdgeColor = 0xFF2D2D2D.toInt(),
         ),
         KeyboardTheme(
             name = "Arctic Slate",
