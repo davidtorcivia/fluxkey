@@ -18,10 +18,11 @@
 //! What a call costs is mostly the number of *passes* over the weights and the number of tokens
 //! (*steps*) in them. A tap, the end of the taps and all candidate words fit one pass, so to score
 //! words after a tap, record the tap with `record_taps` and let `score_detailed` run everything
-//! together; `prepare` puts the first round of `score_next` into the same pass. `push_tap` followed by `score_detailed` gives the same scores in two passes. While more
-//! taps are to come, `ScoreOptions::max_rounds: 1` saves the second round about half of the calls need
-//! for other-case variants. After the word, `set_context` runs all that can be known before the next
-//! tap; with next-word suggestions, `record_context` and `predict_next` do so in one pass as well.
+//! together; `prepare` puts `score_next` into the same pass. `push_tap` followed by `score_detailed`
+//! gives the same scores in two passes. While more taps are to come, `ScoreOptions::max_rounds: 1`
+//! saves the second round about half of the calls need for other-case variants. After the word,
+//! `set_context` runs all that can be known before the next tap; with next-word suggestions,
+//! `record_context` and `predict_next` do so in one pass as well.
 //!
 //! Everything that runs the network takes a `stop` closure polled several times per pass and returns
 //! `Halt::Stopped` once it fires. Partial results are never returned; finished passes are kept, so
@@ -489,8 +490,8 @@ impl TapDecoder {
         self.lm.finish_nodes(&open, None, stop)
     }
 
-    /// Run what the first round of `score_next(next)` and of `score_detailed(words)` needs, in one pass
-    /// for both if it fits. Asking for those scores afterwards is then almost free.
+    /// Run what `score_next(next)` and `score_detailed(words)` need with the same options, each round in one
+    /// pass for both if it fits. Asking for those scores afterwards is then almost free.
     pub fn prepare(
         &mut self,
         next: &[&str],
@@ -504,15 +505,17 @@ impl TapDecoder {
             if words.is_empty() || mode == Mode::Taps && self.taps.is_empty() {
                 continue;
             }
-            let given: Vec<Vec<usize>> = words
-                .iter()
-                .map(|w| self.spell(w, mode, opts))
-                .filter(|ids| !ids.is_empty())
-                .collect();
+            let (seqs, given) = self.sequences(words, mode, opts);
+            // If a second round is wanted anyway, its other-case variants can come along right away.
+            let wanted: Vec<&[usize]> = if opts.max_rounds > 1 {
+                seqs.iter().map(|s| &s.0[..]).collect()
+            } else {
+                given.iter().map(|ids| &ids[..]).collect()
+            };
             let (chain, prefix) = self.root(mode);
             let room = self.lm.max_slots().saturating_sub(prefix + chain.len());
             let most = opts.max_steps.min(MAX_FOLLOWED);
-            let mut steps = self.missing_steps(mode, chain.len() - 1, room, given.iter().map(|ids| &ids[..]));
+            let mut steps = self.missing_steps(mode, chain.len() - 1, room, wanted.into_iter());
             steps.truncate(most);
             if self.lm.tree_len(mode as usize) + chain.len() + steps.len() > TREE_SLOTS {
                 // Rare. `score_in` clears the tree and starts over.
@@ -521,7 +524,28 @@ impl TapDecoder {
             self.graft(mode, &steps, &mut add);
         }
         self.lm.extend(&self.want, &add, stop)?;
-        self.finish_nodes(&[Mode::Next, Mode::Taps], stop)
+        self.finish_nodes(&[Mode::Next, Mode::Taps], stop)?;
+        for _ in 1..opts.max_rounds {
+            let mut add = Vec::new();
+            for (mode, words) in [(Mode::Next, next), (Mode::Taps, words)] {
+                // Without a tree this mode was left out above.
+                if words.is_empty() || self.lm.tree_len(mode as usize) == 0 {
+                    continue;
+                }
+                let (seqs, _) = self.sequences(words, mode, opts);
+                let mut steps = self.follow(mode, &seqs, words.len(), opts).1;
+                steps.truncate(opts.max_steps.min(MAX_FOLLOWED));
+                if self.lm.tree_len(mode as usize) + steps.len() <= TREE_SLOTS {
+                    self.graft(mode, &steps, &mut add);
+                }
+            }
+            if add.is_empty() {
+                break;
+            }
+            self.lm.extend(&self.want, &add, stop)?;
+            self.finish_nodes(&[Mode::Next, Mode::Taps], stop)?;
+        }
+        Ok(())
     }
 
     /// The tokens of `word`; none if the protocol cannot produce it.
@@ -567,15 +591,11 @@ impl TapDecoder {
         self.score_in(Mode::Next, words, opts, stop)
     }
 
-    fn score_in(
-        &mut self,
-        mode: Mode,
-        words: &[&str],
-        opts: &ScoreOptions,
-        stop: Stop,
-    ) -> Result<Vec<WordScore>, Halt> {
+    /// The tokens of all words and of their other-case variants, each with the index of its word, sorted so
+    /// that every trie node is a contiguous range. And those of the words as given.
+    #[allow(clippy::type_complexity)]
+    fn sequences(&self, words: &[&str], mode: Mode, opts: &ScoreOptions) -> (Vec<(Vec<usize>, usize)>, Vec<Vec<usize>>) {
         let mut seqs: Vec<(Vec<usize>, usize)> = Vec::with_capacity(words.len() * 2);
-        // The words as given, without other-case variants.
         let mut given: Vec<Vec<usize>> = Vec::with_capacity(words.len());
         for (i, word) in words.iter().enumerate() {
             let other = opts
@@ -593,16 +613,50 @@ impl TapDecoder {
                 seqs.push((ids, i));
             }
         }
+        seqs.sort();
+        seqs.dedup();
+        (seqs, given)
+    }
 
+    /// Score as far as the tree of `mode` goes, and name the steps that are missing.
+    fn follow<'a>(
+        &mut self,
+        mode: Mode,
+        seqs: &'a [(Vec<usize>, usize)],
+        words: usize,
+        opts: &ScoreOptions,
+    ) -> (ScoreRun<'a>, Vec<(usize, usize)>) {
+        let (chain, prefix) = self.root(mode);
+        let root = chain.len() - 1;
+        let room = self.lm.max_slots().saturating_sub(prefix + chain.len());
+        let mut run = ScoreRun {
+            seqs,
+            mode,
+            margin: opts.prune_margin,
+            steps_left: opts.max_steps.min(MAX_FOLLOWED),
+            best: f32::NEG_INFINITY,
+            done: vec![f32::NEG_INFINITY; words],
+            bound: vec![f32::NEG_INFINITY; words],
+            missing: Vec::new(),
+        };
+        self.score_range(&mut run, 0..seqs.len(), 0, root, 0.0, PLACE_ROOT);
+        let missing = run.missing.iter().flat_map(|r| &seqs[r.clone()]);
+        let steps = self.missing_steps(mode, root, room, missing.map(|s| &s.0[..]));
+        (run, steps)
+    }
+
+    fn score_in(
+        &mut self,
+        mode: Mode,
+        words: &[&str],
+        opts: &ScoreOptions,
+        stop: Stop,
+    ) -> Result<Vec<WordScore>, Halt> {
+        let (seqs, given) = self.sequences(words, mode, opts);
         let tree = mode as usize;
         let (chain, prefix) = self.root(mode);
         let root = chain.len() - 1;
         let room = self.lm.max_slots().saturating_sub(prefix + chain.len());
-        // Sorted, every trie node is a contiguous range.
-        seqs.sort();
-        seqs.dedup();
-        let seqs = &seqs[..];
-
         // All words as given go into the first pass. Other-case variants are left out: on recorded
         // typing they cost 4 to 5 extra steps for every second pass they saved. The result does not
         // depend on such guesses, nor on earlier questions: `score_range` looks only at the nodes it
@@ -626,19 +680,8 @@ impl TapDecoder {
             self.run(mode, &ahead, stop)?;
             self.finish_nodes(&[mode], stop)?;
             rounds += 1;
-            let mut run = ScoreRun {
-                seqs,
-                mode,
-                margin: opts.prune_margin,
-                steps_left: max_steps,
-                best: f32::NEG_INFINITY,
-                done: vec![f32::NEG_INFINITY; words.len()],
-                bound: vec![f32::NEG_INFINITY; words.len()],
-                missing: Vec::new(),
-            };
-            self.score_range(&mut run, 0..seqs.len(), 0, root, 0.0, PLACE_ROOT);
-            let missing = run.missing.iter().flat_map(|r| &seqs[r.clone()]);
-            ahead = self.missing_steps(mode, root, room, missing.map(|s| &s.0[..]));
+            let (run, steps) = self.follow(mode, &seqs, words.len(), opts);
+            ahead = steps;
             if ahead.is_empty() || rounds >= opts.max_rounds {
                 break run;
             }

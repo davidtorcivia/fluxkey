@@ -66,7 +66,9 @@ const NEXT_WORD_LP: f32 = -1.0;
 pub struct Ask {
     /// How many of the engine's candidates.
     pub words: usize,
-    /// Also score them against the taps, not only against the text before the word.
+    /// Also score them against the taps, not only against the text before the word. Without this, and
+    /// without `proposals`, the network does not read the taps, and a tap that brings no new candidate
+    /// costs nothing.
     pub taps: bool,
     /// How many words of its own the model should name. Costs one to three more passes per tap.
     pub proposals: usize,
@@ -100,7 +102,8 @@ pub struct Job {
     pub words: Vec<String>,
 }
 
-/// What the model says about one word. `None` if it was not asked in time.
+/// What the model says about one word. `None` if it was not asked in time or cannot produce the word. Always
+/// finite.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ModelScore {
     /// `ln P(word | text before it)`.
@@ -121,7 +124,8 @@ pub struct ModelScores {
 impl ModelScores {
     /// `word` is spelled as in `Job::words`.
     pub fn get(&self, word: &str) -> ModelScore {
-        ModelScore { next: self.next.get(word).copied(), taps: self.taps.get(word).copied() }
+        let of = |scores: &HashMap<String, WordScore>| scores.get(word).copied().filter(|s| s.logp.is_finite());
+        ModelScore { next: of(&self.next), taps: of(&self.taps) }
     }
 }
 
@@ -129,8 +133,9 @@ impl ModelScores {
 struct Results {
     epoch: u64,
     context: u64,
-    /// `next` holds for all words after the same text, the rest only for `epoch`.
+    /// `next` holds for all words after the same text with the same `capitals`, the rest only for `epoch`.
     scores: ModelScores,
+    capitals: Capitals,
     /// Set while the first scores of `epoch` are being computed.
     since: Option<Instant>,
     /// All rounds for `epoch` are done.
@@ -240,9 +245,15 @@ impl Shared {
     }
 
     pub fn set_next_word_wanted(&self, wanted: bool) {
-        if self.next_word_wanted.swap(wanted, Ordering::AcqRel) != wanted && wanted {
+        if self.next_word_wanted.swap(wanted, Ordering::AcqRel) == wanted {
+            return;
+        }
+        if wanted {
             self.post();
             self.wake();
+        } else {
+            // For whoever waits for one.
+            self.update(|_| {});
         }
     }
 
@@ -267,8 +278,8 @@ impl Shared {
         }
     }
 
-    /// The scores for the word being committed.
-    fn take_scores(&self) -> Option<ModelScores> {
+    /// The scores for the word being committed, which has these `capitals`.
+    fn take_scores(&self, capitals: Capitals) -> Option<ModelScores> {
         if !self.is_loaded() {
             return None;
         }
@@ -290,6 +301,9 @@ impl Shared {
         if results.epoch != epoch {
             scores.taps.clear();
             scores.proposals.clear();
+            if results.capitals != capitals {
+                scores.next.clear();
+            }
         }
         Some(scores)
     }
@@ -367,14 +381,13 @@ struct Runner {
 }
 
 impl Runner {
-    /// Do `job` and publish the scores as they come. Returns how long the first ones took, if any were
-    /// wanted. With `rounds` 1 it stops after them.
+    /// Do `job` and publish the scores as they come. Returns how long the first ones took, if they needed the
+    /// network. With `rounds` 1 it stops after them.
     fn work(&mut self, job: &Job, rounds: usize, shared: &Shared, stop: Stop) -> (Option<Duration>, Result<(), Halt>) {
         let Some(d) = self.decoder.as_mut() else { return (None, Ok(())) };
         let asked = !job.words.is_empty() && !job.mixes.is_empty();
         let start = Instant::now();
-        let mut unscored: Vec<&str> = Vec::new();
-        let mut inexact: Vec<&str> = Vec::new();
+        let mut known = true;
         shared.update(|r| {
             if r.context != job.context {
                 *r = Results { context: job.context, ..Results::default() };
@@ -384,43 +397,45 @@ impl Runner {
             r.finished = false;
             r.scores.taps.clear();
             r.scores.proposals.clear();
+            if asked && r.capitals != job.capitals {
+                r.scores.next.clear();
+                r.capitals = job.capitals;
+            }
             if !job.mixes.is_empty() || job.window.is_empty() {
                 // Too late to suggest anything, or nothing to go by.
                 r.next_word.get_or_insert(None);
             }
-            for word in &job.words {
-                match r.scores.next.get(word) {
-                    None => unscored.push(word),
-                    Some(s) if !s.exact => inexact.push(word),
-                    Some(_) => {}
-                }
-            }
+            known = job.words.iter().all(|w| r.scores.next.get(w).is_some_and(|s| s.exact));
         });
         if self.last.replace(start).is_some_and(|last| start - last > COLD_AFTER) {
             // Read the weights now rather than after the first tap.
             d.model_mut().truncate_slots(0);
         }
         d.record_window(job.window.clone());
-        d.record_taps(&job.mixes);
+        let reads_taps = self.ask.taps || self.ask.proposals > 0;
+        d.record_taps(if reads_taps { &job.mixes } else { &[] });
         d.set_capitals(job.capitals);
         if !asked {
             return (None, Self::prepare_next_word(d, job, shared, stop));
         }
 
         let words: Vec<&str> = job.words.iter().map(String::as_str).collect();
+        // All of them, even if only one is new: how far a word is followed depends on the best one. What was
+        // computed before costs nothing.
+        let next = if known { &[] } else { &words[..] };
         let against_taps = if self.ask.taps { &words[..] } else { &[] };
-        let first = (|| {
-            d.prepare(&unscored, against_taps, &FIRST_ROUND, stop)?;
-            Self::score(d, job, &unscored, against_taps, &FIRST_ROUND, shared, stop)
-        })();
-        let took = start.elapsed();
+        let passes = d.model().pass_count();
+        // With the taps a pass is long, so there is something to show after the first round.
+        let at_once = rounds > 1 && against_taps.is_empty();
+        let opts = if at_once { &ALL_ROUNDS } else { &FIRST_ROUND };
+        let first = Self::score(d, job, next, against_taps, opts, shared, stop);
+        let took = (d.model().pass_count() > passes).then(|| start.elapsed());
         if first.is_err() || rounds <= 1 {
-            return (Some(took), first);
+            return (took, first);
         }
-        unscored.extend(inexact);
-        let rest = Self::score(d, job, &unscored, against_taps, &ALL_ROUNDS, shared, stop);
+        let rest = if at_once { first } else { Self::score(d, job, next, against_taps, &ALL_ROUNDS, shared, stop) };
         let own = rest.and_then(|()| Self::propose(d, job, self.ask.proposals, shared, stop));
-        (Some(took), own)
+        (took, own)
     }
 
     fn score(
@@ -432,6 +447,7 @@ impl Runner {
         shared: &Shared,
         stop: Stop,
     ) -> Result<(), Halt> {
+        d.prepare(next, against_taps, opts, stop)?;
         let next_scores = if next.is_empty() { Vec::new() } else { d.score_next(next, opts, stop)? };
         let tap_scores =
             if against_taps.is_empty() { Vec::new() } else { d.score_detailed(against_taps, opts, stop)? };
@@ -705,8 +721,8 @@ impl ModelLink {
     }
 
     /// What is known about the candidates of the word being committed. `None` without a model.
-    pub(crate) fn take_scores(&self) -> Option<ModelScores> {
-        self.shared.take_scores()
+    pub(crate) fn take_scores(&self, capitals: Capitals) -> Option<ModelScores> {
+        self.shared.take_scores(capitals)
     }
 }
 

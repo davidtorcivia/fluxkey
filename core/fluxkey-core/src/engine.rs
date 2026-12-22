@@ -257,7 +257,16 @@ impl FluxKeyEngine {
             self.current_app,
             most,
         );
-        self.model.job(self.tap_mixes(), self.typed_capitals(), words)
+        self.model.job(self.tap_mixes(), self.model_capitals(), words)
+    }
+
+    /// The candidates are in lower case and get their capitals later. Asked for capitals only, the model
+    /// would rule all of them out.
+    fn model_capitals(&self) -> Capitals {
+        match self.typed_capitals() {
+            Capitals::All => Capitals::Any,
+            capitals => capitals,
+        }
     }
 
     /// Load a brain file. On `Err` the live brain and spatial model are unchanged.
@@ -851,7 +860,8 @@ impl FluxKeyEngine {
         if self.model.in_place().is_some_and(|m| m.when == When::AtCommit) {
             self.work_in_place();
         }
-        let scores = if self.decoder.is_empty() || !self.is_shown() { None } else { self.model.take_scores() };
+        let asked = !self.decoder.is_empty() && self.is_shown();
+        let scores = if asked { self.model.take_scores(self.model_capitals()) } else { None };
         let action = self.decoder.commit_word(
             &self.spatial,
             &self.lexicon,

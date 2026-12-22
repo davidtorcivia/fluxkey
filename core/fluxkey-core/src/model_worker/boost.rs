@@ -1,18 +1,66 @@
-//! Asks Android to treat the worker like a thread that draws. Without this, short bursts of work look like
+//! Asks the system to treat the worker like a thread that draws. Without this, short bursts of work look like
 //! little load and tend to run on a slow core at a low clock.
 
+use std::time::Duration;
+
 #[cfg(target_os = "android")]
-pub use android::Boost;
+use android::Session;
+
+/// Only Android has more to offer.
+#[cfg(not(target_os = "android"))]
+struct Session;
 
 #[cfg(not(target_os = "android"))]
-pub struct Boost;
+impl Session {
+    fn open() -> Option<Self> {
+        None
+    }
+    fn report(&self, _: Duration) {}
+}
 
-#[cfg(not(target_os = "android"))]
+/// For the thread that creates it.
+pub struct Boost(Option<Session>);
+
 impl Boost {
     pub fn new() -> Self {
-        Self
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        schedule();
+        Self(Session::open())
     }
-    pub fn worked(&self, _: std::time::Duration) {}
+
+    pub fn worked(&self, time: Duration) {
+        if let Some(session) = &self.0 {
+            session.report(time);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn schedule() {
+    use std::ffi::c_int;
+
+    /// `Process.THREAD_PRIORITY_DISPLAY`.
+    const NICE: c_int = -4;
+    const PRIO_PROCESS: c_int = 0;
+    /// Like the normal policy, but the thread does not push another one off its core when it is woken. With
+    /// all cores busy that other thread is often the one that woke it, in the middle of a tap.
+    const SCHED_BATCH: c_int = 3;
+
+    #[repr(C)]
+    struct SchedParam {
+        priority: c_int,
+    }
+
+    extern "C" {
+        fn setpriority(which: c_int, who: u32, priority: c_int) -> c_int;
+        fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int;
+    }
+
+    // SAFETY: plain system calls, and 0 is the calling thread. If one is refused, that is only less good.
+    unsafe {
+        sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 });
+        setpriority(PRIO_PROCESS, 0, NICE);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -20,16 +68,12 @@ mod android {
     use std::ffi::{c_char, c_int, c_void};
     use std::time::Duration;
 
-    /// `Process.THREAD_PRIORITY_DISPLAY`.
-    const NICE: c_int = -4;
     /// How long a burst of work should take: more than one that is reported makes the system speed up.
     const TARGET: Duration = Duration::from_millis(20);
 
-    const PRIO_PROCESS: c_int = 0;
     const RTLD_NOW: c_int = 2;
 
     extern "C" {
-        fn setpriority(which: c_int, who: u32, priority: c_int) -> c_int;
         fn gettid() -> i32;
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -41,34 +85,20 @@ mod android {
     type Report = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
     type Close = unsafe extern "C" fn(*mut c_void);
 
-    struct Session {
+    pub struct Session {
         session: *mut c_void,
         report: Report,
         close: Close,
     }
 
-    /// For the thread that creates it.
-    pub struct Boost(Option<Session>);
-
-    impl Boost {
-        pub fn new() -> Self {
-            // SAFETY: plain system calls. On Linux, `who` 0 is the calling thread. If it is refused, the
-            // thread is only slower.
-            unsafe { setpriority(PRIO_PROCESS, 0, NICE) };
-            Self(Session::open())
-        }
-
-        pub fn worked(&self, time: Duration) {
-            if let Some(s) = &self.0 {
-                let nanos = i64::try_from(time.as_nanos()).unwrap_or(i64::MAX).max(1);
-                // SAFETY: the session is open until `drop`.
-                unsafe { (s.report)(s.session, nanos) };
-            }
-        }
-    }
-
     impl Session {
-        fn open() -> Option<Self> {
+        pub fn report(&self, time: Duration) {
+            let nanos = i64::try_from(time.as_nanos()).unwrap_or(i64::MAX).max(1);
+            // SAFETY: the session is open until `drop`.
+            unsafe { (self.report)(self.session, nanos) };
+        }
+
+        pub fn open() -> Option<Self> {
             // SAFETY: the types above are those of the header, and each pointer is checked for null. The
             // library is never closed, so the functions stay valid.
             unsafe {

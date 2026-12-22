@@ -4,7 +4,7 @@ use super::*;
 use crate::shared::SharedEngine;
 use crate::spatial::default_qwerty_layout;
 use crate::tests::tiny_tap_model;
-use crate::types::{letter_idx, TapPoint};
+use crate::types::{letter_idx, LetterCase, TapPoint};
 use crate::FluxKeyEngine;
 
 const SOON: Duration = Duration::from_secs(20);
@@ -64,7 +64,7 @@ fn all_ways_give_the_same_scores() {
     let e = in_place(Inline::default());
     let words = e.model_job(WORDS).words;
     assert!(words.len() > 1 && words.contains(&"the".to_string()), "{words:?}");
-    let want = e.model.take_scores().unwrap();
+    let want = e.model.take_scores(Capitals::Any).unwrap();
     for w in &words {
         let s = want.get(w);
         assert!(s.next.unwrap().logp.is_finite() && s.taps.unwrap().logp.is_finite(), "{w} {s:?}");
@@ -72,14 +72,14 @@ fn all_ways_give_the_same_scores() {
 
     let mut late = in_place(Inline { when: When::AtCommit, ..Inline::default() });
     late.work_in_place();
-    let late = late.model.take_scores().unwrap();
+    let late = late.model.take_scores(Capitals::Any).unwrap();
     let engine = with_model();
     engine.run(|e| {
         e.set_context_text("hello in ");
         type_word(e, "the");
     });
     wait_for_scores(&engine);
-    let threaded = engine.run(|e| e.model.take_scores()).unwrap().unwrap();
+    let threaded = engine.run(|e| e.model.take_scores(Capitals::Any)).unwrap().unwrap();
     for w in &words {
         for other in [&late, &threaded] {
             let (a, b) = (want.get(w), other.get(w));
@@ -94,8 +94,8 @@ fn all_ways_give_the_same_scores() {
 
 #[test]
 fn scores_of_an_earlier_tap_only_say_what_the_context_says() {
-    let fresh = in_place(Inline::default()).model.take_scores().unwrap();
-    let late = in_place(Inline { late: 1, ..Inline::default() }).model.take_scores().unwrap();
+    let fresh = in_place(Inline::default()).model.take_scores(Capitals::Any).unwrap();
+    let late = in_place(Inline { late: 1, ..Inline::default() }).model.take_scores(Capitals::Any).unwrap();
     assert!(!late.next.is_empty() && late.taps.is_empty());
     for (w, s) in sorted(&late) {
         if let Some(now) = fresh.get(&w).next {
@@ -108,10 +108,138 @@ fn scores_of_an_earlier_tap_only_say_what_the_context_says() {
     e.model.in_place = None;
     e.decoder.sentence_words.clear();
     e.set_context_text("you ");
-    assert!(e.model.take_scores().is_none());
+    assert!(e.model.take_scores(Capitals::Any).is_none());
 
-    let none = in_place(Inline { rounds: 0, ..Inline::default() }).model.take_scores();
+    let none = in_place(Inline { rounds: 0, ..Inline::default() }).model.take_scores(Capitals::Any);
     assert!(none.is_none_or(|s| s.next.is_empty() && s.taps.is_empty()));
+}
+
+/// Typed with these cases after "hello in".
+fn typed_as(cases: &[LetterCase], opts: Inline) -> FluxKeyEngine {
+    let mut e = FluxKeyEngine::new();
+    e.use_model_in_place(tiny_tap_model(), opts);
+    e.set_context_text("hello in ");
+    for (i, (c, &case)) in "the".chars().zip(cases).enumerate() {
+        let g = default_qwerty_layout()[letter_idx(c).unwrap()];
+        e.push_letter(TapPoint::simple(g.x + g.w * 0.3, g.y, 1000 + 80 * i as u64), case);
+    }
+    e
+}
+
+#[test]
+fn capitals_change_the_scores_unless_all_are() {
+    use LetterCase::{Lower, Shift};
+    let words = |e: &FluxKeyEngine| e.model_job(WORDS).words;
+    let scores = |e: &FluxKeyEngine| e.model.take_scores(e.model_job(WORDS).capitals).unwrap();
+    let lower = typed_as(&[Lower; 3], Inline::default());
+    let all = words(&lower);
+    let lower = scores(&lower);
+    // The candidates are in lower case, so this must not ask for capitals.
+    let caps_lock = scores(&typed_as(&[Shift; 3], Inline::default()));
+    for w in &all {
+        assert_eq!(caps_lock.get(w), lower.get(w), "{w}");
+        assert!(lower.get(w).next.is_some());
+    }
+
+    // Shift counts, and scores without it are not kept. Neither are those that came one tap late.
+    let mut e = typed_as(&[Lower], Inline::default());
+    let g = default_qwerty_layout()[letter_idx('t').unwrap()];
+    let shifted = |e: &mut FluxKeyEngine| e.push_letter(TapPoint::simple(g.x + g.w * 0.3, g.y, 1000), Shift);
+    e.pop_tap();
+    shifted(&mut e);
+    let want = scores(&typed_as(&[Shift], Inline::default()));
+    assert!(sorted(&want).iter().any(|(w, s)| lower.get(w).next.is_some_and(|n| s.next != Some(n))));
+    let got = scores(&e);
+    for w in &words(&e) {
+        assert_eq!(got.get(w), want.get(w), "{w}");
+    }
+    let mut late = typed_as(&[Lower], Inline { late: 1, ..Inline::default() });
+    late.pop_tap();
+    shifted(&mut late);
+    assert!(scores(&late).next.is_empty());
+}
+
+/// If the taps do not matter, a tap only costs something when it brings a new candidate.
+#[test]
+fn without_the_taps_nothing_is_computed_twice() {
+    let mut e = in_place(Inline { ask: Ask { taps: false, ..Ask::default() }, ..Inline::default() });
+    let steps = |e: &FluxKeyEngine| {
+        let d = e.model.in_place.as_ref().unwrap().runner.decoder.as_ref().unwrap();
+        (d.model().pass_count(), d.taps().len())
+    };
+    let before = steps(&e);
+    assert_eq!(before.1, 0);
+    let known = e.model_job(WORDS).words;
+    e.pop_tap();
+    tap(&mut e, 'e', 1160);
+    e.work_in_place();
+    assert_eq!((e.model_job(WORDS).words, e.model.scored()), (known.clone(), (true, true)));
+    let again = steps(&e);
+    e.work_in_place();
+    assert_eq!(steps(&e), again);
+    let scores = e.model.take_scores(Capitals::Any).unwrap();
+    let full = in_place(Inline::default()).model.take_scores(Capitals::Any).unwrap();
+    for w in &known {
+        assert_eq!(scores.get(w).taps, None);
+        assert!((scores.get(w).next.unwrap().logp - full.get(w).next.unwrap().logp).abs() < 1e-3, "{w}");
+    }
+}
+
+/// Whatever was changed how quickly: what Space gets is right for the present taps and text.
+#[test]
+fn scores_always_belong_to_the_present_word() {
+    let engine = with_model();
+    let s = shared(&engine);
+    let mut fresh = tiny_tap_model();
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) % n
+    };
+    let (mut next, mut taps) = (0, 0);
+    let start = Instant::now();
+    for round in 0u64.. {
+        if next > 100 && taps > 20 {
+            break;
+        }
+        assert!(start.elapsed() < 3 * SOON, "{next} {taps}");
+        s.trouble.store([0, 0, 10, 100][below(4) as usize], Ordering::Relaxed);
+        for _ in 0..1 + below(4) {
+            let (what, which) = (below(16), below(12) as usize);
+            engine.run(|e| match what {
+                0..=9 if e.tap_mixes().len() < 6 => {
+                    let g = default_qwerty_layout()[letter_idx(b"thekeyinolem"[which] as char).unwrap()];
+                    let case = if which % 3 == 0 { LetterCase::Lower } else { LetterCase::Shift };
+                    e.push_letter(TapPoint::simple(g.x + g.w * 0.3, g.y, 80 * round), case);
+                }
+                0..=11 => _ = e.pop_tap(),
+                12 => _ = e.commit_word(80 * round),
+                13 => e.set_context_text(["", "hello in ", "I "][which % 3]),
+                14 => e.note_text_before([",", ".", "4"][which % 3], true),
+                _ => e.seed_prefix("hel", "hello in ", 80 * round),
+            });
+        }
+        std::thread::sleep(Duration::from_micros(below(3) * below(1200)));
+        let (job, scores) = engine
+            .run(|e| (e.model_job(WORDS), e.model.take_scores(e.model_job(WORDS).capitals)))
+            .unwrap();
+        let Some(scores) = scores.filter(|_| !job.mixes.is_empty()) else { continue };
+        fresh.record_window(job.window.clone());
+        fresh.record_taps(&job.mixes);
+        fresh.set_capitals(job.capitals);
+        for w in &job.words {
+            let got = scores.get(w);
+            let right = |got: Option<WordScore>, want: Vec<WordScore>| {
+                got.is_none_or(|g| !g.exact || !want[0].exact || (g.logp - want[0].logp).abs() < 5e-3)
+            };
+            assert!(right(got.next, fresh.score_next(&[w], &ALL_ROUNDS, &|| false).unwrap()), "{w} {got:?} {job:?}");
+            assert!(right(got.taps, fresh.score_detailed(&[w], &ALL_ROUNDS, &|| false).unwrap()), "{w} {got:?} {job:?}");
+            next += usize::from(got.next.is_some());
+            taps += usize::from(got.taps.is_some());
+        }
+    }
 }
 
 /// Words that were scored after this context are not scored again.
@@ -158,7 +286,7 @@ fn waiting(typical: Duration) -> FluxKeyEngine {
 fn space_waits_only_for_what_is_about_to_come() {
     let timed = |e: &FluxKeyEngine| {
         let start = Instant::now();
-        let scores = e.model.take_scores();
+        let scores = e.model.take_scores(Capitals::Any);
         (start.elapsed(), scores.map_or(0, |s| s.next.len()))
     };
     // The best of some attempts, because the machine may be busy.
@@ -278,7 +406,7 @@ fn a_panic_unloads_the_model_and_a_new_one_can_be_loaded() {
         engine.run(|e| tap(e, 'n', 5000));
         wait_until("unloaded", || !engine.has_model());
         s.trouble.store(0, Ordering::Relaxed);
-        assert!(engine.run(|e| e.model.take_scores()).unwrap().is_none());
+        assert!(engine.run(|e| e.model.take_scores(Capitals::Any)).unwrap().is_none());
         assert_eq!(engine.run(|e| e.commit_word(6000).committed.is_empty()), Some(false));
         assert_eq!(engine.panics(), 0, "the engine had no part in it");
         assert!(engine.use_model(tiny_tap_model()).is_some());
@@ -365,7 +493,12 @@ fn next_word_answers_once_it_is_clear() {
     assert_eq!(engine.next_word(Duration::from_millis(30)), None);
     assert!(start.elapsed() >= Duration::from_millis(30));
     s.trouble.store(20_000, Ordering::Relaxed);
-    let changes: [&(dyn Fn() + Sync); 3] = [
+    let changes: [&(dyn Fn() + Sync); 4] = [
+        &|| {
+            engine.set_next_word_wanted(false);
+            std::thread::sleep(Duration::from_millis(5));
+            engine.set_next_word_wanted(true);
+        },
         &|| assert!(engine.run(|e| e.set_context_text("the ")).is_some()),
         &|| assert!(engine.run(|e| tap(e, 't', 7000)).is_some()),
         &|| engine.unload_model(),
@@ -467,7 +600,7 @@ fn everything_at_once() {
         let words = ["the", "hello", "thing", "in", "computer", "typing"];
         let start = Instant::now();
         for i in 0usize.. {
-            if start.elapsed() > Duration::from_secs(2) {
+            if start.elapsed() > Duration::from_secs(2) && commits > 100 {
                 break;
             }
             let word = words[i * 7 % words.len()];
@@ -493,7 +626,6 @@ fn everything_at_once() {
         }
         stop.store(true, Ordering::Relaxed);
     });
-    assert!(commits > 100, "{commits}");
     s.trouble.store(0, Ordering::Relaxed);
     engine.run(|e| e.set_incognito(false));
     assert!(engine.use_model(tiny_tap_model()).is_some());

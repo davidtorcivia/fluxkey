@@ -2,9 +2,10 @@
 //! another. Shows what a tap and Space cost the typing thread, how often the scores are there when Space
 //! comes, and what the predicted next words are worth.
 //!
-//!   fluxkey-bench live corpus.txt [--gguf F] [--tap-ms 150] [--limit WORDS]
+//!   fluxkey-bench live corpus.txt [--gguf F] [--tap-ms 150] [--limit WORDS] [--busy THREADS]
 //!
-//! Without `--gguf` it shows the same times for the engine alone.
+//! Without `--gguf` it shows the same times for the engine alone. `--busy` keeps cores busy with other work.
+//! If it is allowed to, the typing thread has the priority of a visible keyboard on Android.
 
 use std::time::{Duration, Instant};
 
@@ -30,13 +31,19 @@ impl Times {
         self.0.sort_by(f64::total_cmp);
         let at = |p: f64| self.0[((self.0.len() as f64 * p) as usize).min(self.0.len() - 1)];
         if !self.0.is_empty() {
-            println!("  {what:<10} p50 {:.0} us | p95 {:.0} us | p99 {:.0} us", at(0.5), at(0.95), at(0.99));
+            println!(
+                "  {what:<10} p50 {:.0} us | p95 {:.0} us | p99 {:.0} us | max {:.0} us",
+                at(0.5),
+                at(0.95),
+                at(0.99),
+                at(1.0)
+            );
         }
     }
 }
 
 pub fn main(args: &[String]) {
-    let (mut corpus, mut gguf, mut tap_ms, mut limit) = (None, None, 150.0f32, 400usize);
+    let (mut corpus, mut gguf, mut tap_ms, mut limit, mut busy) = (None, None, 150.0f32, 400usize, 0usize);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| panic!("{a} needs a value")).clone();
@@ -44,6 +51,7 @@ pub fn main(args: &[String]) {
             "--gguf" => gguf = Some(val()),
             "--tap-ms" => tap_ms = val().parse().expect("--tap-ms"),
             "--limit" => limit = val().parse().expect("--limit"),
+            "--busy" => busy = val().parse().expect("--busy"),
             _ if a.starts_with("--") => panic!("unknown option {a}"),
             _ => corpus = Some(a.clone()),
         }
@@ -58,6 +66,20 @@ pub fn main(args: &[String]) {
     if let Some(file) = &gguf {
         shared.load_model(file, false).expect("load gguf");
         shared.set_next_word_wanted(true);
+    }
+
+    for _ in 0..busy {
+        std::thread::spawn(|| loop {
+            std::hint::spin_loop();
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, priority: i32) -> i32;
+        }
+        // SAFETY: a plain system call for this thread, which may be refused.
+        unsafe { setpriority(0, 0, -10) };
     }
 
     let layout = default_qwerty_layout();

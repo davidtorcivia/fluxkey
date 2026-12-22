@@ -102,7 +102,8 @@ fn tokenizer_problems_disable_tap_decoding() {
     }
 }
 
-/// One pass gives what two separate first rounds would, whatever was there before.
+/// One pass gives what two separate first rounds would, whatever was there before. The other rounds also go
+/// together.
 #[test]
 fn prepare_runs_both_kinds_of_scores_together() {
     let first = ScoreOptions { max_rounds: 1, ..Default::default() };
@@ -131,8 +132,23 @@ fn prepare_runs_both_kinds_of_scores_together() {
             a.iter().zip(&b).all(|(a, b): (&WordScore, &WordScore)| (a.logp - b.logp).abs() < 1e-3 || a.logp == b.logp)
         };
         assert_eq!((got_next.len(), got_taps.len()), (next.len(), words.len()));
+        let passes = d.model().pass_count();
+        d.prepare(next, words, &all, GO).unwrap();
+        let together = d.model().pass_count() - passes;
+        let (steps, mut single) = (d.model().forward_count(), 0);
+        for (next, words) in [(next, &[][..]), (&[][..], words)] {
+            let mut alone = decoder(5);
+            alone.record_context(context);
+            alone.record_taps(&mixes);
+            alone.prepare(next, words, &first, GO).unwrap();
+            let passes = alone.model().pass_count();
+            alone.prepare(next, words, &all, GO).unwrap();
+            single = single.max(alone.model().pass_count() - passes);
+        }
+        assert!(together <= single + 1, "{together} {single}");
         assert!(close(d.score_next(next, &all, GO).unwrap(), fresh.score_next(next, &all, GO).unwrap()));
         assert!(close(d.score_detailed(words, &all, GO).unwrap(), fresh.score_detailed(words, &all, GO).unwrap()));
+        assert_eq!(d.model().forward_count(), steps, "nothing was left to do");
     }
 }
 
