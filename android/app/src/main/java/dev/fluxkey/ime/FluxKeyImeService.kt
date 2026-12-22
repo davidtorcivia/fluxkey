@@ -1,0 +1,1280 @@
+package dev.fluxkey.ime
+
+import android.content.res.Configuration
+import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/**
+ * FluxKey InputMethodService:
+ * - Zero-IPC continuous typing fast path + API 31+ single-IPC surrounding text snapshots
+ * - Detached neural Transformer mutex + confidence-gated reranking (0 µs UI-thread stalls)
+ * - Editor-truth Double Space Period (timerless, NBSP-aware, immune to delayed onUpdateSelection)
+ * - Exact IME insets (`onComputeInsets` + non-fullscreen) so host apps slide bottom inputs cleanly
+ * - Instant down-touch haptics + 10-word Swipe-Up undo stack + 12-slot backtracking lattice
+ */
+class FluxKeyImeService : InputMethodService(), KeyboardListener {
+
+    private lateinit var prefs: FluxPrefs
+    private lateinit var haptics: HapticsEngine
+    private lateinit var clipboardMonitor: SmartClipboardMonitor
+    private val icBridge = InputConnectionBridge()
+    private val engine = NativeEngine()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var keyboardView: KeyboardCanvasView? = null
+    private var activeRawWord = StringBuilder()
+    private var midWordRawEdit = false
+    private var assetsLoaded = false
+    @Volatile private var loadedBrainGen = -1L
+    @Volatile private var loadedGgufGen = -1L
+
+    private var internalEditDepth = 0
+    private var lastInternalEditMs = 0L
+    private var lastTrackedCursor = -1
+    private var contextEpoch = 0L
+    private val tmpLoc = IntArray(2)
+
+    // 10-word multi-word undo stack for Swipe Left / hold-delete!
+    private val deletedWordStack = ArrayDeque<String>(10)
+
+    private sealed class HudAction {
+        data object None : HudAction()
+        data object CycleCandidate : HudAction()
+        data class PasteClipboard(val text: String) : HudAction()
+        data class InsertNextWord(val word: String) : HudAction()
+    }
+    private var currentHudAction: HudAction = HudAction.None
+
+    private sealed class LastAction {
+        data object None : LastAction()
+        data class CommittedWord(
+            var currentWord: String,
+            val rawLiteral: String,
+            val wasAutocorrected: Boolean,
+            val trailing: String,
+            val retroOld: String?,
+            val retroNew: String?,
+        ) : LastAction()
+        data class Punctuation(
+            var currentPunct: String,
+            var cycleIdx: Int,
+            val isFromDoubleSpace: Boolean,
+            val priorAutocorrectedWord: CommittedWord? = null,
+        ) : LastAction()
+    }
+
+    private var lastAction: LastAction = LastAction.None
+    // Editor-truth Double Space guard: suppressed ONLY right after reverting `. ` or an external cursor move.
+    private var suppressDoubleSpaceOnce: Boolean = false
+    // True right after committing a trailing space so Tap #1 of the next word skips all read IPCs!
+    private var knownAtCleanWordBoundary: Boolean = false
+    private var hasUserSnippets: Boolean = false
+    private var currentWordStartAutoCap: Boolean = false
+    private var currentWordForceUpper: Boolean = false
+
+    companion object {
+        private const val MAX_UNDO_WORDS = 10
+        private val PUNCT_CYCLE = listOf(".", ",", "?", "!", "...", ":", ";", "-")
+    }
+
+    private inline fun <T> withInternalEdit(block: () -> T): T {
+        internalEditDepth++
+        lastInternalEditMs = SystemClock.uptimeMillis()
+        return try {
+            block()
+        } finally {
+            lastInternalEditMs = SystemClock.uptimeMillis()
+            internalEditDepth = (internalEditDepth - 1).coerceAtLeast(0)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        prefs = FluxPrefs(this)
+        haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
+        clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
+        loadEngineAssetsAsync()
+    }
+
+    override fun onDestroy() {
+        clipboardMonitor.stop()
+        val canSaveBrain = loadedBrainGen == prefs.brainImportGen
+        runCatching {
+            ioExecutor.submit {
+                engine.flushPendingObs()
+                if (canSaveBrain) saveBrainSync()
+            }
+            ioExecutor.shutdown()
+            ioExecutor.awaitTermination(1500L, TimeUnit.MILLISECONDS)
+        }
+        engine.close()
+        super.onDestroy()
+    }
+
+    override fun onCreateInputView(): View {
+        val view = KeyboardCanvasView(this, prefs, this)
+        keyboardView = view
+        return view
+    }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        val kv = keyboardView ?: return
+        if (kv.visibility == View.VISIBLE && kv.height > 0) {
+            kv.getLocationInWindow(tmpLoc)
+            outInsets.contentTopInsets = tmpLoc[1]
+            outInsets.visibleTopInsets = tmpLoc[1]
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        engine.setLandscape(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        // Live-sync Auto Dark/Light, Material You Monet palette, and foldable/tablet split layout!
+        keyboardView?.applyPrefs()
+    }
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        withInternalEdit { currentInputConnection?.finishComposingText() }
+        icBridge.onStartInput(attribute)
+        engine.flushPendingObs()
+        engine.setAppPackage(icBridge.currentPackage)
+        engine.setIncognito(icBridge.isIncognitoField)
+        engine.clearWord()
+        activeRawWord.clear()
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        lastTrackedCursor = attribute?.initialSelStart ?: -1
+
+        val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
+        engine.setContextText(ctx)
+        contextEpoch++
+
+        val wantMode = when (icBridge.fieldKind) {
+            FieldKind.NUMBER, FieldKind.PHONE -> KeyboardMode.NUMPAD
+            else -> KeyboardMode.QWERTY
+        }
+        keyboardView?.let { kv ->
+            kv.setActiveAppPackage(icBridge.currentPackage)
+            kv.setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField)
+            kv.enterLabel = icBridge.actionLabel
+            if (kv.mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
+                kv.setMode(wantMode)
+            }
+            setAutoShiftFromText(ctx)
+        }
+    }
+
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        icBridge.onStartInput(info)
+        haptics.enabled = prefs.hapticsEnabled
+
+        engine.flushPendingObs()
+        engine.setAppPackage(icBridge.currentPackage)
+        engine.setIncognito(icBridge.isIncognitoField)
+        engine.setLandscape(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        engine.setOneHandedMode(prefs.oneHandedMode)
+        syncSnippetsToEngine()
+        reloadImportedBrainOrGgufIfNeeded()
+
+        val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
+        engine.setContextText(ctx)
+        contextEpoch++
+        prewarmNeuralAsync(showNextWordChip = false)
+
+        activeRawWord.clear()
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        engine.clearWord()
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        lastTrackedCursor = info?.initialSelStart ?: -1
+
+        val wantMode = when (icBridge.fieldKind) {
+            FieldKind.NUMBER, FieldKind.PHONE -> KeyboardMode.NUMPAD
+            else -> KeyboardMode.QWERTY
+        }
+        keyboardView?.apply {
+            applyPrefs()
+            setActiveAppPackage(icBridge.currentPackage)
+            setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField)
+            enterLabel = icBridge.actionLabel
+            if (!restarting || mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
+                setMode(wantMode)
+            }
+            setAutoShiftFromText(ctx)
+            if (prefs.debugXray) updateXrayGaussians(engine.debugGaussians())
+        }
+
+        // Surface zero-clutter Smart Clipboard Ghost Chip if user copied an OTP or text in last 60s!
+        if (prefs.clipboardGhost && !icBridge.isIncognitoField) {
+            clipboardMonitor.getFreshChip()?.let { chip ->
+                currentHudAction = HudAction.PasteClipboard(chip.pasteText)
+                keyboardView?.showGhostHud(
+                    chip.displayLabel,
+                    if (chip.isOtp) "OTP" else "tap to paste",
+                    null,
+                    5000L,
+                )
+            }
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int,
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        val now = SystemClock.uptimeMillis()
+
+        val fieldClearedToStart = newSelStart == 0 && newSelEnd == 0 && oldSelStart > 0 && activeRawWord.isEmpty()
+        if (!fieldClearedToStart && (internalEditDepth > 0 || (now - lastInternalEditMs) < 240L)) {
+            lastTrackedCursor = newSelStart
+            return
+        }
+
+        val composingIntact = activeRawWord.isNotEmpty() &&
+            candidatesStart >= 0 &&
+            newSelStart == newSelEnd &&
+            newSelStart >= candidatesStart &&
+            newSelEnd <= candidatesEnd
+        if (composingIntact) {
+            lastTrackedCursor = newSelStart
+            return
+        }
+
+        val selectionRangeActive = newSelStart != newSelEnd
+        val cursorMovedExternally = newSelStart != lastTrackedCursor || selectionRangeActive
+        val composingBroken = activeRawWord.isNotEmpty() && !composingIntact
+
+        if (cursorMovedExternally || composingBroken) {
+            val snap = icBridge.getSurroundingSnapshot(currentInputConnection, 96, 1)
+            val before = snap?.before ?: ""
+            val afterWordChar = snap?.after?.firstOrNull()?.let { it.isLetter() || it == '\'' } == true
+            val cursorDelta = newSelStart - lastTrackedCursor
+
+            // Guard against delayed selection echoes from WebViews/Chrome/Compose arriving >240ms after
+            // our own Space/word/punctuation commit: require plausible forward delta and no word right after!
+            if (!selectionRangeActive &&
+                !fieldClearedToStart &&
+                activeRawWord.isEmpty() &&
+                !composingBroken &&
+                !afterWordChar &&
+                (lastTrackedCursor < 0 || cursorDelta in -4..32) &&
+                isEchoOfLastAction(before)
+            ) {
+                lastTrackedCursor = newSelStart
+                return
+            }
+
+            withInternalEdit { currentInputConnection?.finishComposingText() }
+            activeRawWord.clear()
+            midWordRawEdit = false
+            deletedWordStack.clear()
+            engine.clearWord()
+            engine.discardPendingObs()
+            lastAction = LastAction.None
+            currentHudAction = HudAction.None
+            suppressDoubleSpaceOnce = true
+            knownAtCleanWordBoundary = false
+            contextEpoch++
+            engine.setContextText(before)
+            syncLastActionFromText(before, showHud = false)
+            prewarmNeuralAsync(showNextWordChip = false)
+            setAutoShiftFromText(before)
+        }
+        lastTrackedCursor = newSelStart
+    }
+
+    private fun isEchoOfLastAction(before: String): Boolean {
+        if (before.isEmpty()) return false
+        return when (val act = lastAction) {
+            is LastAction.CommittedWord ->
+                icBridge.endsWithSpaceAware(before, act.currentWord + act.trailing)
+            is LastAction.Punctuation ->
+                icBridge.endsWithSpaceAware(before, "${act.currentPunct} ") ||
+                    icBridge.endsWithSpaceAware(before, act.currentPunct)
+            LastAction.None -> false
+        }
+    }
+
+    override fun onFinishInput() {
+        withInternalEdit { currentInputConnection?.finishComposingText() }
+        activeRawWord.clear()
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        engine.clearWord()
+        engine.flushPendingObs()
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        super.onFinishInput()
+    }
+
+    override fun onFinishInputView(finishingInput: Boolean) {
+        if (activeRawWord.isNotEmpty()) {
+            withInternalEdit { currentInputConnection?.finishComposingText() }
+            activeRawWord.clear()
+            engine.clearWord()
+        }
+        midWordRawEdit = false
+        knownAtCleanWordBoundary = false
+        if (loadedBrainGen == prefs.brainImportGen) {
+            saveBrainAsync()
+        }
+        super.onFinishInputView(finishingInput)
+    }
+
+    override fun onModeChanged(newMode: KeyboardMode) {
+        // Keep active composing word alive across QWERTY <-> Symbols so mid-word apostrophes (`don't`)
+        // never break composing! Only flush composing when opening the Emoji picker.
+        if (newMode == KeyboardMode.EMOJI && activeRawWord.isNotEmpty()) {
+            withInternalEdit { currentInputConnection?.finishComposingText() }
+            activeRawWord.clear()
+            engine.clearWord()
+        }
+        if (newMode == KeyboardMode.EMOJI) {
+            midWordRawEdit = false
+            lastAction = LastAction.None
+            currentHudAction = HudAction.None
+            knownAtCleanWordBoundary = false
+        }
+        contextEpoch++
+        if (newMode == KeyboardMode.QWERTY && activeRawWord.isEmpty() && !knownAtCleanWordBoundary) {
+            refreshAutoShift()
+        }
+    }
+
+    override fun onOneHandedModeChanged(mode: Int) {
+        engine.setOneHandedMode(mode)
+    }
+
+    /** Instant tactile click the exact millisecond glass meets finger (~2 ms vs ~65 ms on ACTION_UP)! */
+    override fun onKeyTouchDown() {
+        haptics.tap()
+    }
+
+    override fun onLetterTap(
+        normX: Float,
+        normY: Float,
+        timestampMs: Long,
+        touchMajor: Float,
+        touchMinor: Float,
+        orientation: Float,
+        fallbackChar: Char,
+    ) {
+        val ic = currentInputConnection ?: return
+        val kv = keyboardView ?: return
+        lastAction = LastAction.None
+        deletedWordStack.clear()
+        suppressDoubleSpaceOnce = false
+        contextEpoch++
+
+        if (currentHudAction is HudAction.PasteClipboard || currentHudAction is HudAction.InsertNextWord) {
+            currentHudAction = HudAction.None
+            kv.clearGhostHud()
+        }
+
+        if (icBridge.isRawField) {
+            knownAtCleanWordBoundary = false
+            val ch = if (kv.shiftMode != ShiftMode.LOWER) fallbackChar.uppercaseChar() else fallbackChar
+            withInternalEdit { ic.commitText(ch.toString(), 1) }
+            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+            return
+        }
+
+        // Zero-IPC continuous typing fast path: right after a Space/commit, skip all surrounding-text
+        // reads! Otherwise use ONE single API 31+ `getSurroundingSnapshot` call (1 IPC instead of 4!).
+        if (activeRawWord.isEmpty() && !midWordRawEdit && !knownAtCleanWordBoundary) {
+            val snap = icBridge.getSurroundingSnapshot(ic, 96, 1)
+            val charAfter = snap?.after?.firstOrNull()
+            if (charAfter != null && (charAfter.isLetter() || charAfter == '\'')) {
+                midWordRawEdit = true
+                engine.discardPendingObs()
+            } else if (snap != null) {
+                val reattached = withInternalEdit { icBridge.pullTrailingWordPrefixFromSnapshot(ic, snap) }
+                if (reattached != null) {
+                    val (prefix, precedingContext) = reattached
+                    engine.seedPrefix(prefix, precedingContext, timestampMs)
+                    val letters = prefix.filter { it.isLetter() }
+                    currentWordForceUpper = letters.length > 1 && letters.all { it.isUpperCase() }
+                    currentWordStartAutoCap = !currentWordForceUpper && letters.firstOrNull()?.isUpperCase() == true
+                    activeRawWord.setLength(0)
+                    activeRawWord.append(prefix)
+                    if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+                }
+            }
+        }
+
+        knownAtCleanWordBoundary = false
+
+        if (midWordRawEdit) {
+            val ch = if (kv.shiftMode != ShiftMode.LOWER) fallbackChar.uppercaseChar() else fallbackChar
+            withInternalEdit { ic.commitText(ch.toString(), 1) }
+            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+            return
+        }
+
+        if (activeRawWord.isEmpty()) {
+            currentWordStartAutoCap = kv.shiftMode == ShiftMode.ONE_SHOT
+            currentWordForceUpper = kv.shiftMode == ShiftMode.CAPS_LOCK
+            if (kv.shiftMode == ShiftMode.ONE_SHOT) kv.setShift(ShiftMode.LOWER)
+        }
+
+        val (raw, _) = engine.pushTap(normX, normY, timestampMs, touchMajor, touchMinor, orientation)
+        activeRawWord.setLength(0)
+        activeRawWord.append(applyDisplayCase(raw, currentWordStartAutoCap, currentWordForceUpper))
+        withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+    }
+
+    override fun onSpaceTap(timestampMs: Long) {
+        handleCommitSpaceOrDoubleSpace(timestampMs)
+    }
+
+    override fun onSwipeRightSpace(timestampMs: Long) {
+        handleCommitSpaceOrDoubleSpace(timestampMs)
+    }
+
+    private fun handleCommitSpaceOrDoubleSpace(timestampMs: Long) {
+        val ic = currentInputConnection ?: return
+
+        if (midWordRawEdit) {
+            midWordRawEdit = false
+            withInternalEdit { ic.commitText(" ", 1) }
+            deletedWordStack.clear()
+            suppressDoubleSpaceOnce = false
+            // Still may have letters right after cursor (`hel |lo`), so re-check on next tap!
+            knownAtCleanWordBoundary = false
+            lastAction = LastAction.None
+            contextEpoch++
+            setAutoShiftKnown(false)
+            returnToQwertyIfInSymbols()
+            return
+        }
+
+        if (activeRawWord.isNotEmpty()) {
+            commitCurrentWord(appendSpace = true, trailing = " ", nowMs = timestampMs)
+            suppressDoubleSpaceOnce = false
+            knownAtCleanWordBoundary = true
+            returnToQwertyIfInSymbols()
+            return
+        }
+
+        if (hasUserSnippets && !knownAtCleanWordBoundary) {
+            val snippetHit = withInternalEdit {
+                icBridge.tryExpandTrailingSnippet(ic) { engine.expandSnippet(it) }
+            }
+            if (snippetHit != null) {
+                haptics.autocorrect()
+                deletedWordStack.clear()
+                suppressDoubleSpaceOnce = false
+                knownAtCleanWordBoundary = true
+                lastAction = LastAction.None
+                currentHudAction = HudAction.None
+                contextEpoch++
+                setAutoShiftKnown(false)
+                keyboardView?.showGhostHud("${snippetHit.first} -> ${snippetHit.second}", "", null, 1400L)
+                returnToQwertyIfInSymbols()
+                return
+            }
+        }
+
+        // Rock-solid Editor-Truth Double-Space Period (no timer, NBSP-aware, immune to delayed
+        // `onUpdateSelection` callbacks or backtracking deletions!): converts any single trailing
+        // space after a word/digit/closing-quote into ". " unless just reverted or cursor-jumped.
+        if (prefs.doubleSpacePeriod && !suppressDoubleSpaceOnce) {
+            val applied = withInternalEdit { icBridge.tryApplyDoubleSpacePeriod(ic) }
+            if (applied) {
+                haptics.autocorrect()
+                engine.resetSentence()
+                suppressDoubleSpaceOnce = false
+                knownAtCleanWordBoundary = true
+                deletedWordStack.clear()
+                lastAction = LastAction.Punctuation(".", 0, isFromDoubleSpace = true)
+                currentHudAction = HudAction.CycleCandidate
+                contextEpoch++
+                setAutoShiftKnown(!icBridge.isRawField)
+                keyboardView?.showGhostHud(". ", "Down , ? !  |  Up undo", null, 1300L)
+                returnToQwertyIfInSymbols()
+                return
+            }
+        }
+
+        withInternalEdit { ic.commitText(" ", 1) }
+        deletedWordStack.clear()
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = true
+        lastAction = LastAction.None
+        contextEpoch++
+        returnToQwertyIfInSymbols()
+    }
+
+    private fun returnToQwertyIfInSymbols() {
+        val kv = keyboardView ?: return
+        if (!kv.isMomentarySymbols && (kv.mode == KeyboardMode.SYMBOLS_1 || kv.mode == KeyboardMode.SYMBOLS_2)) {
+            kv.setMode(KeyboardMode.QWERTY)
+        }
+    }
+
+    private fun commitCurrentWord(appendSpace: Boolean, trailing: String, nowMs: Long): LastAction.CommittedWord? {
+        val ic = currentInputConnection ?: return null
+        val res = engine.commitWord(currentWordStartAutoCap, currentWordForceUpper, nowMs)
+        activeRawWord.clear()
+        deletedWordStack.clear()
+
+        if (res.committed.isEmpty()) {
+            if (appendSpace) withInternalEdit { ic.commitText(" ", 1) }
+            return null
+        }
+
+        withInternalEdit {
+            if (res.merged && res.mergedOld.isNotEmpty()) {
+                icBridge.commitMergeWithPrev(ic, res.mergedOld, res.committed, appendSpace)
+            } else {
+                icBridge.commitWord(ic, res.committed, appendSpace)
+            }
+        }
+
+        var appliedRetroOld: String? = null
+        var appliedRetroNew: String? = null
+        if (res.retroOld != null && res.retroNew != null) {
+            val applied = withInternalEdit {
+                icBridge.applyRetroactiveEdit(
+                    ic = ic,
+                    oldPrevWord = res.retroOld,
+                    newPrevWord = res.retroNew,
+                    justCommittedWord = res.committed,
+                    hadTrailingSpace = appendSpace,
+                )
+            }
+            if (applied) {
+                appliedRetroOld = res.retroOld
+                appliedRetroNew = res.retroNew
+            } else {
+                engine.revertRetroactive(res.retroOld)
+            }
+        }
+
+        if (res.autocorrected || appliedRetroNew != null) {
+            haptics.autocorrect()
+        }
+
+        val committedAction = LastAction.CommittedWord(
+            currentWord = res.committed,
+            rawLiteral = res.raw,
+            wasAutocorrected = res.autocorrected,
+            trailing = trailing,
+            retroOld = appliedRetroOld,
+            retroNew = appliedRetroNew,
+        )
+        lastAction = if (res.snippet) LastAction.None else committedAction
+
+        val alts = res.candidates.drop(1).take(2).joinToString(" / ") { it.word }
+        val showedAutocorrectHud = when {
+            appliedRetroOld != null && appliedRetroNew != null -> {
+                currentHudAction = HudAction.CycleCandidate
+                keyboardView?.showGhostHud("$appliedRetroOld -> $appliedRetroNew", "Up undo", null, 1800L)
+                true
+            }
+            res.autocorrected -> {
+                currentHudAction = HudAction.CycleCandidate
+                keyboardView?.showGhostHud(res.committed, if (alts.isNotEmpty()) "Down $alts" else "Up learn ${res.raw}", null, 1600L)
+                true
+            }
+            else -> false
+        }
+
+        // Advance NEON GGUF KV-cache on detached neural mutex (0 µs UI stall!) & show next-word chip if confident.
+        contextEpoch++
+        prewarmNeuralAsync(showNextWordChip = appendSpace && !showedAutocorrectHud && prefs.nextWordGhost && !icBridge.isRawField)
+
+        keyboardView?.let { kv ->
+            if (prefs.debugXray) kv.updateXrayGaussians(engine.debugGaussians())
+        }
+        if (appendSpace) {
+            knownAtCleanWordBoundary = true
+            setAutoShiftKnown(false) // Zero-IPC deterministic auto-shift!
+        } else {
+            knownAtCleanWordBoundary = false
+        }
+        return if (res.snippet) null else committedAction
+    }
+
+    override fun onSymbolTap(text: String) {
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+        deletedWordStack.clear()
+        contextEpoch++
+
+        val nowMs = SystemClock.uptimeMillis()
+
+        // First-class mid-word apostrophe (`don` + `'` + `t` -> `don't`, `David` + `'` + `s` -> `David's`):
+        // never splits composing or mangles the trailing letter into a separate word!
+        if (text == "'" && !icBridge.isRawField && !midWordRawEdit) {
+            if (activeRawWord.isEmpty() && !knownAtCleanWordBoundary) {
+                val reattached = withInternalEdit { icBridge.pullTrailingWordPrefixIntoComposing(ic) }
+                if (reattached != null) {
+                    val (prefix, precedingContext) = reattached
+                    engine.seedPrefix(prefix, precedingContext, nowMs)
+                    val letters = prefix.filter { it.isLetter() }
+                    currentWordForceUpper = letters.length > 1 && letters.all { it.isUpperCase() }
+                    currentWordStartAutoCap = !currentWordForceUpper && letters.firstOrNull()?.isUpperCase() == true
+                    activeRawWord.setLength(0)
+                    activeRawWord.append(prefix)
+                }
+            }
+            if (activeRawWord.isNotEmpty() && !activeRawWord.endsWith('\'')) {
+                knownAtCleanWordBoundary = false
+                val (raw, _) = engine.pushApostrophe()
+                activeRawWord.setLength(0)
+                activeRawWord.append(applyDisplayCase(raw, currentWordStartAutoCap, currentWordForceUpper))
+                withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+                lastAction = LastAction.None
+                currentHudAction = HudAction.None
+                returnToQwertyIfInSymbols()
+                return
+            }
+        }
+
+        val wasMidWordEdit = midWordRawEdit
+        midWordRawEdit = false
+        val prevWasDigit = activeRawWord.isEmpty() && !knownAtCleanWordBoundary && icBridge.isPrecededByDigit(ic)
+        val isSentenceEnd = text == "." || text == "!" || text == "?"
+        val isClausePunct = text in setOf(".", ",", "!", "?", ";", ":")
+        val isSmartSpaceSymbol = isClausePunct || text in setOf(")", "]", "}", "%", "\"")
+
+        val priorCommitted = if (activeRawWord.isNotEmpty()) {
+            if (isSmartSpaceSymbol) {
+                val trailStr = if (isClausePunct && !icBridge.isRawField) "$text " else text
+                commitCurrentWord(appendSpace = false, trailing = trailStr, nowMs = nowMs)
+            } else {
+                withInternalEdit { ic.finishComposingText() }
+                activeRawWord.clear()
+                engine.clearWord()
+                engine.discardPendingObs()
+                null
+            }
+        } else {
+            null
+        }
+
+        if (isSmartSpaceSymbol) {
+            withInternalEdit {
+                icBridge.commitSmartPunctuation(ic, text, autoSpaceAfter = !icBridge.isRawField)
+            }
+            if (isClausePunct) {
+                val idx = PUNCT_CYCLE.indexOf(text).coerceAtLeast(0)
+                lastAction = LastAction.Punctuation(
+                    currentPunct = text,
+                    cycleIdx = idx,
+                    isFromDoubleSpace = false,
+                    priorAutocorrectedWord = priorCommitted?.takeIf { it.wasAutocorrected },
+                )
+                currentHudAction = HudAction.CycleCandidate
+                val endsSentence = isSentenceEnd && !prevWasDigit && !icBridge.isRawField
+                if (endsSentence) {
+                    engine.resetSentence()
+                }
+                knownAtCleanWordBoundary = !wasMidWordEdit && !icBridge.isRawField && !(prevWasDigit && text in setOf(".", ":", ","))
+                setAutoShiftKnown(endsSentence) // Zero-IPC!
+            } else {
+                lastAction = LastAction.None
+                currentHudAction = HudAction.None
+                knownAtCleanWordBoundary = false
+                setAutoShiftKnown(false)
+            }
+        } else {
+            withInternalEdit { ic.commitText(text, 1) }
+            lastAction = LastAction.None
+            currentHudAction = HudAction.None
+            knownAtCleanWordBoundary = false
+        }
+
+        val shouldReturnToLetters = when {
+            text in setOf("'", "\"", "(", "[", "{", "?", "!", ";", "@", "#") -> true
+            text in setOf(",", "-", ".", ":") && !prevWasDigit -> true
+            else -> false
+        }
+        if (shouldReturnToLetters) {
+            returnToQwertyIfInSymbols()
+        }
+    }
+
+    override fun onBackspaceTap(fromRepeat: Boolean) {
+        if (fromRepeat) haptics.tap()
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        deletedWordStack.clear()
+        contextEpoch++
+
+        if (activeRawWord.isNotEmpty()) {
+            val (raw, _) = engine.popTap()
+            activeRawWord.setLength(0)
+            activeRawWord.append(applyDisplayCase(raw, currentWordStartAutoCap, currentWordForceUpper))
+            withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+            if (activeRawWord.isEmpty()) {
+                val before = icBridge.readContextBeforeCursor(ic, 96)
+                syncLastActionFromText(before, showHud = true)
+                setAutoShiftFromText(before)
+            }
+            return
+        }
+
+        engine.discardPendingObs()
+        // Single-IPC Backspace: deletes 1 grapheme & returns updated preceding text in ONE round-trip!
+        val updatedBefore = withInternalEdit { icBridge.deleteSingleCharAndReadBefore(ic) }
+        if (updatedBefore != null) {
+            engine.setContextText(updatedBefore)
+            syncLastActionFromText(updatedBefore, showHud = true)
+            setAutoShiftFromText(updatedBefore)
+        } else {
+            refreshAutoShift()
+        }
+    }
+
+    /**
+     * Re-link `lastAction` to the matching saved `LatticeSlot` in Rust using an already-read `before`
+     * string (ZERO extra Binder IPCs!) so Swipe Down immediately cycles saved autocorrect options!
+     */
+    private fun syncLastActionFromText(before: String, showHud: Boolean) {
+        if (activeRawWord.isNotEmpty()) return
+        val slot = engine.peekLastSlot() ?: return
+        val (trailing, matchLen) = when {
+            icBridge.endsWithSpaceAware(before, "${slot.word} ") -> " " to (slot.word.length + 1)
+            icBridge.endsWithSpaceAware(before, slot.word) -> "" to slot.word.length
+            else -> return
+        }
+        val boundaryIdx = before.length - matchLen
+        if (boundaryIdx > 0 && before[boundaryIdx - 1].isLetterOrDigit()) return
+        lastAction = LastAction.CommittedWord(
+            currentWord = slot.word,
+            rawLiteral = slot.raw,
+            wasAutocorrected = slot.autocorrected,
+            trailing = trailing,
+            retroOld = null,
+            retroNew = null,
+        )
+        if (showHud && slot.alts.isNotEmpty()) {
+            currentHudAction = HudAction.CycleCandidate
+            keyboardView?.showGhostHud(slot.word, "Down ${slot.alts.take(2).joinToString(" / ")}", null, 1500L)
+        }
+    }
+
+    private fun syncLastActionFromLattice(ic: android.view.inputmethod.InputConnection?, showHud: Boolean) {
+        if (activeRawWord.isNotEmpty()) return
+        val slot = engine.peekLastSlot() ?: return
+        val before = ic?.getTextBeforeCursor(slot.word.length + 4, 0)?.toString() ?: return
+        syncLastActionFromText(before, showHud)
+    }
+
+    private fun pushUndoWord(text: String) {
+        if (deletedWordStack.size >= MAX_UNDO_WORDS) {
+            deletedWordStack.removeFirst()
+        }
+        deletedWordStack.addLast(text)
+    }
+
+    override fun onSwipeLeftDeleteWord() {
+        haptics.deleteWord()
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        midWordRawEdit = false
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        contextEpoch++
+
+        if (activeRawWord.isNotEmpty()) {
+            val wiped = activeRawWord.toString()
+            activeRawWord.clear()
+            engine.clearWord()
+            engine.discardPendingObs()
+            withInternalEdit { ic.setComposingText("", 1) }
+            pushUndoWord(wiped)
+            syncLastActionFromLattice(ic, showHud = false)
+            keyboardView?.showGhostHud("Cleared \"$wiped\"", "Up undo (${deletedWordStack.size})", null, 1400L)
+            return
+        }
+
+        val (deleted, remainingBefore) = withInternalEdit { icBridge.deleteLastWordWithContext(ic) }
+        if (deleted.isNotEmpty()) {
+            if (deleted.any { it.isLetterOrDigit() }) {
+                engine.onWordDeleted(deleted.trim())
+            } else {
+                engine.discardPendingObs()
+            }
+            pushUndoWord(deleted)
+            syncLastActionFromText(remainingBefore, showHud = false)
+            val savedAlts = (lastAction as? LastAction.CommittedWord)?.let {
+                engine.peekLastSlot()?.alts?.take(2)?.joinToString(" / ")
+            }
+            val depthNote = when {
+                !savedAlts.isNullOrEmpty() -> "Up undo  |  Down $savedAlts"
+                deletedWordStack.size > 1 -> "Up undo (${deletedWordStack.size})"
+                else -> "Up undo"
+            }
+            keyboardView?.showGhostHud("Deleted \"${deleted.trim()}\"", depthNote, null, 1500L)
+            setAutoShiftFromText(remainingBefore)
+        } else {
+            refreshAutoShift()
+        }
+    }
+
+    override fun onSwipeDownCycle() {
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+
+        if (activeRawWord.isNotEmpty()) {
+            commitCurrentWord(appendSpace = true, trailing = " ", nowMs = SystemClock.uptimeMillis())
+        }
+
+        if (lastAction == LastAction.None) {
+            syncLastActionFromLattice(ic, showHud = false)
+        }
+
+        when (val act = lastAction) {
+            is LastAction.CommittedWord -> {
+                val swapped = engine.cycleNext() ?: return
+                val (oldW, newW) = swapped
+                val ok = withInternalEdit { icBridge.replaceLastCommittedWord(ic, oldW, newW, act.trailing) }
+                if (ok) {
+                    haptics.tap()
+                    act.currentWord = newW
+                    knownAtCleanWordBoundary = act.trailing == " "
+                    deletedWordStack.clear()
+                    currentHudAction = HudAction.CycleCandidate
+                    keyboardView?.showGhostHud(newW, "Down next  |  Up learn", null, 1500L)
+                }
+            }
+            is LastAction.Punctuation -> {
+                val nextIdx = (act.cycleIdx + 1) % PUNCT_CYCLE.size
+                val nextPunct = PUNCT_CYCLE[nextIdx]
+                val ok = withInternalEdit { icBridge.replaceTrailingPunctuation(ic, act.currentPunct, nextPunct) }
+                if (ok) {
+                    haptics.tap()
+                    act.currentPunct = nextPunct
+                    act.cycleIdx = nextIdx
+                    setAutoShiftKnown(nextPunct in setOf(".", "!", "?") && !icBridge.isRawField)
+                    currentHudAction = HudAction.CycleCandidate
+                    keyboardView?.showGhostHud(nextPunct, "Down cycle", null, 1200L)
+                }
+            }
+            else -> {}
+        }
+    }
+
+    override fun onSwipeUpUndoOrLearn(topRowDigit: String?) {
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+
+        // 1. Mid-word Swipe Up -> commit literal word and learn it!
+        if (activeRawWord.isNotEmpty()) {
+            val literal = activeRawWord.toString()
+            activeRawWord.clear()
+            engine.clearWord()
+            if (literal.length >= 2) {
+                if (icBridge.isIncognitoField) {
+                    keyboardView?.showGhostHud("Committed \"$literal\"", "", null, 1400L)
+                } else {
+                    engine.learnWord(literal)
+                    keyboardView?.showGhostHud("Learned \"$literal\"", "", null, 1600L)
+                }
+            }
+            withInternalEdit { icBridge.commitWord(ic, literal, appendSpace = true) }
+            haptics.learnOrUndo()
+            knownAtCleanWordBoundary = true
+            setAutoShiftKnown(false)
+            lastAction = LastAction.None
+            return
+        }
+
+        // 2. Multi-word Undo Stack: restore up to 10 consecutive deleted words!
+        if (deletedWordStack.isNotEmpty()) {
+            val restored = deletedWordStack.removeLast()
+            withInternalEdit { ic.commitText(restored, 1) }
+            knownAtCleanWordBoundary = restored.endsWith(' ')
+            if (restored.any { it.isLetterOrDigit() }) {
+                engine.onWordRestored(restored.trim())
+                syncLastActionFromLattice(ic, showHud = false)
+            }
+            haptics.learnOrUndo()
+            val rem = if (deletedWordStack.isNotEmpty()) "${deletedWordStack.size} left" else ""
+            keyboardView?.showGhostHud("Restored \"${restored.trim()}\"", rem, null, 1400L)
+            if (restored.isBlank()) refreshAutoShift() else setAutoShiftFromText(restored)
+            return
+        }
+
+        // 3. Revert autocorrect / retroactive fix / double-space period & learn!
+        when (val act = lastAction) {
+            is LastAction.CommittedWord -> {
+                if (act.retroOld != null && act.retroNew != null) {
+                    val ok = withInternalEdit {
+                        icBridge.applyRetroactiveEdit(
+                            ic = ic,
+                            oldPrevWord = act.retroNew,
+                            newPrevWord = act.retroOld,
+                            justCommittedWord = act.currentWord,
+                            hadTrailingSpace = act.trailing == " ",
+                        )
+                    }
+                    if (ok) {
+                        engine.revertRetroactive(act.retroOld)
+                        haptics.learnOrUndo()
+                        keyboardView?.showGhostHud("Reverted -> ${act.retroOld}", "", null, 1400L)
+                    }
+                    lastAction = LastAction.None
+                    return
+                }
+
+                // If the last word was NOT autocorrected AND user flicked straight up on Q..P, insert the digit!
+                if (!act.wasAutocorrected && topRowDigit != null) {
+                    onSymbolTap(topRowDigit)
+                    return
+                }
+
+                val res = engine.revertAndLearn()
+                if (res != null) {
+                    val (oldW, learned) = res
+                    if (oldW != learned) {
+                        withInternalEdit { icBridge.replaceLastCommittedWord(ic, oldW, learned, act.trailing) }
+                    }
+                    haptics.learnOrUndo()
+                    if (icBridge.isIncognitoField) {
+                        keyboardView?.showGhostHud("Reverted -> \"$learned\"", "", null, 1400L)
+                    } else {
+                        keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1700L)
+                    }
+                    lastAction = LastAction.None
+                    currentHudAction = HudAction.None
+                    contextEpoch++
+                    return
+                }
+            }
+            is LastAction.Punctuation -> {
+                val prior = act.priorAutocorrectedWord
+                if (prior != null) {
+                    val res = engine.revertAndLearn()
+                    if (res != null) {
+                        val (oldW, learned) = res
+                        val currentTrail = if (!icBridge.isRawField) "${act.currentPunct} " else act.currentPunct
+                        withInternalEdit { icBridge.replaceLastCommittedWord(ic, oldW, learned, currentTrail) }
+                        haptics.learnOrUndo()
+                        if (icBridge.isIncognitoField) {
+                            keyboardView?.showGhostHud("Reverted -> \"$learned\"", "", null, 1400L)
+                        } else {
+                            keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1600L)
+                        }
+                        lastAction = LastAction.None
+                        return
+                    }
+                }
+                if (act.isFromDoubleSpace && act.currentPunct == "." &&
+                    withInternalEdit { icBridge.revertDoubleSpacePeriod(ic) }
+                ) {
+                    haptics.learnOrUndo()
+                    suppressDoubleSpaceOnce = true
+                    knownAtCleanWordBoundary = true
+                    lastAction = LastAction.None
+                    val before = icBridge.readContextBeforeCursor(ic, 96)
+                    engine.setContextText(before)
+                    syncLastActionFromText(before, showHud = false)
+                    setAutoShiftKnown(false)
+                    keyboardView?.showGhostHud("Reverted period", "", null, 1200L)
+                    return
+                }
+            }
+            LastAction.None -> {}
+        }
+
+        // 4. Quick-Flick Number on Q..P when no undo/learn action was active!
+        if (topRowDigit != null) {
+            onSymbolTap(topRowDigit)
+        }
+    }
+
+    override fun onEnterTap() {
+        val ic = currentInputConnection ?: return
+        suppressDoubleSpaceOnce = false
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        contextEpoch++
+        if (activeRawWord.isNotEmpty()) {
+            commitCurrentWord(appendSpace = false, trailing = "", nowMs = SystemClock.uptimeMillis())
+        }
+        withInternalEdit { icBridge.performEnterOrAction(ic) }
+        engine.resetSentence()
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        knownAtCleanWordBoundary = false
+        contextEpoch++
+        setAutoShiftKnown(!icBridge.isRawField)
+    }
+
+    override fun onShiftTap() {
+        val kv = keyboardView ?: return
+        val next = when (kv.shiftMode) {
+            ShiftMode.LOWER -> ShiftMode.ONE_SHOT
+            ShiftMode.ONE_SHOT, ShiftMode.CAPS_LOCK -> ShiftMode.LOWER
+        }
+        kv.setShift(next)
+    }
+
+    override fun onShiftDoubleTap() {
+        haptics.learnOrUndo()
+        keyboardView?.setShift(ShiftMode.CAPS_LOCK)
+    }
+
+    override fun onCursorScrub(deltaChars: Int) {
+        haptics.cursorTick()
+        if (activeRawWord.isNotEmpty()) {
+            withInternalEdit { currentInputConnection?.finishComposingText() }
+            activeRawWord.clear()
+            engine.clearWord()
+        }
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        suppressDoubleSpaceOnce = true
+        knownAtCleanWordBoundary = false
+        engine.discardPendingObs()
+        withInternalEdit { icBridge.moveCursorBy(currentInputConnection, deltaChars) }
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        val scrubEpoch = ++contextEpoch
+        mainHandler.postDelayed({
+            if (scrubEpoch == contextEpoch && activeRawWord.isEmpty()) {
+                val before = icBridge.readContextBeforeCursor(currentInputConnection, 96)
+                engine.setContextText(before)
+                syncLastActionFromText(before, showHud = false)
+                setAutoShiftFromText(before)
+            }
+        }, 70L)
+    }
+
+    override fun onEmojiSelected(emoji: String) {
+        haptics.tap()
+        val ic = currentInputConnection ?: return
+        midWordRawEdit = false
+        deletedWordStack.clear()
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        if (activeRawWord.isNotEmpty()) {
+            commitCurrentWord(appendSpace = true, trailing = " ", nowMs = SystemClock.uptimeMillis())
+        }
+        withInternalEdit { ic.commitText(emoji, 1) }
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        contextEpoch++
+    }
+
+    override fun onHudEmojiTap(emoji: String) {
+        haptics.tap()
+        withInternalEdit { currentInputConnection?.commitText("$emoji ", 1) }
+        knownAtCleanWordBoundary = true
+    }
+
+    override fun onHudPillTap() {
+        val ic = currentInputConnection ?: return
+        when (val act = currentHudAction) {
+            is HudAction.PasteClipboard -> {
+                haptics.learnOrUndo()
+                clipboardMonitor.markConsumed()
+                withInternalEdit { ic.commitText(act.text, 1) }
+                lastAction = LastAction.None
+                suppressDoubleSpaceOnce = false
+                knownAtCleanWordBoundary = false
+                deletedWordStack.clear()
+                currentHudAction = HudAction.None
+                contextEpoch++
+                keyboardView?.clearGhostHud()
+                refreshAutoShift()
+            }
+            is HudAction.InsertNextWord -> {
+                haptics.autocorrect()
+                withInternalEdit { ic.commitText("${act.word} ", 1) }
+                val before = icBridge.readContextBeforeCursor(ic, 96)
+                engine.setContextText(before)
+                lastAction = LastAction.None
+                suppressDoubleSpaceOnce = false
+                knownAtCleanWordBoundary = true
+                deletedWordStack.clear()
+                currentHudAction = HudAction.None
+                contextEpoch++
+                keyboardView?.clearGhostHud()
+                prewarmNeuralAsync(showNextWordChip = prefs.nextWordGhost && !icBridge.isRawField)
+                setAutoShiftKnown(false)
+            }
+            HudAction.CycleCandidate -> onSwipeDownCycle()
+            HudAction.None -> {}
+        }
+    }
+
+    override fun onFanTick() {
+        haptics.cursorTick()
+    }
+
+    override fun onLetterLayoutChanged(chars: String, rects: FloatArray) {
+        engine.setLayout(chars, rects)
+    }
+
+    private fun setAutoShiftKnown(autoCap: Boolean) {
+        val kv = keyboardView ?: return
+        if (kv.shiftMode == ShiftMode.CAPS_LOCK) return
+        kv.setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
+    }
+
+    private fun setAutoShiftFromText(before: String) {
+        setAutoShiftKnown(icBridge.shouldAutoCapitalizeFromText(before))
+    }
+
+    private fun refreshAutoShift() {
+        val kv = keyboardView ?: return
+        if (kv.shiftMode == ShiftMode.CAPS_LOCK) return
+        val autoCap = icBridge.shouldAutoCapitalize(currentInputConnection)
+        kv.setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
+    }
+
+    private fun applyDisplayCase(raw: String, autoCap: Boolean, allUpper: Boolean): String {
+        if (raw.isEmpty()) return raw
+        if (allUpper) return raw.uppercase()
+        if (!autoCap) return raw
+        return raw[0].uppercaseChar() + raw.substring(1)
+    }
+
+    private fun brainFile(): File = File(filesDir, "brain.flb")
+
+    private fun prewarmNeuralAsync(showNextWordChip: Boolean) {
+        val epoch = contextEpoch
+        runCatching {
+            ioExecutor.execute {
+                val predicted = engine.prewarmNeural(showNextWordChip)
+                if (showNextWordChip && predicted != null) {
+                    mainHandler.post {
+                        if (epoch == contextEpoch &&
+                            activeRawWord.isEmpty() &&
+                            keyboardView?.mode == KeyboardMode.QWERTY &&
+                            currentHudAction == HudAction.None
+                        ) {
+                            currentHudAction = HudAction.InsertNextWord(predicted)
+                            keyboardView?.showGhostHud("-> $predicted", "tap", null, 2400L)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadEngineAssetsAsync() {
+        if (assetsLoaded) return
+        assetsLoaded = true
+        val targetBrainGen = prefs.brainImportGen
+        val targetGgufGen = prefs.ggufImportGen
+        ioExecutor.execute {
+            // Zero-copy mmap directly from uncompressed APK AssetFileDescriptors (0 JVM ByteArray / JNI copy!),
+            // with automatic InputStream fallback if an OEM repackages assets compressed.
+            val lexLoaded = runCatching {
+                assets.openFd("lexicon.flx").use { afd ->
+                    engine.loadLexiconFd(afd.parcelFileDescriptor.fd, afd.startOffset, afd.length) > 0
+                }
+            }.getOrDefault(false)
+            if (!lexLoaded) {
+                runCatching { assets.open("lexicon.flx").use { engine.loadLexicon(it.readBytes()) } }
+            }
+
+            val ngLoaded = runCatching {
+                assets.openFd("ngram.fln").use { afd ->
+                    engine.loadNgramFd(afd.parcelFileDescriptor.fd, afd.startOffset, afd.length)
+                }
+            }.getOrDefault(false)
+            if (!ngLoaded) {
+                runCatching { assets.open("ngram.fln").use { engine.loadNgram(it.readBytes()) } }
+            }
+            runCatching {
+                val bf = brainFile()
+                if (bf.exists()) engine.loadBrain(bf.readBytes())
+                loadedBrainGen = targetBrainGen
+            }
+            syncSnippetsToEngine()
+            val ggufPath = prefs.ggufModelPath
+            if (ggufPath.isNotEmpty() && File(ggufPath).exists()) {
+                runCatching { engine.loadGgufFile(ggufPath) }
+            }
+            loadedGgufGen = targetGgufGen
+        }
+    }
+
+    private fun reloadImportedBrainOrGgufIfNeeded() {
+        val wantBrainGen = prefs.brainImportGen
+        val wantGgufGen = prefs.ggufImportGen
+        if (wantBrainGen != loadedBrainGen) {
+            ioExecutor.execute {
+                runCatching {
+                    val bf = brainFile()
+                    if (bf.exists()) engine.loadBrain(bf.readBytes())
+                    loadedBrainGen = wantBrainGen
+                }
+            }
+        }
+        if (wantGgufGen != loadedGgufGen) {
+            val ggufPath = prefs.ggufModelPath
+            ioExecutor.execute {
+                if (ggufPath.isNotEmpty() && File(ggufPath).exists()) {
+                    runCatching { engine.loadGgufFile(ggufPath) }
+                } else {
+                    engine.unloadGguf()
+                }
+                loadedGgufGen = wantGgufGen
+            }
+        }
+    }
+
+    private fun syncSnippetsToEngine() {
+        val map = prefs.getSnippets()
+        hasUserSnippets = map.isNotEmpty()
+        engine.clearSnippets()
+        for ((trig, exp) in map) {
+            engine.setSnippet(trig, exp)
+        }
+    }
+
+    private fun saveBrainAsync() {
+        runCatching { ioExecutor.execute { saveBrainSync() } }
+    }
+
+    private fun saveBrainSync() {
+        runCatching {
+            val bytes = engine.saveBrain()
+            if (bytes.isNotEmpty()) {
+                val tmp = File(filesDir, "brain.flb.tmp")
+                tmp.writeBytes(bytes)
+                tmp.renameTo(brainFile())
+            }
+        }
+    }
+}

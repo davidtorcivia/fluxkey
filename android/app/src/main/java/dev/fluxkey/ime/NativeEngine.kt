@@ -1,0 +1,414 @@
+package dev.fluxkey.ime
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+
+data class CandidateInfo(
+    val word: String,
+    val score: Float,
+    val spatial: Float,
+    val lm: Float,
+    val personal: Float,
+)
+
+data class CommitResult(
+    val committed: String,
+    val raw: String,
+    val autocorrected: Boolean,
+    val merged: Boolean,
+    val mergedOld: String,
+    val snippet: Boolean,
+    val emojiHint: String?,
+    val retroOld: String?,
+    val retroNew: String?,
+    val candidates: List<CandidateInfo>,
+)
+
+data class GaussianOverlayPoint(
+    val ch: Char,
+    val meanX: Float,
+    val meanY: Float,
+    val stdX: Float,
+    val stdY: Float,
+    val samples: Int,
+)
+
+data class EngineStats(
+    val lexiconWords: Int,
+    val learnedWords: Int,
+    val antiCorrections: Int,
+    val neuralLoaded: Boolean,
+    val posture: Int,
+)
+
+data class LearnedEntry(val word: String, val count: Int, val pinned: Boolean)
+data class AntiCorrectionEntry(val raw: String, val rejected: String, val penalty: Float)
+data class LastSlotInfo(val word: String, val raw: String, val autocorrected: Boolean, val alts: List<String>)
+
+data class BrainInspectorData(
+    val totalWords: Long,
+    val autocorrects: Long,
+    val reverts: Long,
+    val acceptPct: Float,
+    val avgWpm: Float,
+    val calibratedKeys: Int,
+    val posture: Int,
+    val neuralLoaded: Boolean,
+    val learnedTotal: Int,
+    val antiTotal: Int,
+    val learned: List<LearnedEntry>,
+    val anti: List<AntiCorrectionEntry>,
+)
+
+/**
+ * Thread-safe Kotlin wrapper around `libfluxkey.so` (42 verified JNI methods).
+ * Uses ReentrantReadWriteLock so `close()` can never free native memory during an active call.
+ */
+class NativeEngine : AutoCloseable {
+    companion object {
+        init {
+            System.loadLibrary("fluxkey")
+        }
+
+        @JvmStatic private external fun nativeCreate(): Long
+        @JvmStatic private external fun nativeDestroy(handle: Long)
+        @JvmStatic private external fun nativeLoadLexicon(handle: Long, data: ByteArray): Int
+        @JvmStatic private external fun nativeLoadLexiconFd(handle: Long, fd: Int, offset: Long, length: Long): Int
+        @JvmStatic private external fun nativeLoadNgram(handle: Long, data: ByteArray): Boolean
+        @JvmStatic private external fun nativeLoadNgramFd(handle: Long, fd: Int, offset: Long, length: Long): Boolean
+        @JvmStatic private external fun nativeSetIncognito(handle: Long, incognito: Boolean)
+        @JvmStatic private external fun nativeLoadGgufFile(handle: Long, path: String): Int
+        @JvmStatic private external fun nativeUnloadGguf(handle: Long)
+        @JvmStatic private external fun nativeLoadBrain(handle: Long, data: ByteArray): Boolean
+        @JvmStatic private external fun nativeSaveBrain(handle: Long): ByteArray
+        @JvmStatic private external fun nativeSetLayout(handle: Long, chars: String, rects: FloatArray)
+        @JvmStatic private external fun nativeSetLandscape(handle: Long, landscape: Boolean)
+        @JvmStatic private external fun nativeSetOneHandedMode(handle: Long, mode: Int)
+        @JvmStatic private external fun nativeSetAppPackage(handle: Long, pkg: String)
+        @JvmStatic private external fun nativeSetContextText(handle: Long, text: String)
+        @JvmStatic private external fun nativePushTap(
+            handle: Long,
+            x: Float,
+            y: Float,
+            timestampMs: Long,
+            touchMajor: Float,
+            touchMinor: Float,
+            orientation: Float,
+        ): String
+        @JvmStatic private external fun nativePopTap(handle: Long): String
+        @JvmStatic private external fun nativePushApostrophe(handle: Long): String
+        @JvmStatic private external fun nativePeekLastSlotJson(handle: Long): String
+        @JvmStatic private external fun nativeClearWord(handle: Long)
+        @JvmStatic private external fun nativeResetSentence(handle: Long)
+        @JvmStatic private external fun nativeCommitWord(
+            handle: Long,
+            autoCap: Boolean,
+            forceUpper: Boolean,
+            nowMs: Long,
+        ): String
+        @JvmStatic private external fun nativeCycleNext(handle: Long): String
+        @JvmStatic private external fun nativeRevertAndLearn(handle: Long): String
+        @JvmStatic private external fun nativeLearnWord(handle: Long, word: String)
+        @JvmStatic private external fun nativeForgetWord(handle: Long, word: String): Boolean
+        @JvmStatic private external fun nativeRemoveAntiCorrection(handle: Long, raw: String, rejected: String): Boolean
+        @JvmStatic private external fun nativeSetSnippet(handle: Long, trigger: String, expansion: String)
+        @JvmStatic private external fun nativeClearSnippets(handle: Long)
+        @JvmStatic private external fun nativeExpandSnippet(handle: Long, trigger: String): String
+        @JvmStatic private external fun nativeRevertRetroactive(handle: Long, restoredPrev: String)
+        @JvmStatic private external fun nativeSeedPrefix(
+            handle: Long,
+            prefix: String,
+            precedingContext: String,
+            nowMs: Long,
+        )
+        @JvmStatic private external fun nativeDiscardPendingObs(handle: Long)
+        @JvmStatic private external fun nativeFlushPendingObs(handle: Long)
+        @JvmStatic private external fun nativePrewarmNeural(handle: Long, computePrediction: Boolean): String
+        @JvmStatic private external fun nativeCalibrateWord(
+            handle: Long,
+            expectedWord: String,
+            coords: FloatArray,
+            timestamps: LongArray,
+        ): Int
+        @JvmStatic private external fun nativeOnWordDeleted(handle: Long, deletedWord: String)
+        @JvmStatic private external fun nativeOnWordRestored(handle: Long, word: String)
+        @JvmStatic private external fun nativeDebugGaussians(handle: Long): String
+        @JvmStatic private external fun nativeStatsJson(handle: Long): String
+        @JvmStatic private external fun nativeBrainInspectorJson(handle: Long): String
+    }
+
+    private val lock = ReentrantReadWriteLock()
+    private var handle: Long = nativeCreate()
+
+    private inline fun <T> withHandle(default: T, block: (Long) -> T): T = lock.read {
+        val h = handle
+        if (h == 0L) default else block(h)
+    }
+
+    fun loadLexicon(data: ByteArray): Int = withHandle(-1) { nativeLoadLexicon(it, data) }
+    fun loadLexiconFd(fd: Int, offset: Long, length: Long): Int =
+        withHandle(-1) { nativeLoadLexiconFd(it, fd, offset, length) }
+    fun loadNgram(data: ByteArray): Boolean = withHandle(false) { nativeLoadNgram(it, data) }
+    fun loadNgramFd(fd: Int, offset: Long, length: Long): Boolean =
+        withHandle(false) { nativeLoadNgramFd(it, fd, offset, length) }
+    fun loadGgufFile(path: String): Int = withHandle(-1) { nativeLoadGgufFile(it, path) }
+    fun unloadGguf() = withHandle(Unit) { nativeUnloadGguf(it) }
+    fun loadBrain(data: ByteArray): Boolean = withHandle(false) { nativeLoadBrain(it, data) }
+    fun saveBrain(): ByteArray = withHandle(ByteArray(0)) { nativeSaveBrain(it) }
+
+    fun setLayout(chars: String, rects: FloatArray) = withHandle(Unit) { nativeSetLayout(it, chars, rects) }
+    fun setLandscape(landscape: Boolean) = withHandle(Unit) { nativeSetLandscape(it, landscape) }
+    fun setOneHandedMode(mode: Int) = withHandle(Unit) { nativeSetOneHandedMode(it, mode) }
+    fun setIncognito(incognito: Boolean) = withHandle(Unit) { nativeSetIncognito(it, incognito) }
+    fun setAppPackage(pkg: String) = withHandle(Unit) { nativeSetAppPackage(it, pkg) }
+    fun setContextText(text: String) = withHandle(Unit) { nativeSetContextText(it, text) }
+
+    fun pushTap(
+        x: Float,
+        y: Float,
+        timestampMs: Long,
+        touchMajor: Float,
+        touchMinor: Float,
+        orientation: Float,
+    ): Pair<String, String> = withHandle("" to "") {
+        val raw = nativePushTap(it, x, y, timestampMs, touchMajor, touchMinor, orientation)
+        val tab = raw.indexOf('\t')
+        if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
+    }
+
+    fun popTap(): Pair<String, String> = withHandle("" to "") {
+        val raw = nativePopTap(it)
+        val tab = raw.indexOf('\t')
+        if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
+    }
+
+    fun pushApostrophe(): Pair<String, String> = withHandle("" to "") {
+        val raw = nativePushApostrophe(it)
+        val tab = raw.indexOf('\t')
+        if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
+    }
+
+    fun peekLastSlot(): LastSlotInfo? {
+        val wire = withHandle("") { nativePeekLastSlotJson(it) }
+        if (wire.isEmpty()) return null
+        val p0 = wire.indexOf('\u001F')
+        if (p0 <= 0) return null
+        val word = wire.substring(0, p0)
+        val p1 = wire.indexOf('\u001F', p0 + 1)
+        if (p1 < 0) return null
+        val raw = wire.substring(p0 + 1, p1)
+        val p2 = wire.indexOf('\u001F', p1 + 1)
+        val autoStr = if (p2 < 0) wire.substring(p1 + 1) else wire.substring(p1 + 1, p2)
+        val alts = ArrayList<String>(3)
+        if (p2 >= 0) {
+            var cur = p2 + 1
+            while (cur <= wire.length) {
+                val nxt = wire.indexOf('\u001F', cur)
+                if (nxt < 0) {
+                    if (cur < wire.length) alts.add(wire.substring(cur))
+                    break
+                }
+                if (nxt > cur) alts.add(wire.substring(cur, nxt))
+                cur = nxt + 1
+            }
+        }
+        return LastSlotInfo(word = word, raw = raw.ifEmpty { word }, autocorrected = autoStr == "1", alts = alts)
+    }
+
+    fun clearWord() = withHandle(Unit) { nativeClearWord(it) }
+    fun resetSentence() = withHandle(Unit) { nativeResetSentence(it) }
+
+    fun commitWord(autoCap: Boolean, forceUpper: Boolean, nowMs: Long): CommitResult {
+        val empty = CommitResult("", "", false, false, "", false, null, null, null, emptyList())
+        val wire = withHandle("") { nativeCommitWord(it, autoCap, forceUpper, nowMs) }
+        if (wire.isEmpty()) return empty
+        return runCatching {
+            val recEnd = wire.indexOf('\u001E').let { if (it < 0) wire.length else it }
+            var cur = 0
+            fun nextHeaderField(): String {
+                if (cur > recEnd) return ""
+                val sep = wire.indexOf('\u001F', cur)
+                return if (sep < 0 || sep > recEnd) {
+                    val v = wire.substring(cur, recEnd)
+                    cur = recEnd + 1
+                    v
+                } else {
+                    val v = wire.substring(cur, sep)
+                    cur = sep + 1
+                    v
+                }
+            }
+            val committed = nextHeaderField()
+            val raw = nextHeaderField()
+            val flags = nextHeaderField().firstOrNull()?.let { it - '0' } ?: 0
+            val mergedOld = nextHeaderField()
+            val emojiHint = nextHeaderField().ifEmpty { null }
+            val retroOld = nextHeaderField().ifEmpty { null }
+            val retroNew = nextHeaderField().ifEmpty { null }
+
+            val cands = ArrayList<CandidateInfo>(6)
+            var rPos = recEnd + 1
+            while (rPos < wire.length) {
+                val rEnd = wire.indexOf('\u001E', rPos).let { if (it < 0) wire.length else it }
+                var fPos = rPos
+                fun nextCandField(): String {
+                    if (fPos > rEnd) return ""
+                    val sep = wire.indexOf('\u001F', fPos)
+                    return if (sep < 0 || sep > rEnd) {
+                        val v = wire.substring(fPos, rEnd)
+                        fPos = rEnd + 1
+                        v
+                    } else {
+                        val v = wire.substring(fPos, sep)
+                        fPos = sep + 1
+                        v
+                    }
+                }
+                val cw = nextCandField()
+                if (cw.isNotEmpty()) {
+                    cands.add(
+                        CandidateInfo(
+                            word = cw,
+                            score = nextCandField().toFloatOrNull() ?: 0f,
+                            spatial = nextCandField().toFloatOrNull() ?: 0f,
+                            lm = nextCandField().toFloatOrNull() ?: 0f,
+                            personal = nextCandField().toFloatOrNull() ?: 0f,
+                        )
+                    )
+                }
+                rPos = rEnd + 1
+            }
+
+            CommitResult(
+                committed = committed,
+                raw = raw,
+                autocorrected = (flags and 1) != 0,
+                merged = (flags and 2) != 0,
+                mergedOld = mergedOld,
+                snippet = (flags and 4) != 0,
+                emojiHint = emojiHint,
+                retroOld = retroOld,
+                retroNew = retroNew,
+                candidates = cands,
+            )
+        }.getOrDefault(empty)
+    }
+
+    fun cycleNext(): Pair<String, String>? = withHandle(null) {
+        val res = nativeCycleNext(it)
+        val tab = res.indexOf('\t')
+        if (tab >= 0) res.substring(0, tab) to res.substring(tab + 1) else null
+    }
+
+    fun revertAndLearn(): Pair<String, String>? = withHandle(null) {
+        val res = nativeRevertAndLearn(it)
+        val tab = res.indexOf('\t')
+        if (tab >= 0) res.substring(0, tab) to res.substring(tab + 1) else null
+    }
+
+    fun learnWord(word: String) = withHandle(Unit) { nativeLearnWord(it, word) }
+    fun forgetWord(word: String): Boolean = withHandle(false) { nativeForgetWord(it, word) }
+    fun removeAntiCorrection(raw: String, rejected: String): Boolean =
+        withHandle(false) { nativeRemoveAntiCorrection(it, raw, rejected) }
+    fun setSnippet(trigger: String, expansion: String) = withHandle(Unit) { nativeSetSnippet(it, trigger, expansion) }
+    fun clearSnippets() = withHandle(Unit) { nativeClearSnippets(it) }
+    fun expandSnippet(trigger: String): String? = withHandle(null) {
+        val res = nativeExpandSnippet(it, trigger)
+        res.ifEmpty { null }
+    }
+    fun revertRetroactive(restoredPrev: String) = withHandle(Unit) { nativeRevertRetroactive(it, restoredPrev) }
+    fun seedPrefix(prefix: String, precedingContext: String, nowMs: Long) =
+        withHandle(Unit) { nativeSeedPrefix(it, prefix, precedingContext, nowMs) }
+    fun discardPendingObs() = withHandle(Unit) { nativeDiscardPendingObs(it) }
+    fun flushPendingObs() = withHandle(Unit) { nativeFlushPendingObs(it) }
+    fun prewarmNeural(computePrediction: Boolean): String? = withHandle(null) {
+        val pred = nativePrewarmNeural(it, computePrediction)
+        pred.ifEmpty { null }
+    }
+    fun calibrateWord(expectedWord: String, coords: FloatArray, timestamps: LongArray): Int =
+        withHandle(0) { nativeCalibrateWord(it, expectedWord, coords, timestamps) }
+    fun onWordDeleted(deletedWord: String = "") = withHandle(Unit) { nativeOnWordDeleted(it, deletedWord) }
+    fun onWordRestored(word: String) = withHandle(Unit) { nativeOnWordRestored(it, word) }
+
+    fun debugGaussians(): List<GaussianOverlayPoint> {
+        val jsonStr = withHandle("[]") { nativeDebugGaussians(it) }
+        return runCatching {
+            val arr = JSONArray(jsonStr)
+            val out = ArrayList<GaussianOverlayPoint>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val cStr = o.optString("c", "a")
+                out.add(
+                    GaussianOverlayPoint(
+                        ch = if (cStr.isNotEmpty()) cStr[0] else 'a',
+                        meanX = o.optDouble("x", 0.0).toFloat(),
+                        meanY = o.optDouble("y", 0.0).toFloat(),
+                        stdX = o.optDouble("sx", 0.04).toFloat(),
+                        stdY = o.optDouble("sy", 0.14).toFloat(),
+                        samples = o.optInt("n", 0),
+                    )
+                )
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    fun stats(): EngineStats {
+        val jsonStr = withHandle("{}") { nativeStatsJson(it) }
+        return runCatching {
+            val o = JSONObject(jsonStr)
+            EngineStats(
+                lexiconWords = o.optInt("lexiconWords", 0),
+                learnedWords = o.optInt("learnedWords", 0),
+                antiCorrections = o.optInt("antiCorrections", 0),
+                neuralLoaded = o.optBoolean("neuralLoaded", false),
+                posture = o.optInt("posture", 0),
+            )
+        }.getOrDefault(EngineStats(0, 0, 0, false, 0))
+    }
+
+    fun brainInspector(): BrainInspectorData {
+        val empty = BrainInspectorData(0, 0, 0, 100f, 0f, 0, 0, false, 0, 0, emptyList(), emptyList())
+        val jsonStr = withHandle("{}") { nativeBrainInspectorJson(it) }
+        return runCatching {
+            val o = JSONObject(jsonStr)
+            val learned = mutableListOf<LearnedEntry>()
+            o.optJSONArray("learned")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val it = arr.getJSONObject(i)
+                    learned.add(LearnedEntry(it.optString("w"), it.optInt("n", 1), it.optBoolean("p", true)))
+                }
+            }
+            val anti = mutableListOf<AntiCorrectionEntry>()
+            o.optJSONArray("anti")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val it = arr.getJSONObject(i)
+                    anti.add(AntiCorrectionEntry(it.optString("r"), it.optString("j"), it.optDouble("p", 0.0).toFloat()))
+                }
+            }
+            BrainInspectorData(
+                totalWords = o.optLong("totalWords", 0L),
+                autocorrects = o.optLong("autocorrects", 0L),
+                reverts = o.optLong("reverts", 0L),
+                acceptPct = o.optDouble("acceptPct", 100.0).toFloat(),
+                avgWpm = o.optDouble("avgWpm", 0.0).toFloat(),
+                calibratedKeys = o.optInt("calibratedKeys", 0),
+                posture = o.optInt("posture", 0),
+                neuralLoaded = o.optBoolean("neuralLoaded", false),
+                learnedTotal = o.optInt("learnedTotal", learned.size),
+                antiTotal = o.optInt("antiTotal", anti.size),
+                learned = learned,
+                anti = anti,
+            )
+        }.getOrDefault(empty)
+    }
+
+    override fun close() = lock.write {
+        val h = handle
+        handle = 0L
+        if (h != 0L) nativeDestroy(h)
+    }
+}

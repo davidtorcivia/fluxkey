@@ -1,0 +1,12 @@
+[package]
+name = "fluxkey-ffi"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+name = "fluxkey"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fluxkey-core = { path = "../fluxkey-core" }
+jni-sys = "0.4.1"

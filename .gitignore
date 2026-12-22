@@ -1,0 +1,26 @@
+# Local credentials & SDK paths
+*.jks
+*.keystore
+android/keystore.properties
+android/local.properties
+
+# Android / Gradle build outputs
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+*.apk
+*.aab
+
+# Rust build outputs
+core/target/
+
+# Downloaded corpora & large models
+training/data/
+*.gguf
+
+# OS & editor files
+.DS_Store
+.idea/
+*.iml

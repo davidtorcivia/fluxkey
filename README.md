@@ -1,0 +1,52 @@
+# FluxKey
+
+Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~4.5 MB` signed release APK).
+
+## Highlights
+- **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
+- **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, categorized Emoji picker with live keyword search, automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
+- **Fleksy-Class Gestures & Hardened Incognito:**
+  - **Swipe Left:** Delete previous word (hold to repeat; Swipe Up restores up to 10 deleted words).
+  - **Swipe Right / Space:** Commit word + space; **Double Space / Double Swipe Right** inserts `. ` atomically.
+  - **Swipe Down:** Cycle autocorrect alternatives or trailing punctuation in-place.
+  - **Swipe Up:** Revert autocorrect & learn word permanently, restore deleted words, or quick-flick digits on `Q..P`.
+  - **Hold Space / 2-Finger Drag:** Smooth cursor scrubbing; **Hold `.` + Slide:** Floating punctuation fan.
+  - **Incognito Lockout:** Zero brain/spatial/emoji persistence and Spacebar padlock indicator in password and `IME_FLAG_NO_PERSONALIZED_LEARNING` fields.
+- **Rust Typing Brain (`fluxkey-core`):**
+  - Posture-aware per-key 2D Gaussian touch model with decoupled left/right thumb drift Kalmans and adaptive dwell tap-roll blending.
+  - Position- & velocity-aware spatial + cognitive/phonetic A* trie decoder (fat-finger misses, insertions, deletions, transpositions, contractions, missed-space splitting, and accidental-space merging).
+  - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`).
+  - Zero-parse `mmap` binary assets: `FLX2` lexicon (`1.40 MB`, 46.7k words) + `FLN3` bigram/trigram model (`1.04 MB`), plus an optional pure-Rust **GGUF Llama Q8_0/Q4_0** neural reranker with precomputed RoPE LUT, F16 KV cache, ARMv8 `sdot`, and 2-thread MLP worker (`< 1 ms/token`).
+  - Portable local brain backup (`brain.flb`), Brain Inspector, Guided Calibration, and Debug X-Ray Gaussian overlay.
+
+## Build & Install
+Requires JDK 21, Android SDK/NDK, Rust (`cargo-ndk` + `aarch64-linux-android` & `x86_64-linux-android` targets), and Gradle.
+
+```bash
+chmod +x build.sh
+./build.sh            # builds debug + release APKs
+./build.sh install    # builds and installs release APK via adb
+```
+
+For custom release signing, create `android/keystore.properties` (gitignored) or export `FLUXKEY_STORE_FILE`, `FLUXKEY_STORE_PASS`, `FLUXKEY_KEY_ALIAS`, and `FLUXKEY_KEY_PASS`:
+
+```properties
+storeFile=../fluxkey-release.jks
+storePassword=your-store-password
+keyAlias=fluxkey
+keyPassword=your-key-password
+```
+
+If no release keystore is configured, release builds fall back to the local debug signing key.
+
+## Tests & Benchmarks
+```bash
+# Unit tests + synthetic blind-typing benchmark
+cd core && cargo test && cargo run --release -p fluxkey-bench -- bench ../android/app/src/main/assets/lexicon.flx ../android/app/src/main/assets/ngram.fln
+
+# Rebuild FLX2/FLN3 assets from public corpora
+./training/setup_models.sh
+
+# Seed personal vocabulary offline from your own text export
+python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq training/data/en_50k.txt --base-bigrams training/data/count_2w.txt --out-dir training/data/personalized
+```

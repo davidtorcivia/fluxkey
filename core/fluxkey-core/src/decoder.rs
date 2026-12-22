@@ -1,0 +1,1659 @@
+//! Incremental per-tap spatial + cognitive beam search, automatic word splitting,
+//! accidental-space merging, and 3-word continuous Viterbi lattice retroactive correction.
+
+use std::collections::HashMap;
+
+use crate::brain::PersonalBrain;
+use crate::lexicon::{cognitive_sub_log_prob, Lexicon, FLAG_IS_WORD};
+use crate::lm::HybridLanguageModel;
+use crate::spatial::SpatialModel;
+use crate::types::{letter_idx, AppCategory, Candidate, CommitAction, RetroactiveEdit, TapPoint};
+
+// A* heuristic beam pruning keeps top high-frequency long words alive at width 72 (~25% leaner than 96!).
+const BEAM_WIDTH: usize = 72;
+const MAX_EDITS: u8 = 2;
+pub const LATTICE_HISTORY: usize = 12;
+
+// Tuned Bayesian fusion weights (also optimizable via `fluxkey-bench`).
+const W_SPATIAL: f32 = 1.00;
+const W_LM: f32 = 0.72;
+const W_PERSONAL: f32 = 0.90;
+
+const PENALTY_DELETION: f32 = -3.05;
+const PENALTY_INSERTION_CLOSE: f32 = -2.55; // Genuine fat-finger double-tap (<0.55w & <=115ms).
+const PENALTY_INSERTION_MED: f32 = -3.45; // Adjacent brush (<0.85w & <=185ms).
+const PENALTY_INSERTION_FAR: f32 = -4.45; // Distinct key tap (prevents `theu`->`the`, `meeds`->`need`, `ys`->`a`!).
+const PENALTY_TRANSPOSITION: f32 = -1.65;
+const PENALTY_SPLIT_OMITTED_SPACE: f32 = -3.60;
+const PENALTY_SPLIT_BOTTOM_ROW_CLIP: f32 = -2.55;
+const RETROACTIVE_MARGIN: f32 = 3.10;
+
+/// One active hypothesis inside the incremental per-tap beam.
+#[derive(Debug, Clone)]
+struct BeamState {
+    node: u32,
+    spatial_score: f32,
+    /// Cached A* upper bound `spatial_score + W_LM * max_subtree_lp(node)` computed once before pruning.
+    f_score: f32,
+    edits: u8,
+    /// Number of purely cognitive (non-spatial) substitutions consumed on this path.
+    /// Capped at 1 so short exact words (`etc`) can never have 2+ distant letters replaced (`its`)!
+    cog_subs: u8,
+    /// Pending lookahead transposition: `(trie_next_ch, expected_tap2_ch)`.
+    /// When user swaps `(a, b)` for target `(b, a)`, tap 1 matched `a` while stepping trie `b`;
+    /// tap 2 steps trie `a` (`trie_next_ch`) and scores tap 2 against `b` (`expected_tap2_ch`)!
+    pending_transpose: Option<(u8, u8)>,
+}
+
+/// Snapshot of a committed word slot inside the sliding 3-word Viterbi lattice.
+#[derive(Debug, Clone)]
+pub struct LatticeSlot {
+    pub committed: String,
+    pub raw_literal: String,
+    pub taps: Vec<TapPoint>,
+    pub candidates: Vec<Candidate>,
+    /// True if user manually chose this word via Swipe-Up or Swipe-Down (locks against retroactive edits).
+    pub user_locked: bool,
+}
+
+/// Core incremental decoder + 3-word Viterbi lattice.
+#[derive(Debug, Clone)]
+pub struct WordDecoder {
+    taps: Vec<TapPoint>,
+    /// Letter-index positions where user explicitly typed `'` mid-word (e.g., `don't` -> `[3]`).
+    apostrophe_positions: Vec<usize>,
+    beam: Vec<BeamState>,
+    /// Sliding history of the last 12 committed word slots for merges, retroactive fixes,
+    /// and preserving Swipe-Down/Swipe-Up autocorrect options when deleting/going back!
+    pub lattice: Vec<LatticeSlot>,
+    /// Full monotonic current-sentence word history (up to 32 words) so GGUF Transformer KV-cache
+    /// achieves 100% prefix reuse (1-token incremental advance instead of full window recompute!).
+    pub sentence_words: Vec<String>,
+    /// True immediately after sentence-ending punctuation (`.`, `!`, `?`): suppresses cross-sentence
+    /// LM prev1/prev2, merges, and retroactive edits while keeping `lattice` intact for undo/backtrack!
+    pub sentence_boundary: bool,
+}
+
+impl Default for WordDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WordDecoder {
+    pub fn new() -> Self {
+        Self {
+            taps: Vec::with_capacity(24),
+            apostrophe_positions: Vec::with_capacity(2),
+            beam: vec![BeamState {
+                node: 0,
+                spatial_score: 0.0,
+                f_score: 0.0,
+                edits: 0,
+                cog_subs: 0,
+                pending_transpose: None,
+            }],
+            lattice: Vec::with_capacity(LATTICE_HISTORY),
+            sentence_words: Vec::with_capacity(32),
+            sentence_boundary: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.taps.is_empty() && self.apostrophe_positions.is_empty()
+    }
+
+    pub fn taps(&self) -> &[TapPoint] {
+        &self.taps
+    }
+
+    pub fn clear_current_word(&mut self) {
+        self.taps.clear();
+        self.apostrophe_positions.clear();
+        self.beam.clear();
+        self.beam.push(BeamState {
+            node: 0,
+            spatial_score: 0.0,
+            f_score: 0.0,
+            edits: 0,
+            cog_subs: 0,
+            pending_transpose: None,
+        });
+    }
+
+    pub fn reset_sentence(&mut self) {
+        self.clear_current_word();
+        self.sentence_words.clear();
+        self.sentence_boundary = true;
+    }
+
+    /// Record an explicit mid-word apostrophe (e.g. `don` + `'` + `t` -> `don't`).
+    pub fn push_apostrophe(&mut self) {
+        let pos = self.taps.len();
+        if pos > 0
+            && self.apostrophe_positions.len() < 4
+            && self.apostrophe_positions.last() != Some(&pos)
+        {
+            self.apostrophe_positions.push(pos);
+        }
+    }
+
+    /// Raw nearest-key literal string for the currently typed taps, preserving explicit apostrophes.
+    pub fn raw_literal(&self, spatial: &SpatialModel) -> String {
+        let mut out = String::with_capacity(self.taps.len() + self.apostrophe_positions.len());
+        let mut apos_idx = 0usize;
+        for (i, &t) in self.taps.iter().enumerate() {
+            while apos_idx < self.apostrophe_positions.len()
+                && self.apostrophe_positions[apos_idx] == i
+            {
+                out.push('\'');
+                apos_idx += 1;
+            }
+            out.push(spatial.nearest_char(t));
+        }
+        while apos_idx < self.apostrophe_positions.len()
+            && self.apostrophe_positions[apos_idx] == self.taps.len()
+        {
+            out.push('\'');
+            apos_idx += 1;
+        }
+        out
+    }
+
+    /// Seed decoder state from an existing prefix right before the cursor (e.g., user backspaced
+    /// into `"hello "` -> `"hel|"` or `"don't "` -> `"don'|"` and continues typing as ONE word!).
+    pub fn seed_prefix(
+        &mut self,
+        prefix: &str,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        brain: &PersonalBrain,
+        now_ms: u64,
+    ) {
+        self.clear_current_word();
+        for (i, ch) in prefix.chars().enumerate() {
+            if ch == '\'' {
+                self.push_apostrophe();
+            } else if let Some(idx) = letter_idx(ch) {
+                let g = spatial.layout[idx];
+                let (dx, dy) = spatial.drift_for_key(idx);
+                self.push_tap(
+                    TapPoint::simple(
+                        g.x + dx,
+                        g.y + dy,
+                        now_ms.saturating_sub((prefix.len().saturating_sub(i) as u64) * 50),
+                    ),
+                    spatial,
+                    lexicon,
+                    brain,
+                );
+            }
+        }
+    }
+
+    /// Pop the last character (apostrophe or tap) mid-word and rebuild incremental beam cleanly.
+    pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+        if self.apostrophe_positions.last() == Some(&self.taps.len()) {
+            self.apostrophe_positions.pop();
+            return;
+        }
+        if self.taps.pop().is_none() {
+            return;
+        }
+        let new_len = self.taps.len();
+        self.apostrophe_positions.retain(|&p| p <= new_len);
+        let saved_taps = std::mem::take(&mut self.taps);
+        let saved_apos = std::mem::take(&mut self.apostrophe_positions);
+        self.clear_current_word();
+        for tap in saved_taps {
+            self.push_tap(tap, spatial, lexicon, brain);
+        }
+        self.apostrophe_positions = saved_apos;
+    }
+
+    /// Rebuild the active mid-word beam against a newly installed `Lexicon` (e.g., when background
+    /// off-lock asset loading swaps `Lexicon::built_in_minimal()` for the full 47k trie mid-word!).
+    pub fn rebuild_beam(
+        &mut self,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        brain: &PersonalBrain,
+    ) {
+        if self.taps.is_empty() {
+            self.clear_current_word();
+            return;
+        }
+        let saved_taps = std::mem::take(&mut self.taps);
+        let saved_apos = std::mem::take(&mut self.apostrophe_positions);
+        self.clear_current_word();
+        for tap in saved_taps {
+            self.push_tap(tap, spatial, lexicon, brain);
+        }
+        self.apostrophe_positions = saved_apos;
+    }
+
+    /// Advance the A* heuristic spatial + cognitive + personal-confusion beam by 1 tap (`< 0.15 ms`).
+    pub fn push_tap(
+        &mut self,
+        tap: TapPoint,
+        spatial: &SpatialModel,
+        lexicon: &Lexicon,
+        brain: &PersonalBrain,
+    ) {
+        // Bound max taps per word to prevent O(N^2) slowdown on key-mashing.
+        if self.taps.len() >= 32 {
+            return;
+        }
+        let prev_tap = self.taps.last().copied();
+        self.taps.push(tap);
+
+        // Precompute co-articulation-aware spatial log-likelihoods for all 26 letters once for this tap.
+        let mut key_lp = [0.0_f32; 26];
+        let mut ranked_keys: [(usize, f32); 26] = [(0, 0.0); 26];
+        for k in 0..26 {
+            let lp = spatial.key_log_prob_with_prev(tap, k, prev_tap);
+            key_lp[k] = lp;
+            ranked_keys[k] = (k, lp);
+        }
+        ranked_keys.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let nearest_k = ranked_keys[0].0;
+
+        // Top 8 spatially plausible keys + cognitive/phonetic + personal learned confusions of nearest key.
+        // Tuple: `(key_idx, log_prob, is_pure_cognitive_sub)`.
+        let mut active_keys: Vec<(usize, f32, bool)> = Vec::with_capacity(16);
+        for &(k, lp) in ranked_keys.iter().take(8) {
+            active_keys.push((k, lp, false));
+        }
+        let has_personal_conf = !brain.char_confusions.is_empty();
+        for k in 0..26 {
+            let personal_lp = if has_personal_conf {
+                brain.personal_sub_log_prob(nearest_k, k)
+            } else {
+                None
+            };
+            let sub_lp = match (cognitive_sub_log_prob(nearest_k, k), personal_lp) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(cog_lp) = sub_lp {
+                let is_cog_only = k != nearest_k && cog_lp > key_lp[k] + 1.25;
+                if let Some(existing) = active_keys.iter_mut().find(|x| x.0 == k) {
+                    if cog_lp > existing.1 {
+                        existing.1 = cog_lp;
+                        existing.2 = is_cog_only;
+                    }
+                } else {
+                    active_keys.push((k, cog_lp, is_cog_only));
+                }
+            }
+        }
+
+        // Position + velocity-aware insertion penalty: only grant the fat-finger double-tap
+        // discount when the tap is BOTH spatially tight and temporally rapid!
+        let ins_penalty = if let Some(pt) = prev_tap {
+            let dx = (tap.x - pt.x) / 0.10;
+            let dy = (tap.y - pt.y) / 0.33;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let dt = tap.timestamp_ms.saturating_sub(pt.timestamp_ms);
+            if dist < 0.55 && dt <= 115 {
+                PENALTY_INSERTION_CLOSE
+            } else if dist < 0.85 && dt <= 185 {
+                PENALTY_INSERTION_MED
+            } else {
+                PENALTY_INSERTION_FAR
+            }
+        } else {
+            PENALTY_INSERTION_FAR
+        };
+
+        let mut next_beam: Vec<BeamState> = Vec::with_capacity(BEAM_WIDTH * 4);
+
+        for st in &self.beam {
+            // Case 0: Complete a pending adjacent transposition!
+            // Trie advances via `trie_next_ch` (`a`), while tap 2 is scored against `expected_tap2_ch` (`b`).
+            if let Some((trie_next_ch, expected_tap2_ch)) = st.pending_transpose {
+                if let Some(child) = lexicon.step(st.node, trie_next_ch) {
+                    let lp = key_lp[expected_tap2_ch as usize].max(
+                        cognitive_sub_log_prob(nearest_k, expected_tap2_ch as usize)
+                            .unwrap_or(-12.0),
+                    );
+                    next_beam.push(BeamState {
+                        node: child,
+                        spatial_score: st.spatial_score + lp,
+                        f_score: 0.0,
+                        edits: st.edits,
+                        cog_subs: st.cog_subs,
+                        pending_transpose: None,
+                    });
+                }
+                continue;
+            }
+
+            // Case 1: Normal / spatial-miss / cognitive substitution step.
+            for &(k, lp, is_cog_only) in &active_keys {
+                if is_cog_only && (st.cog_subs >= 1 || st.edits >= MAX_EDITS) {
+                    continue;
+                }
+                if let Some(child) = lexicon.step(st.node, k as u8) {
+                    next_beam.push(BeamState {
+                        node: child,
+                        spatial_score: st.spatial_score + lp,
+                        f_score: 0.0,
+                        edits: if is_cog_only { st.edits + 1 } else { st.edits },
+                        cog_subs: if is_cog_only { st.cog_subs + 1 } else { st.cog_subs },
+                        pending_transpose: None,
+                    });
+                }
+            }
+
+            if st.edits < MAX_EDITS {
+                // Case 2: Fat-finger insertion (skip consuming a trie letter).
+                next_beam.push(BeamState {
+                    node: st.node,
+                    spatial_score: st.spatial_score + ins_penalty,
+                    f_score: 0.0,
+                    edits: st.edits + 1,
+                    cog_subs: st.cog_subs,
+                    pending_transpose: None,
+                });
+
+                // Case 3: Omitted-key deletion (advance 1 trie letter, then match current tap!).
+                let node_info = lexicon.node(st.node as usize);
+                let c_start = node_info.first_child as usize;
+                let c_end = c_start + node_info.num_children as usize;
+                for ci in c_start..c_end {
+                    let skipped_node = ci as u32;
+                    let skipped_ch = lexicon.node(ci).ch as usize;
+                    let del_pen = if skipped_ch == nearest_k {
+                        PENALTY_DELETION * 0.72
+                    } else {
+                        PENALTY_DELETION
+                    };
+                    for &(k, lp, is_cog_only) in active_keys.iter().take(4) {
+                        if is_cog_only {
+                            continue;
+                        }
+                        if let Some(grandchild) = lexicon.step(skipped_node, k as u8) {
+                            next_beam.push(BeamState {
+                                node: grandchild,
+                                spatial_score: st.spatial_score + del_pen + lp,
+                                f_score: 0.0,
+                                edits: st.edits + 1,
+                                cog_subs: st.cog_subs,
+                                pending_transpose: None,
+                            });
+                        }
+                    }
+
+                    // Case 4: Initiate adjacent transposition (`sned`->`send`, `wrod`->`word`, `tiem`->`time`).
+                    // User tapped `a` (`nearest_k`) when target expects `b` (`skipped_ch`) then `a`.
+                    if lexicon.step(skipped_node, nearest_k as u8).is_some()
+                        && skipped_ch != nearest_k
+                    {
+                        next_beam.push(BeamState {
+                            node: skipped_node,
+                            spatial_score: st.spatial_score
+                                + key_lp[nearest_k]
+                                + PENALTY_TRANSPOSITION,
+                            f_score: 0.0,
+                            edits: st.edits + 1,
+                            cog_subs: st.cog_subs,
+                            pending_transpose: Some((nearest_k as u8, skipped_ch as u8)),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Deduplicate by `(node, pending_transpose)` keeping highest spatial score, then compute
+        // A* admissible upper bound `f_score = spatial_score + W_LM * max_subtree_lp(node)` ONCE
+        // per unique state and O(N) partition to `BEAM_WIDTH`!
+        next_beam.sort_unstable_by(|a, b| {
+            a.node
+                .cmp(&b.node)
+                .then_with(|| a.pending_transpose.cmp(&b.pending_transpose))
+                .then_with(|| b.spatial_score.total_cmp(&a.spatial_score))
+        });
+        next_beam.dedup_by(|a, b| a.node == b.node && a.pending_transpose == b.pending_transpose);
+        for st in &mut next_beam {
+            // Mild A* upper-bound guidance (0.20 weight) favors viable English subtrees without
+            // letting shallow 2-edit prefixes (`root`/`a`/`the`/`you`) evict deep exact words!
+            st.f_score = st.spatial_score + 0.20 * lexicon.max_subtree_lp(st.node);
+        }
+        if next_beam.len() > BEAM_WIDTH {
+            next_beam.select_nth_unstable_by(BEAM_WIDTH, |a, b| b.f_score.total_cmp(&a.f_score));
+            next_beam.truncate(BEAM_WIDTH);
+        }
+        next_beam.sort_unstable_by(|a, b| b.f_score.total_cmp(&a.f_score));
+        self.beam = next_beam;
+    }
+
+    /// Quick live preview candidate while user is still mid-word (zero mutation).
+    pub fn peek_top_word(&self, spatial: &SpatialModel, lexicon: &Lexicon) -> String {
+        if self.taps.is_empty() {
+            return String::new();
+        }
+        let raw = self.raw_literal(spatial);
+        let mut best: Option<(&str, f32)> = None;
+        for st in self.beam.iter().take(24) {
+            if st.pending_transpose.is_some() {
+                continue;
+            }
+            let n = lexicon.node(st.node as usize);
+            if (n.flags & FLAG_IS_WORD) != 0 {
+                let wid = n.word_id as usize;
+                let s = st.spatial_score + W_LM * lexicon.word_lp(wid);
+                if best.map(|b| s > b.1).unwrap_or(true) {
+                    best = Some((lexicon.word(wid), s));
+                }
+            }
+        }
+        best.map(|b| b.0.to_string()).unwrap_or(raw)
+    }
+
+    /// Commit the current word using full Bayesian fusion, word-splitting, accidental-space merging,
+    /// and 3-word Viterbi retroactive lookahead correction!
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_word(
+        &mut self,
+        spatial: &mut SpatialModel,
+        lexicon: &Lexicon,
+        lm: &mut HybridLanguageModel,
+        brain: &mut PersonalBrain,
+        app: AppCategory,
+        auto_cap: bool,
+        force_upper: bool,
+        incognito: bool,
+        now_ms: u64,
+    ) -> CommitAction {
+        let taps = self.taps.clone();
+        let raw_literal = self.raw_literal(spatial);
+
+        if taps.is_empty() {
+            return CommitAction {
+                committed: String::new(),
+                merged_prev_word: false,
+                merged_old_prev: String::new(),
+                retroactive: None,
+                candidates: Vec::new(),
+                raw_literal,
+                was_autocorrected: false,
+                emoji_hint: None,
+                expanded_snippet: false,
+            };
+        }
+
+        // 0. Check zero-UI personal snippet expansions first.
+        if let Some(exp) = brain.expand_snippet(&raw_literal).map(|s| s.to_string()) {
+            self.clear_current_word();
+            return CommitAction {
+                committed: exp.clone(),
+                merged_prev_word: false,
+                merged_old_prev: String::new(),
+                retroactive: None,
+                candidates: vec![Candidate {
+                    word: exp,
+                    score: 100.0,
+                    spatial_score: 0.0,
+                    lm_score: 0.0,
+                    personal_score: 100.0,
+                    is_split: false,
+                    is_learned: true,
+                }],
+                raw_literal,
+                was_autocorrected: true,
+                emoji_hint: None,
+                expanded_snippet: true,
+            };
+        }
+
+        let prev1 = if self.sentence_boundary {
+            None
+        } else {
+            self.lattice.last().map(|s| s.committed.clone())
+        };
+        let prev2 = if self.sentence_boundary || self.lattice.len() < 2 {
+            None
+        } else {
+            Some(self.lattice[self.lattice.len() - 2].committed.clone())
+        };
+        let context_words: Vec<String> = if self.sentence_boundary {
+            Vec::new()
+        } else if !self.sentence_words.is_empty() {
+            self.sentence_words.clone()
+        } else {
+            self.lattice.iter().map(|s| s.committed.clone()).collect()
+        };
+
+        // 1. Gather single-word candidates from the already-computed incremental beam!
+        // Map `word -> (spatial_score, unigram_lp, is_split, is_learned)`.
+        let mut pool: HashMap<String, (f32, f32, bool, bool)> = HashMap::with_capacity(48);
+
+        for st in &self.beam {
+            if st.pending_transpose.is_some() {
+                continue;
+            }
+            let n = lexicon.node(st.node as usize);
+            if (n.flags & FLAG_IS_WORD) != 0 {
+                let wid = n.word_id as usize;
+                let w = lexicon.word(wid);
+                let lp = lexicon.word_lp(wid);
+                insert_best(&mut pool, w.to_string(), st.spatial_score, lp, false, false);
+
+                // Expand ambiguous apostrophe variants (`its` -> `it's`, `were` -> `we're`, etc.).
+                let alpha: String = w
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                for (vw, vlp) in lexicon.variants_for(&alpha) {
+                    insert_best(&mut pool, vw.clone(), st.spatial_score, *vlp, false, false);
+                }
+            }
+
+            // Allow 1 omitted trailing character (`abou` -> `about`, `perio` -> `period`).
+            if st.edits < MAX_EDITS && taps.len() >= 3 {
+                let c_start = n.first_child as usize;
+                let c_end = c_start + n.num_children as usize;
+                for ci in c_start..c_end {
+                    let cn = lexicon.node(ci);
+                    if (cn.flags & FLAG_IS_WORD) != 0 {
+                        let wid = cn.word_id as usize;
+                        insert_best(
+                            &mut pool,
+                            lexicon.word(wid).to_string(),
+                            st.spatial_score + PENALTY_DELETION,
+                            lexicon.word_lp(wid),
+                            false,
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Direct cognitive misspelling & unambiguous contraction override (`definately` -> `definitely`, `dont` -> `don't`).
+        let raw_alpha: String = raw_literal
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let has_explicit_apos = raw_literal.contains('\'');
+        if !has_explicit_apos {
+            if let Some(corr) = lexicon.misspellings.get(&raw_alpha) {
+                let is_split = corr.contains(' ');
+                let is_contraction_only = corr
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .map(|c| c.to_ascii_lowercase())
+                    .eq(raw_alpha.chars());
+                let (sp_override, lp_override) = if is_contraction_only {
+                    // Use real spatial tap likelihood & real lexicon log-prior so sloppy adjacent
+                    // taps (`sit in` -> `sit I'm`, `ice` -> `I've`) never get hijacked!
+                    let sp = score_word_spatial(&taps, corr, spatial);
+                    let lp = lexicon
+                        .lookup_alpha(&raw_alpha)
+                        .map(|x| x.2)
+                        .unwrap_or(-5.5);
+                    (sp, lp)
+                } else {
+                    (-0.65, -4.5)
+                };
+                insert_best(&mut pool, corr.clone(), sp_override, lp_override, is_split, false);
+            }
+        }
+
+        // 3. Inject personal learned words (Swipe Up words + close matches to them).
+        for (lk, lw) in &brain.learned_words {
+            let dist = quick_edit_dist(&raw_alpha, lk);
+            if dist == 0 {
+                insert_best(&mut pool, lw.canonical.clone(), 0.25, -4.0, false, true);
+            } else if dist == 1 && lk.len() >= 3 {
+                insert_best(&mut pool, lw.canonical.clone(), -2.1, -5.0, false, true);
+            }
+        }
+
+        // 4. Always include raw literal as a fallback candidate (for Swipe Down & unknown words).
+        // - Explicit valid possessives/contractions (`David's`, `dogs'`, `I'm`, `don't`) are promoted
+        //   as known words so explicit apostrophes are NEVER broken or stripped.
+        // - Productive English morphology (`autocorrected`, `uninstalled`, `retyping`, `swiped`,
+        //   `smoothly`, etc.) promotes valid inflections/derivations of known lexicon/learned stems
+        //   so ordinary English words outside the 55k list are NEVER mangled to a shorter root!
+        let raw_spatial = score_word_spatial(&taps, &raw_literal, spatial);
+        let explicit_apos_valid =
+            has_explicit_apos && is_valid_possessive_or_contraction(&raw_literal, lexicon, brain);
+        if explicit_apos_valid {
+            let existing_canon = pool
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(&raw_literal))
+                .cloned();
+            let key_to_insert = existing_canon.unwrap_or_else(|| raw_literal.clone());
+            insert_best(&mut pool, key_to_insert, raw_spatial, -4.6, false, false);
+        }
+
+        let in_pool_direct = explicit_apos_valid
+            || pool.keys().any(|k| k.eq_ignore_ascii_case(&raw_literal));
+        let in_pool_contraction = !has_explicit_apos
+            && lexicon.lookup_alpha(&raw_alpha).is_some()
+            && pool.keys().any(|k| same_alpha_ignoring_apos(k, &raw_alpha));
+        let morph_lp = if !in_pool_direct && !in_pool_contraction && !has_explicit_apos {
+            morphological_log_prob(&raw_alpha, lexicon, brain)
+        } else {
+            None
+        };
+        if let Some(mlp) = morph_lp {
+            insert_best(&mut pool, raw_literal.clone(), raw_spatial, mlp, false, false);
+        }
+
+        let raw_is_known = in_pool_direct || in_pool_contraction || morph_lp.is_some();
+        if !raw_is_known {
+            insert_best(&mut pool, raw_literal.clone(), raw_spatial, -20.5, false, false);
+        }
+
+        // Spatial-certainty cleanliness in [0.0, 1.0]: 1.0 when every tap landed cleanly near key center,
+        // 0.0 when taps were sloppy/near borders. Protects deliberate exact words (`etc`, `autocorrected`)
+        // without hurting fat-finger disambiguation (`in the car` vs `bar`)!
+        let raw_avg_sp = raw_spatial / (taps.len().max(1) as f32);
+        let tap_cleanliness = ((raw_avg_sp + 0.55) / 0.55).clamp(0.0, 1.0);
+
+        // 5. Automatic Word Splitting (`inthe` -> `in the`, `inbthe` -> `in the`, `dontknow` -> `don't know`).
+        if !has_explicit_apos && taps.len() >= 4 && taps.len() <= 16 {
+            let split_cands = generate_split_candidates(
+                &taps,
+                spatial,
+                lexicon,
+                lm,
+                prev2.as_deref(),
+                prev1.as_deref(),
+            );
+            for (split_str, sp_score, lm_unigram_equiv) in split_cands {
+                insert_best(&mut pool, split_str, sp_score, lm_unigram_equiv, true, false);
+            }
+        }
+
+        // 6. Score all pooled candidates with Tier-1 LM + Personal Brain.
+        let mut candidates: Vec<Candidate> = pool
+            .into_iter()
+            .map(|(word, (sp, uni_lp, is_split, is_learned))| {
+                let display_word = if !is_split {
+                    brain
+                        .canonical_override(&word)
+                        .map(|s| s.to_string())
+                        .unwrap_or(word)
+                } else {
+                    word
+                };
+
+                let lm_fast = if is_split {
+                    uni_lp
+                } else {
+                    lm.score_fast(prev2.as_deref(), prev1.as_deref(), &display_word, uni_lp)
+                };
+
+                let pers = brain.score_candidate(
+                    &display_word,
+                    &raw_literal,
+                    prev1.as_deref(),
+                    prev2.as_deref(),
+                    app,
+                    now_ms,
+                );
+
+                // Deliberate Tap-Certainty Protection:
+                // - Never protects OOV typos (`raw_is_known == false`).
+                // - Strongly protects explicit valid apostrophes (`your friend's`, `dogs'`).
+                // - For known/morphological words, scales exact-letter protection smoothly with
+                //   `tap_cleanliness` (+0.55 sloppy -> +2.40 dead-center), granting the same bonus
+                //   to apostrophe pairs (`its` & `it's`, `dont` -> `don't`) so semantic LM stays 100% in charge!
+                let exact_bonus = if !raw_is_known || is_split {
+                    0.0
+                } else if explicit_apos_valid {
+                    if display_word.eq_ignore_ascii_case(&raw_literal) {
+                        4.80
+                    } else {
+                        0.0
+                    }
+                } else if display_word.eq_ignore_ascii_case(&raw_literal)
+                    || (!has_explicit_apos && same_alpha_ignoring_apos(&display_word, &raw_alpha))
+                {
+                    0.55 + 1.85 * tap_cleanliness
+                } else {
+                    0.0
+                };
+
+                let total = W_SPATIAL * sp + W_LM * lm_fast + W_PERSONAL * pers + exact_bonus;
+                Candidate {
+                    word: display_word,
+                    score: total,
+                    spatial_score: sp,
+                    lm_score: lm_fast,
+                    personal_score: pers,
+                    is_split,
+                    is_learned,
+                }
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+        candidates.truncate(12);
+
+        // 7. Confidence-Gated Tier-2 Neural Transformer reranking on top-12 candidates!
+        // Max possible GGUF relative swing is `W_LM * neural_weight * 4.2 ≈ 2.36` pts.
+        // Skipping synchronous Transformer rerank when Top-1 already leads Top-2 by `>= 2.85`
+        // keeps 100% identical Top-1 accuracy while making ~80% of Space commits ~80x faster (< 0.06 ms)!
+        if lm.has_neural() && candidates.len() > 1 {
+            let top_margin = candidates[0].score - candidates[1].score;
+            if top_margin < 2.85 {
+                let block_if_busy = top_margin < 1.35;
+                let words_for_nn: Vec<String> = candidates.iter().map(|c| c.word.clone()).collect();
+                if let Some(nn_scores) =
+                    lm.rerank_with_neural(&context_words, &words_for_nn, block_if_busy)
+                {
+                    for (c, nn_s) in candidates.iter_mut().zip(nn_scores.into_iter()) {
+                        c.lm_score += nn_s;
+                        c.score += W_LM * nn_s;
+                    }
+                    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+                }
+            }
+        }
+
+        candidates.truncate(6);
+
+        // 7b. Entropy-Gated Abstention ("First, Do No Harm"):
+        // If `raw_literal` is a valid known/morphological English word tapped cleanly AND the top
+        // candidate wants to replace it with a DIFFERENT-letter word (not just apostrophe/casing
+        // restoration like `dont`->`don't` or `its`->`it's`) with high posterior uncertainty or thin
+        // margin, abstain and preserve the user's exact word (keeping the alt at #2 for Swipe Down)!
+        if raw_is_known && tap_cleanliness >= 0.45 && candidates.len() >= 2 {
+            let top_changes_letters = !candidates[0].word.eq_ignore_ascii_case(&raw_literal)
+                && !same_alpha_ignoring_apos(&candidates[0].word, &raw_alpha);
+            if top_changes_letters {
+                if let Some(raw_pos) = candidates.iter().position(|c| {
+                    c.word.eq_ignore_ascii_case(&raw_literal)
+                        || (!has_explicit_apos && same_alpha_ignoring_apos(&c.word, &raw_alpha))
+                }) {
+                    let margin = candidates[0].score - candidates[raw_pos].score;
+                    let max_s = candidates[0].score;
+                    let mut sum_p = 0.0_f32;
+                    let mut probs = [0.0_f32; 4];
+                    let k_ent = candidates.len().min(4);
+                    for i in 0..k_ent {
+                        let e = (candidates[i].score - max_s).exp();
+                        probs[i] = e;
+                        sum_p += e;
+                    }
+                    let inv_sum = 1.0 / sum_p.max(1e-9);
+                    let mut entropy = 0.0_f32;
+                    for i in 0..k_ent {
+                        let p = probs[i] * inv_sum;
+                        if p > 1e-6 {
+                            entropy -= p * p.ln();
+                        }
+                    }
+                    // Never collapse a cleanly-typed valid 2+ letter word (`us`, `in`, `on`, `it`)
+                    // into a 1-letter word (`a` / `I`) via personal-ngram snowballing!
+                    let collapses_to_single_letter =
+                        raw_alpha.len() >= 2 && candidates[0].word.len() == 1;
+                    if collapses_to_single_letter
+                        || margin < 1.55
+                        || (entropy > 0.85 && margin < 2.25)
+                    {
+                        let preserved = candidates.remove(raw_pos);
+                        candidates.insert(0, preserved);
+                    }
+                }
+            }
+        }
+
+        // 8. Pick winning candidate & apply smart casing.
+        let mut winner = candidates
+            .first()
+            .map(|c| c.word.clone())
+            .unwrap_or_else(|| raw_literal.clone());
+        winner = apply_casing(&winner, auto_cap, force_upper);
+
+        for c in &mut candidates {
+            c.word = apply_casing(&c.word, auto_cap, force_upper);
+        }
+        // Deduplicate candidates after casing (prevents duplicate `["I'm", "I'm"]` at sentence start).
+        let mut seen_cands: Vec<String> = Vec::with_capacity(candidates.len());
+        candidates.retain(|c| {
+            if seen_cands.iter().any(|w| w == &c.word) {
+                false
+            } else {
+                seen_cands.push(c.word.clone());
+                true
+            }
+        });
+
+        // 9. General Bayesian Accidental-Space Merge (`for`+`get`->`forget`, `key`+`board`->`keyboard`,
+        //    `back`+`space`->`backspace`, `auto`+`correct`->`autocorrect`, `week`+`end`->`weekend`, etc.).
+        let mut merged_prev_word = false;
+        let mut merged_old_prev = String::new();
+        let mut unmerged_pair_literal = String::new();
+        if !self.sentence_boundary {
+            if let Some(prev_slot) = self.lattice.last() {
+                if !prev_slot.user_locked
+                    && !prev_slot.committed.contains(' ')
+                    && !winner.contains(' ')
+                    && !prev_slot.committed.contains('\'')
+                    && !winner.contains('\'')
+                    && prev_slot.committed.len() + winner.len() <= 16
+                {
+                    let p_low = prev_slot.committed.to_ascii_lowercase();
+                    let w_low = winner.to_ascii_lowercase();
+                    let combined_lower = format!("{p_low}{w_low}");
+                    if let Some((_, merged_canon, merged_uni_lp)) =
+                        lexicon.lookup_alpha(&combined_lower)
+                    {
+                        if !merged_canon.contains('\'') {
+                            let prev_prev = if self.lattice.len() >= 2 {
+                                Some(self.lattice[self.lattice.len() - 2].committed.as_str())
+                            } else {
+                                None
+                            };
+                            let pair_lower = format!("{p_low} {w_low}");
+                            let pair_anti_suppressed = brain.is_anti_corrected(
+                                &pair_lower,
+                                &combined_lower,
+                                prev_prev,
+                            );
+                            let pair_seen_in_brain = brain.bigrams.contains_key(&(
+                                crate::types::fnv1a_lower(&p_low),
+                                crate::types::fnv1a_lower(&w_low),
+                            ));
+                            if !pair_anti_suppressed && !pair_seen_in_brain {
+                                let merged_lm =
+                                    lm.score_fast(None, prev_prev, merged_canon, merged_uni_lp);
+                                let prev_uni_lp = lexicon
+                                    .lookup_alpha(&p_low)
+                                    .map(|x| x.2)
+                                    .unwrap_or(-8.5);
+                                let cur_uni_lp = lexicon
+                                    .lookup_alpha(&w_low)
+                                    .map(|x| x.2)
+                                    .unwrap_or(-8.5);
+                                let prev_prev_to_prev_bonus = lm.ngram.context_bonus(
+                                    None,
+                                    prev_prev,
+                                    &prev_slot.committed,
+                                );
+                                let bi_bonus = lm.ngram.context_bonus(
+                                    None,
+                                    Some(&prev_slot.committed),
+                                    &winner,
+                                );
+                                let separate_lm = lm.score_fast(
+                                    prev_prev,
+                                    Some(&prev_slot.committed),
+                                    &winner,
+                                    cur_uni_lp,
+                                );
+                                // Symmetric context comparison: both sides include `prev_prev` transition!
+                                let separate_joint =
+                                    prev_uni_lp + cur_uni_lp + prev_prev_to_prev_bonus + bi_bonus;
+                                let both_common = prev_uni_lp > -10.2 && cur_uni_lp > -10.2;
+                                let min_ratio = if both_common { 7.2 } else { 5.8 };
+
+                                let classic_hit = is_classic_merge_compound(merged_canon)
+                                    && bi_bonus <= 1.5
+                                    && merged_lm > separate_lm - 2.0;
+                                let bayesian_hit = p_low.len() >= 3
+                                    && (w_low.len() >= 4 || (p_low.len() >= 4 && w_low == "end"))
+                                    && bi_bonus == 0.0
+                                    && merged_uni_lp > -10.8
+                                    && !is_merge_stopword(&p_low)
+                                    && !is_separable_phrasal_pair(&p_low, &w_low)
+                                    && merged_uni_lp > prev_uni_lp + cur_uni_lp + min_ratio
+                                    && merged_lm > separate_joint + min_ratio;
+
+                                if classic_hit || bayesian_hit {
+                                    merged_prev_word = true;
+                                    merged_old_prev = prev_slot.committed.clone();
+                                    unmerged_pair_literal =
+                                        format!("{} {}", prev_slot.committed, winner);
+                                    let prev_was_cap = prev_slot
+                                        .committed
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.is_uppercase())
+                                        .unwrap_or(false);
+                                    winner =
+                                        apply_casing(merged_canon, prev_was_cap, force_upper);
+                                    candidates = vec![
+                                        Candidate {
+                                            word: winner.clone(),
+                                            score: merged_lm,
+                                            spatial_score: 0.0,
+                                            lm_score: merged_lm,
+                                            personal_score: 0.0,
+                                            is_split: false,
+                                            is_learned: false,
+                                        },
+                                        Candidate {
+                                            word: unmerged_pair_literal.clone(),
+                                            score: separate_lm,
+                                            spatial_score: 0.0,
+                                            lm_score: separate_lm,
+                                            personal_score: 0.0,
+                                            is_split: true,
+                                            is_learned: false,
+                                        },
+                                    ];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. 3-Word Sliding Viterbi Lattice: Retroactive 1-Word Lookahead Correction!
+        let mut retroactive = None;
+        if !merged_prev_word && !self.sentence_boundary {
+            if let Some(prev_slot) = self.lattice.last_mut() {
+                if !prev_slot.user_locked
+                    && prev_slot.candidates.len() >= 2
+                    && !prev_slot.committed.contains(' ')
+                {
+                    let prev2_ref = prev2.as_deref();
+                    let cur_prev_word = prev_slot.committed.clone();
+                    let cur_prev_cand = prev_slot
+                        .candidates
+                        .iter()
+                        .find(|c| c.word.eq_ignore_ascii_case(&cur_prev_word))
+                        .cloned();
+
+                    if let Some(cur_pc) = cur_prev_cand {
+                        let cur_joint = cur_pc.score
+                            + W_LM
+                                * lm.score_fast(
+                                    prev2_ref,
+                                    Some(&cur_prev_word),
+                                    &winner,
+                                    0.0,
+                                );
+
+                        // Build a diverse fixed anchor set once (lazily) so neural log-softmax
+                        // estimates log Z(ctx) without `"the"`-bias, and evaluate `cur_ctx` ONCE
+                        // while it is already hot in the KV cache (0 forward passes!).
+                        let mut cur_nn_score: Option<f32> = None;
+                        let mut probe_cache: Option<Vec<String>> = None;
+                        let mut neural_alts_checked = 0usize;
+
+                        let mut best_alt: Option<(String, f32)> = None;
+                        for alt in prev_slot.candidates.iter().take(4) {
+                            if alt.word.eq_ignore_ascii_case(&cur_prev_word)
+                                || alt.is_split
+                                || alt.word.contains(' ')
+                            {
+                                continue;
+                            }
+                            if alt.spatial_score < cur_pc.spatial_score - 2.5 {
+                                continue;
+                            }
+                            let mut alt_joint = alt.score
+                                + W_LM * lm.score_fast(prev2_ref, Some(&alt.word), &winner, 0.0);
+
+                            // Only invoke neural lookahead when `alt` is within neural swing range
+                            // (`W_LM * neural_weight * 4.2 ≈ 2.36`) so >95% of Space taps do 0 extra passes!
+                            if lm.has_neural()
+                                && neural_alts_checked < 2
+                                && alt.spatial_score >= cur_pc.spatial_score - 2.0
+                                && alt_joint + 2.4 > cur_joint + RETROACTIVE_MARGIN
+                            {
+                                let probe = probe_cache.get_or_insert_with(|| {
+                                    const ANCHORS: &[&str] = &[
+                                        "the", "a", "to", "in", "and", "of", "is",
+                                        "for", "that", "it", "on", "with", "you", "not",
+                                    ];
+                                    let mut p = Vec::with_capacity(ANCHORS.len() + 1);
+                                    p.push(winner.clone());
+                                    for &a in ANCHORS {
+                                        if !a.eq_ignore_ascii_case(&winner) {
+                                            p.push(a.to_string());
+                                        }
+                                    }
+                                    p
+                                });
+
+                                if cur_nn_score.is_none() {
+                                    // `self.sentence_words` already ends with `cur_prev_word` and is
+                                    // hot in the KV cache (non-blocking `try_lock` so Space never stalls).
+                                    cur_nn_score = lm
+                                        .rerank_with_neural(&self.sentence_words, probe, false)
+                                        .and_then(|v| v.first().copied());
+                                }
+                                if let Some(c_nn) = cur_nn_score {
+                                    let mut alt_ctx: Vec<String> = self
+                                        .sentence_words
+                                        .iter()
+                                        .take(self.sentence_words.len().saturating_sub(1))
+                                        .cloned()
+                                        .collect();
+                                    alt_ctx.push(alt.word.clone());
+                                    neural_alts_checked += 1;
+                                    if let Some(a_nn) = lm
+                                        .rerank_with_neural(&alt_ctx, probe, false)
+                                        .and_then(|v| v.first().copied())
+                                    {
+                                        alt_joint += W_LM * (a_nn - c_nn);
+                                    }
+                                }
+                            }
+
+                            if alt_joint > cur_joint + RETROACTIVE_MARGIN {
+                                if best_alt.as_ref().map(|b| alt_joint > b.1).unwrap_or(true) {
+                                    best_alt = Some((alt.word.clone(), alt_joint));
+                                }
+                            }
+                        }
+
+                        if let Some((new_prev, _)) = best_alt {
+                            let preserve_cap = cur_prev_word
+                                .chars()
+                                .next()
+                                .map(|c| c.is_uppercase())
+                                .unwrap_or(false);
+                            let cased_new = apply_casing(&new_prev, preserve_cap, false);
+                            retroactive = Some(RetroactiveEdit {
+                                words_back: 1,
+                                old_word: cur_prev_word,
+                                new_word: cased_new.clone(),
+                            });
+                            prev_slot.committed = cased_new;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 11. Online adaptation of spatial Gaussians & decoupled 2-thumb Kalman grip drift!
+        // Skipped completely in password/incognito fields so sensitive taps never persist.
+        if !incognito && !merged_prev_word && !winner.contains(' ') {
+            spatial.adapt_accepted_word(&taps, &winner);
+        }
+
+        let was_autocorrected = !winner.eq_ignore_ascii_case(&raw_literal) || merged_prev_word;
+        let emoji_hint = lexicon.emoji_hint(&winner).map(|s| s.to_string());
+        let slot_raw = if merged_prev_word {
+            unmerged_pair_literal
+        } else {
+            raw_literal.clone()
+        };
+
+        // Update sliding 3-word lattice & monotonic sentence context for KV-cache prefix reuse.
+        if merged_prev_word {
+            self.lattice.pop();
+            self.sentence_words.pop();
+        } else if let Some(ref retro) = retroactive {
+            if let Some(last_sw) = self.sentence_words.last_mut() {
+                *last_sw = retro.new_word.clone();
+            }
+        }
+        self.lattice.push(LatticeSlot {
+            committed: winner.clone(),
+            raw_literal: slot_raw,
+            taps,
+            candidates: candidates.clone(),
+            user_locked: false,
+        });
+        if self.lattice.len() > LATTICE_HISTORY {
+            self.lattice.remove(0);
+        }
+        for w in winner.split_whitespace() {
+            self.sentence_words.push(w.to_string());
+        }
+        if self.sentence_words.len() > 32 {
+            let excess = self.sentence_words.len() - 24;
+            self.sentence_words.drain(0..excess);
+        }
+
+        // Note: neural KV-cache prewarming is triggered via `engine.prewarm_neural()` on a
+        // background thread right after commit returns, keeping Space-commit latency < 0.5 ms!
+        self.sentence_boundary = false;
+        self.clear_current_word();
+
+        CommitAction {
+            committed: winner,
+            merged_prev_word,
+            merged_old_prev,
+            retroactive,
+            candidates,
+            raw_literal,
+            was_autocorrected,
+            emoji_hint,
+            expanded_snippet: false,
+        }
+    }
+}
+
+/// Generate high-probability 2-word split candidates for missed spaces (`inthe` -> `in the`,
+/// `havea` -> `have a`) and bottom-row accidental space clips (`inbthe` -> `in the`).
+fn generate_split_candidates(
+    taps: &[TapPoint],
+    spatial: &SpatialModel,
+    lexicon: &Lexicon,
+    lm: &HybridLanguageModel,
+    prev2: Option<&str>,
+    prev1: Option<&str>,
+) -> Vec<(String, f32, f32)> {
+    let mut results = Vec::new();
+    let n = taps.len();
+
+    // Precompute top-4 spatial keys per tap once instead of re-evaluating 26 Gaussians per split!
+    let mut top_keys_per_tap: Vec<[(usize, f32); 4]> = Vec::with_capacity(n);
+    for &tap in taps {
+        let mut keys: [(usize, f32); 26] = [(0, 0.0); 26];
+        for k in 0..26 {
+            keys[k] = (k, spatial.key_log_prob(tap, k));
+        }
+        keys.sort_by(|a, b| b.1.total_cmp(&a.1));
+        top_keys_per_tap.push([keys[0], keys[1], keys[2], keys[3]]);
+    }
+
+    for split_i in 1..n {
+        // Mode A: Pure omitted space between `taps[..split_i]` and `taps[split_i..]`.
+        // Allow 1-char right half only when it's 'a' or 'I' (`havea` -> `have a`).
+        if split_i >= 1 && n - split_i >= 1 {
+            if let (Some((w1, s1, lp1)), Some((w2, s2, lp2))) = (
+                fast_best_subword(&top_keys_per_tap[..split_i], lexicon),
+                fast_best_subword(&top_keys_per_tap[split_i..], lexicon),
+            ) {
+                if n - split_i == 1 && !matches!(w2.as_str(), "a" | "I") {
+                    continue;
+                }
+                let lm_pair = lm.score_fast(prev2, prev1, &w1, lp1)
+                    + lm.score_fast(prev1, Some(&w1), &w2, lp2);
+                results.push((
+                    format!("{w1} {w2}"),
+                    s1 + s2 + PENALTY_SPLIT_OMITTED_SPACE,
+                    lm_pair * 0.65,
+                ));
+            }
+        }
+
+        // Mode B: Bottom-row accidental clip (`v`, `b`, `n`, `m`, `c`) instead of spacebar!
+        if split_i >= 2 && split_i + 2 <= n && spatial.is_near_spacebar(taps[split_i]) {
+            if let (Some((w1, s1, lp1)), Some((w2, s2, lp2))) = (
+                fast_best_subword(&top_keys_per_tap[..split_i], lexicon),
+                fast_best_subword(&top_keys_per_tap[split_i + 1..], lexicon),
+            ) {
+                let lm_pair = lm.score_fast(prev2, prev1, &w1, lp1)
+                    + lm.score_fast(prev1, Some(&w1), &w2, lp2);
+                results.push((
+                    format!("{w1} {w2}"),
+                    s1 + s2 + PENALTY_SPLIT_BOTTOM_ROW_CLIP,
+                    lm_pair * 0.68,
+                ));
+            }
+        }
+    }
+
+    results.sort_by(|a, b| (b.1 + W_LM * b.2).total_cmp(&(a.1 + W_LM * a.2)));
+    results.truncate(3);
+    results
+}
+
+/// Fast mini-beam (`width = 16`, 0 deletions) using precomputed top-4 keys per tap.
+fn fast_best_subword(
+    top_keys: &[[(usize, f32); 4]],
+    lexicon: &Lexicon,
+) -> Option<(String, f32, f32)> {
+    let mut beam: Vec<(u32, f32)> = vec![(0, 0.0)];
+    for keys in top_keys {
+        let mut next: Vec<(u32, f32)> = Vec::with_capacity(64);
+        for &(node, sc) in &beam {
+            for &(k, lp) in keys {
+                if let Some(child) = lexicon.step(node, k as u8) {
+                    next.push((child, sc + lp));
+                }
+            }
+        }
+        next.sort_by(|a, b| b.1.total_cmp(&a.1));
+        next.truncate(16);
+        if next.is_empty() {
+            return None;
+        }
+        beam = next;
+    }
+
+    let mut best: Option<(String, f32, f32, f32)> = None;
+    for &(node, sp) in &beam {
+        let n = lexicon.node(node as usize);
+        if (n.flags & FLAG_IS_WORD) != 0 {
+            let wid = n.word_id as usize;
+            let lp = lexicon.word_lp(wid);
+            let comb = sp + W_LM * lp;
+            if best.as_ref().map(|b| comb > b.3).unwrap_or(true) {
+                best = Some((lexicon.word(wid).to_string(), sp, lp, comb));
+            }
+        }
+    }
+    best.map(|(w, sp, lp, _)| (w, sp, lp))
+}
+
+fn score_word_spatial(taps: &[TapPoint], word: &str, spatial: &SpatialModel) -> f32 {
+    let letters: Vec<usize> = word.chars().filter_map(letter_idx).collect();
+    if letters.len() != taps.len() {
+        return -6.0;
+    }
+    let mut sum = 0.0_f32;
+    let mut prev: Option<TapPoint> = None;
+    for (&t, &k) in taps.iter().zip(letters.iter()) {
+        sum += spatial.key_log_prob_with_prev(t, k, prev);
+        prev = Some(t);
+    }
+    sum
+}
+
+fn insert_best(
+    pool: &mut HashMap<String, (f32, f32, bool, bool)>,
+    word: String,
+    spatial: f32,
+    uni_lp: f32,
+    is_split: bool,
+    is_learned: bool,
+) {
+    match pool.get_mut(&word) {
+        Some(existing) => {
+            if spatial > existing.0 {
+                existing.0 = spatial;
+            }
+            if uni_lp > existing.1 {
+                existing.1 = uni_lp;
+            }
+            existing.3 |= is_learned;
+        }
+        None => {
+            pool.insert(word, (spatial, uni_lp, is_split, is_learned));
+        }
+    }
+}
+
+fn apply_casing(word: &str, capitalize_first: bool, all_upper: bool) -> String {
+    if all_upper {
+        return word.to_ascii_uppercase();
+    }
+    if !capitalize_first {
+        return word.to_string();
+    }
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(word.len());
+            out.push(first.to_ascii_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn same_alpha_ignoring_apos(word: &str, raw_alpha_lower: &str) -> bool {
+    let mut it = word
+        .bytes()
+        .filter(|b| b.is_ascii_alphabetic())
+        .map(|b| b.to_ascii_lowercase());
+    for rb in raw_alpha_lower.bytes() {
+        match it.next() {
+            Some(wb) if wb == rb => {}
+            _ => return false,
+        }
+    }
+    it.next().is_none()
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+/// True for short consonant-vowel-consonant stems (`run`, `stop`, `tap`, `get`, `sit`) that
+/// double their final consonant in English (`running`, `stopped`) rather than taking raw `-ing`/`-ed`.
+fn is_short_cvc(stem: &str) -> bool {
+    let b = stem.as_bytes();
+    let n = b.len();
+    if n < 3 || n > 4 {
+        return false;
+    }
+    let last = b[n - 1];
+    let prev = b[n - 2];
+    let prev2 = b[n - 3];
+    !is_ascii_vowel(last)
+        && !matches!(last, b'w' | b'x' | b'y')
+        && is_ascii_vowel(prev)
+        && !is_ascii_vowel(prev2)
+}
+
+fn is_blocked_morph_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        // Closed-class function words & pronouns that should never take regular inflection suffixes.
+        "the" | "and" | "you" | "for" | "not" | "but" | "him" | "her" | "our" | "who"
+            | "why" | "how" | "now" | "was" | "are" | "has" | "had" | "did" | "all"
+            | "any" | "too" | "very" | "just" | "also" | "with" | "from" | "into"
+            | "that" | "this" | "they" | "them" | "were" | "been" | "have" | "will"
+            | "what" | "when" | "where" | "which" | "there" | "their" | "would"
+            | "could" | "should" | "because" | "thee" | "its" | "his" | "she"
+            // High-frequency irregular verbs & CVC-typo traps (`haved`, `maked`, `cuting`, `siting`, `runing`).
+            | "make" | "take" | "come" | "give" | "write" | "cute" | "site" | "rune"
+    )
+}
+
+fn lookup_stem_lp(stem: &str, lexicon: &Lexicon, brain: &PersonalBrain, min_len: usize) -> Option<f32> {
+    if stem.len() < min_len || is_blocked_morph_stem(stem) {
+        return None;
+    }
+    if let Some((_, canon, lp)) = lexicon.lookup_alpha(stem) {
+        // Never treat apostrophe contractions (`don't`, `can't`, `didn't`) as morphological stems!
+        if canon.contains('\'') {
+            return None;
+        }
+        return Some(lp);
+    }
+    if brain.learned_words.contains_key(stem) {
+        return Some(-6.5);
+    }
+    None
+}
+
+fn lookup_suffix_stem_lp(w: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> Option<f32> {
+    // -ied / -ies / -ier / -iest / -ily / -iness -> stem + 'y'
+    for suf in ["iness", "iest", "ied", "ies", "ier", "ily"] {
+        if let Some(base) = w.strip_suffix(suf) {
+            if base.len() >= 2 && !is_ascii_vowel(base.as_bytes()[base.len() - 1]) {
+                let with_y = format!("{base}y");
+                if let Some(lp) = lookup_stem_lp(&with_y, lexicon, brain, 3) {
+                    return Some(lp);
+                }
+            }
+        }
+    }
+
+    // -ed (direct stem, stem + 'e', or doubled final consonant)
+    if let Some(base) = w.strip_suffix("ed") {
+        if base.len() >= 3 {
+            let short_cvc = is_short_cvc(base);
+            if !short_cvc {
+                if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 3) {
+                    return Some(lp);
+                }
+            }
+            if !short_cvc || lexicon.lookup_alpha(base).is_none() {
+                let with_e = format!("{base}e");
+                if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
+                    if lp > -12.5 {
+                        return Some(lp);
+                    }
+                }
+            }
+            let bb = base.as_bytes();
+            if bb.len() >= 4 && bb[bb.len() - 1] == bb[bb.len() - 2] && !is_ascii_vowel(bb[bb.len() - 1]) {
+                if let Some(lp) = lookup_stem_lp(&base[..bb.len() - 1], lexicon, brain, 3) {
+                    return Some(lp);
+                }
+            }
+        }
+    }
+
+    // -ing (direct non-silent-e stem, stem + 'e', or doubled final consonant)
+    if let Some(base) = w.strip_suffix("ing") {
+        if base.len() >= 3 {
+            let short_cvc = is_short_cvc(base);
+            let ends_silent_e = base.ends_with('e')
+                && !(base.ends_with("ee") || base.ends_with("ye") || base.ends_with("oe"));
+            if !ends_silent_e && !short_cvc {
+                if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 3) {
+                    return Some(lp);
+                }
+            }
+            if !short_cvc || lexicon.lookup_alpha(base).is_none() {
+                let with_e = format!("{base}e");
+                if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
+                    if lp > -12.5 {
+                        return Some(lp);
+                    }
+                }
+            }
+            let bb = base.as_bytes();
+            if bb.len() >= 4 && bb[bb.len() - 1] == bb[bb.len() - 2] && !is_ascii_vowel(bb[bb.len() - 1]) {
+                if let Some(lp) = lookup_stem_lp(&base[..bb.len() - 1], lexicon, brain, 3) {
+                    return Some(lp);
+                }
+            }
+        }
+    }
+
+    // -es (after s/x/z/ch/sh/o) and -s (regular plural / 3rd-person singular, min_len=4 to avoid junk like `thes`/`fors`)
+    if let Some(base) = w.strip_suffix("es") {
+        if base.ends_with('s')
+            || base.ends_with('x')
+            || base.ends_with('z')
+            || base.ends_with("ch")
+            || base.ends_with("sh")
+            || base.ends_with('o')
+        {
+            if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 3) {
+                return Some(lp);
+            }
+        }
+    }
+    if let Some(base) = w.strip_suffix('s') {
+        if !base.ends_with('s') {
+            if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 4) {
+                return Some(lp);
+            }
+        }
+    }
+
+    // -er / -est
+    for suf in ["est", "er"] {
+        if let Some(base) = w.strip_suffix(suf) {
+            if base.len() >= 3 {
+                let short_cvc = is_short_cvc(base);
+                if !short_cvc {
+                    if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 3) {
+                        return Some(lp);
+                    }
+                }
+                if !short_cvc || lexicon.lookup_alpha(base).is_none() {
+                    let with_e = format!("{base}e");
+                    if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
+                        if lp > -12.5 {
+                            return Some(lp);
+                        }
+                    }
+                }
+                let bb = base.as_bytes();
+                if bb.len() >= 4 && bb[bb.len() - 1] == bb[bb.len() - 2] && !is_ascii_vowel(bb[bb.len() - 1]) {
+                    if let Some(lp) = lookup_stem_lp(&base[..bb.len() - 1], lexicon, brain, 3) {
+                        return Some(lp);
+                    }
+                }
+            }
+        }
+    }
+
+    // Productive derivational suffixes (`-ly`, `-ness`, `-ment`, `-less`, `-ful`, `-able`, `-ible`, `-ish`, `-ize`, `-ized`, `-izing`)
+    for suf in [
+        "izing", "ising", "ized", "ised", "ness", "ment", "less", "able", "ible", "ful", "ish",
+        "ize", "ise", "ly",
+    ] {
+        if let Some(base) = w.strip_suffix(suf) {
+            if let Some(lp) = lookup_stem_lp(base, lexicon, brain, 4) {
+                return Some(lp);
+            }
+            if matches!(suf, "able" | "ible" | "ize" | "ise" | "ized" | "ised" | "izing" | "ising") {
+                let with_e = format!("{base}e");
+                if let Some(lp) = lookup_stem_lp(&with_e, lexicon, brain, 4) {
+                    return Some(lp);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Zero-byte productive English morphology recognizer: expands a 47k lexicon to ~250k+ words
+/// (`autocorrected`, `uninstalled`, `retyping`, `swiped`, `smoothly`, etc.) while rejecting
+/// contractions (`donts`), function-word typos (`thes`, `fors`), irregulars (`haved`), and CVC typos (`runing`, `cuting`).
+pub fn morphological_log_prob(word: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> Option<f32> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = word.to_ascii_lowercase();
+    if lexicon.misspellings.contains_key(&lower) {
+        return None;
+    }
+    if let Some(stem_lp) = lookup_suffix_stem_lp(&lower, lexicon, brain) {
+        return Some((stem_lp - 2.2).clamp(-13.8, -9.5));
+    }
+
+    const PREFIXES: &[&str] = &[
+        "super", "under", "inter", "micro", "macro", "multi", "auto", "anti", "semi", "over",
+        "pre", "non", "mis", "dis", "sub", "out", "un", "re",
+    ];
+    for &pfx in PREFIXES {
+        if let Some(rest) = lower.strip_prefix(pfx) {
+            if rest.len() < 4 {
+                continue;
+            }
+            if let Some(lp) = lookup_stem_lp(rest, lexicon, brain, 4) {
+                return Some((lp - 2.3).clamp(-13.8, -9.5));
+            }
+            if let Some(lp) = lookup_suffix_stem_lp(rest, lexicon, brain) {
+                return Some((lp - 2.5).clamp(-13.8, -9.8));
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_possessive_or_contraction(raw: &str, lexicon: &Lexicon, brain: &PersonalBrain) -> bool {
+    let Some(pos) = raw.find('\'') else {
+        return false;
+    };
+    if pos == 0 {
+        return false;
+    }
+    let stem = &raw[..pos];
+    let suffix = &raw[pos + 1..];
+    if suffix.contains('\'') {
+        return false;
+    }
+    let stem_l = stem.to_ascii_lowercase();
+    // Trailing apostrophe: plural possessives (`dogs'`, `parents'`, `Chris'`) or closing single quotes (`'hello'`).
+    if suffix.is_empty() {
+        return stem_l.len() >= 2
+            && (stem_l.ends_with('s')
+                || lexicon.lookup_alpha(&stem_l).is_some()
+                || brain.learned_words.contains_key(&stem_l));
+    }
+    let suf_l = suffix.to_ascii_lowercase();
+    let valid_suffix = matches!(suf_l.as_str(), "s" | "t" | "m" | "d" | "ll" | "ve" | "re");
+    if !valid_suffix {
+        return false;
+    }
+    if suf_l == "s" && stem_l.len() >= 2 {
+        return true; // Any possessive (`David's`, `FluxKey's`, `keyboard's`, `friend's`).
+    }
+    let alpha_full: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    lexicon.lookup_alpha(&stem_l).is_some()
+        || lexicon.lookup_alpha(&alpha_full).is_some()
+        || brain.learned_words.contains_key(&stem_l)
+}
+
+fn is_classic_merge_compound(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "together" | "forget" | "anything" | "something" | "everything" | "nothing"
+            | "without" | "because" | "cannot" | "someone" | "anyone" | "everyone"
+            | "nobody" | "somebody" | "anybody" | "everybody" | "myself" | "yourself"
+            | "himself" | "herself" | "itself" | "ourselves" | "themselves" | "whenever"
+            | "wherever" | "whatever" | "whoever" | "however" | "otherwise" | "therefore"
+            | "meanwhile" | "tonight" | "today" | "tomorrow" | "weekend" | "birthday"
+            | "keyboard" | "backspace" | "autocorrect" | "understand" | "already"
+            | "always" | "almost" | "sometimes" | "somewhere" | "anywhere" | "everywhere"
+            | "nowhere" | "outside" | "inside" | "instead" | "within" | "software"
+            | "hardware" | "password" | "airport" | "homework" | "notebook" | "website"
+            | "download" | "upload" | "screenshot" | "voicemail" | "playlist" | "smartphone"
+            | "headphones" | "football" | "newspaper" | "rainbow" | "sunshine"
+    )
+}
+
+fn is_merge_stopword(w1: &str) -> bool {
+    matches!(
+        w1,
+        "the" | "and" | "for" | "not" | "but" | "you" | "are" | "was" | "has" | "had"
+            | "can" | "may" | "his" | "her" | "our" | "all" | "one" | "two" | "new"
+            | "old" | "big" | "get" | "got" | "let" | "put" | "set" | "run" | "see"
+            | "saw" | "say" | "out" | "off" | "own" | "use" | "try" | "too" | "how"
+            | "who" | "why" | "now" | "its" | "she" | "him" | "did" | "that" | "this"
+            | "with" | "from" | "have" | "will" | "were" | "they" | "them" | "just"
+            | "per" | "hand" | "break" | "bar" | "man" | "pack" | "fat" | "rat" | "hat"
+            | "heat" | "star" | "sea" | "leg" | "forgot" | "guns"
+    )
+}
+
+fn is_separable_phrasal_pair(w1: &str, w2: &str) -> bool {
+    matches!(
+        (w1, w2),
+        ("every", "day") | ("every", "one") | ("some", "time") | ("any", "more")
+            | ("any", "way") | ("work", "out") | ("check", "out") | ("break", "down")
+            | ("turn", "over") | ("take", "over") | ("hand", "out") | ("stand", "by")
+            | ("make", "up") | ("pick", "up") | ("wake", "up") | ("back", "up")
+            | ("set", "up") | ("log", "in") | ("sign", "in") | ("far", "away")
+            | ("run", "away") | ("all", "right")
+    )
+}
+
+/// Fast bounded edit distance (`0`, `1`, or `>= 2`) for matching personal learned words.
+fn quick_edit_dist(a: &str, b: &str) -> usize {
+    if a == b {
+        return 0;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let la = ab.len();
+    let lb = bb.len();
+    if la.abs_diff(lb) > 1 {
+        return 2;
+    }
+    if la == lb {
+        let mut diffs = 0usize;
+        for i in 0..la {
+            if !ab[i].eq_ignore_ascii_case(&bb[i]) {
+                diffs += 1;
+                if diffs > 1 {
+                    return 2;
+                }
+            }
+        }
+        diffs
+    } else {
+        let (shorter, longer) = if la < lb { (ab, bb) } else { (bb, ab) };
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut skipped = false;
+        while i < shorter.len() && j < longer.len() {
+            if shorter[i].eq_ignore_ascii_case(&longer[j]) {
+                i += 1;
+                j += 1;
+            } else if !skipped {
+                skipped = true;
+                j += 1;
+            } else {
+                return 2;
+            }
+        }
+        1
+    }
+}

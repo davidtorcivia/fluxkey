@@ -1,0 +1,409 @@
+package dev.fluxkey.ime
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Build
+
+data class KeyboardTheme(
+    val name: String,
+    val bgColor: Int,
+    val keyBgColor: Int,
+    val specialKeyBgColor: Int,
+    val keyPressedBgColor: Int,
+    val keyTextColor: Int,
+    val hintTextColor: Int,
+    val accentColor: Int,
+    val hudBgColor: Int,
+    val trailColor: Int,
+    val isLight: Boolean = false,
+)
+
+object FluxThemes {
+    val ALL = listOf(
+        KeyboardTheme(
+            name = "Midnight Carbon",
+            bgColor = 0xFF0E1016.toInt(),
+            keyBgColor = 0xFF1A1E29.toInt(),
+            specialKeyBgColor = 0xFF141822.toInt(),
+            keyPressedBgColor = 0xFF2B3548.toInt(),
+            keyTextColor = 0xFFF2F5FA.toInt(),
+            hintTextColor = 0xFF7D889E.toInt(),
+            accentColor = 0xFF5CE1E6.toInt(),
+            hudBgColor = 0xEB161A25.toInt(),
+            trailColor = 0x805CE1E6.toInt(),
+        ),
+        KeyboardTheme(
+            name = "True AMOLED",
+            bgColor = 0xFF000000.toInt(),
+            keyBgColor = 0xFF0D0E12.toInt(),
+            specialKeyBgColor = 0xFF07080A.toInt(),
+            keyPressedBgColor = 0xFF1E222E.toInt(),
+            keyTextColor = 0xFFFFFFFF.toInt(),
+            hintTextColor = 0xFF6B7280.toInt(),
+            accentColor = 0xFF8B7CFF.toInt(),
+            hudBgColor = 0xF211131A.toInt(),
+            trailColor = 0x808B7CFF.toInt(),
+        ),
+        KeyboardTheme(
+            name = "Arctic Slate",
+            bgColor = 0xFFE8ECF2.toInt(),
+            keyBgColor = 0xFFFFFFFF.toInt(),
+            specialKeyBgColor = 0xFFD5DCE6.toInt(),
+            keyPressedBgColor = 0xFFBFD4F5.toInt(),
+            keyTextColor = 0xFF141821.toInt(),
+            hintTextColor = 0xFF647084.toInt(),
+            accentColor = 0xFF0077CC.toInt(),
+            hudBgColor = 0xF2FFFFFF.toInt(),
+            trailColor = 0x700077CC.toInt(),
+            isLight = true,
+        ),
+        // Virtual theme slots resolved dynamically via `resolve(context, id)`:
+        KeyboardTheme(
+            name = "Auto (System)",
+            bgColor = 0xFF0E1016.toInt(),
+            keyBgColor = 0xFF1A1E29.toInt(),
+            specialKeyBgColor = 0xFF141822.toInt(),
+            keyPressedBgColor = 0xFF2B3548.toInt(),
+            keyTextColor = 0xFFF2F5FA.toInt(),
+            hintTextColor = 0xFF7D889E.toInt(),
+            accentColor = 0xFF5CE1E6.toInt(),
+            hudBgColor = 0xEB161A25.toInt(),
+            trailColor = 0x805CE1E6.toInt(),
+        ),
+        KeyboardTheme(
+            name = "Dynamic Monet",
+            bgColor = 0xFF12141A.toInt(),
+            keyBgColor = 0xFF202532.toInt(),
+            specialKeyBgColor = 0xFF171B25.toInt(),
+            keyPressedBgColor = 0xFF313B50.toInt(),
+            keyTextColor = 0xFFF2F5FA.toInt(),
+            hintTextColor = 0xFF8C97AB.toInt(),
+            accentColor = 0xFF7CC8FF.toInt(),
+            hudBgColor = 0xEB181D29.toInt(),
+            trailColor = 0x807CC8FF.toInt(),
+        ),
+    )
+
+    const val ID_AUTO = 3
+    const val ID_DYNAMIC = 4
+
+    fun byId(id: Int): KeyboardTheme = ALL[id.coerceIn(0, ALL.lastIndex)]
+
+    /** Resolve live theme respecting Android system Dark/Light mode and Material You Monet wallpaper tokens (API 31+). */
+    fun resolve(context: Context, id: Int): KeyboardTheme {
+        val isNight = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return when (id) {
+            ID_AUTO -> if (isNight) ALL[0] else ALL[2]
+            ID_DYNAMIC -> buildMonetTheme(context, isNight)
+            else -> byId(id)
+        }
+    }
+
+    private fun buildMonetTheme(context: Context, isNight: Boolean): KeyboardTheme {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return if (isNight) ALL[0] else ALL[2]
+        }
+        return runCatching {
+            if (isNight) {
+                val bg = context.getColor(android.R.color.system_neutral1_900)
+                val key = context.getColor(android.R.color.system_neutral1_800)
+                val special = context.getColor(android.R.color.system_neutral2_800)
+                val pressed = context.getColor(android.R.color.system_accent2_700)
+                val text = context.getColor(android.R.color.system_neutral1_50)
+                val hint = context.getColor(android.R.color.system_neutral2_300)
+                val accent = context.getColor(android.R.color.system_accent1_300)
+                val hud = (0xEB shl 24) or (key and 0x00FFFFFF)
+                val trail = (0x80 shl 24) or (accent and 0x00FFFFFF)
+                KeyboardTheme(
+                    name = "Dynamic Monet",
+                    bgColor = bg,
+                    keyBgColor = key,
+                    specialKeyBgColor = special,
+                    keyPressedBgColor = pressed,
+                    keyTextColor = text,
+                    hintTextColor = hint,
+                    accentColor = accent,
+                    hudBgColor = hud,
+                    trailColor = trail,
+                    isLight = false,
+                )
+            } else {
+                val bg = context.getColor(android.R.color.system_neutral1_100)
+                val key = context.getColor(android.R.color.system_neutral1_10)
+                val special = context.getColor(android.R.color.system_neutral2_200)
+                val pressed = context.getColor(android.R.color.system_accent1_200)
+                val text = context.getColor(android.R.color.system_neutral1_900)
+                val hint = context.getColor(android.R.color.system_neutral2_600)
+                val accent = context.getColor(android.R.color.system_accent1_600)
+                val hud = (0xF2 shl 24) or (key and 0x00FFFFFF)
+                val trail = (0x70 shl 24) or (accent and 0x00FFFFFF)
+                KeyboardTheme(
+                    name = "Dynamic Monet",
+                    bgColor = bg,
+                    keyBgColor = key,
+                    specialKeyBgColor = special,
+                    keyPressedBgColor = pressed,
+                    keyTextColor = text,
+                    hintTextColor = hint,
+                    accentColor = accent,
+                    hudBgColor = hud,
+                    trailColor = trail,
+                    isLight = true,
+                )
+            }
+        }.getOrElse { if (isNight) ALL[0] else ALL[2] }
+    }
+}
+
+enum class ColorPopMode {
+    RAINBOW_PER_TAP,
+    CHAMELEON_APP,
+    PRISM_GRADIENT,
+    SOLID,
+}
+
+data class ColorPopPalette(
+    val name: String,
+    val mode: ColorPopMode,
+    val previewColor: Int,
+    val stops: IntArray,
+)
+
+object ColorPopPalettes {
+    val ALL = listOf(
+        ColorPopPalette(
+            name = "Rainbow",
+            mode = ColorPopMode.RAINBOW_PER_TAP,
+            previewColor = 0xFFFB7185.toInt(),
+            stops = intArrayOf(0xFFFB7185.toInt()),
+        ),
+        ColorPopPalette(
+            name = "Chameleon",
+            mode = ColorPopMode.CHAMELEON_APP,
+            previewColor = 0xFF34D399.toInt(),
+            stops = intArrayOf(0xFF34D399.toInt()),
+        ),
+        ColorPopPalette(
+            name = "Prism",
+            mode = ColorPopMode.PRISM_GRADIENT,
+            previewColor = 0xFF5CE1E6.toInt(),
+            stops = intArrayOf(
+                0xFF38BDF8.toInt(),
+                0xFF818CF8.toInt(),
+                0xFFC084FC.toInt(),
+                0xFFFB7185.toInt(),
+                0xFFFBBF24.toInt(),
+            ),
+        ),
+        ColorPopPalette(
+            name = "Cyan",
+            mode = ColorPopMode.SOLID,
+            previewColor = 0xFF38E8F0.toInt(),
+            stops = intArrayOf(0xFF38E8F0.toInt()),
+        ),
+        ColorPopPalette(
+            name = "Violet",
+            mode = ColorPopMode.SOLID,
+            previewColor = 0xFFA78BFA.toInt(),
+            stops = intArrayOf(0xFFA78BFA.toInt()),
+        ),
+        ColorPopPalette(
+            name = "Ember",
+            mode = ColorPopMode.SOLID,
+            previewColor = 0xFFFF6B4A.toInt(),
+            stops = intArrayOf(0xFFFF6B4A.toInt()),
+        ),
+    )
+
+    fun byId(id: Int): ColorPopPalette = ALL[id.coerceIn(0, ALL.lastIndex)]
+
+    /** Adapt pop luminance so colors stay crisp and legible on Arctic Slate light keys/HUD. */
+    fun adaptForTheme(color: Int, isLightTheme: Boolean): Int {
+        if (!isLightTheme) return color
+        val hsv = FloatArray(3)
+        Color.colorToHSV(color, hsv)
+        hsv[1] = hsv[1].coerceAtLeast(0.76f)
+        hsv[2] = hsv[2].coerceAtMost(0.66f)
+        return Color.HSVToColor(hsv)
+    }
+
+    /** Vibrant HSV rainbow color stepped smoothly per key tap (+31° stride so consecutive taps always pop!). */
+    fun rainbowForTapIndex(tapIndex: Int, isLightTheme: Boolean = false): Int {
+        val hue = ((tapIndex * 31) % 360).toFloat()
+        return if (isLightTheme) {
+            Color.HSVToColor(floatArrayOf(hue, 0.84f, 0.66f))
+        } else {
+            Color.HSVToColor(floatArrayOf(hue, 0.78f, 1.0f))
+        }
+    }
+
+    /** Chameleon Mode: matches current foreground app's signature color or Material You dynamic wallpaper accent! */
+    fun chameleonForApp(context: Context, packageName: String?, isLightTheme: Boolean = false): Int {
+        val p = (packageName ?: "").lowercase()
+        val raw = when {
+            p.contains("whatsapp") -> 0xFF25D366.toInt()
+            p.contains("instagram") -> 0xFFF43F5E.toInt()
+            p.contains("slack") -> 0xFFE879F9.toInt()
+            p.contains("discord") -> 0xFF818CF8.toInt()
+            p.contains("telegram") || p.contains("signal") -> 0xFF38BDF8.toInt()
+            p.contains("messaging") || p.contains("mms") || p.contains("messenger") -> 0xFF60A5FA.toInt()
+            p.contains("gmail") || p.contains("youtube") || p.contains("reddit") -> 0xFFFF6B4A.toInt()
+            p.contains("spotify") -> 0xFF1DB954.toInt()
+            p.contains("termux") || p.contains("github") || p.contains("ssh") -> 0xFF34D399.toInt()
+            p.contains("twitter") || p.contains("x.android") -> 0xFF38BDF8.toInt()
+            else -> materialYouAccent(context, isLightTheme)
+        }
+        return adaptForTheme(raw, isLightTheme)
+    }
+
+    private fun materialYouAccent(context: Context, isLightTheme: Boolean): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return runCatching {
+                context.getColor(
+                    if (isLightTheme) android.R.color.system_accent1_600
+                    else android.R.color.system_accent1_300
+                )
+            }.getOrDefault(if (isLightTheme) 0xFF0077CC.toInt() else 0xFF5CE1E6.toInt())
+        }
+        return if (isLightTheme) 0xFF0077CC.toInt() else 0xFF5CE1E6.toInt()
+    }
+
+    fun colorAt(
+        palette: ColorPopPalette,
+        normX: Float,
+        tapIndex: Int,
+        chameleonColor: Int,
+        isLightTheme: Boolean = false,
+    ): Int = when (palette.mode) {
+        ColorPopMode.RAINBOW_PER_TAP -> rainbowForTapIndex(tapIndex, isLightTheme)
+        ColorPopMode.CHAMELEON_APP -> adaptForTheme(chameleonColor, isLightTheme)
+        ColorPopMode.SOLID -> adaptForTheme(palette.stops[0], isLightTheme)
+        ColorPopMode.PRISM_GRADIENT -> {
+            val stops = palette.stops
+            val clamped = normX.coerceIn(0f, 1f) * (stops.size - 1)
+            val idx = clamped.toInt().coerceIn(0, stops.size - 2)
+            val frac = clamped - idx
+            val c0 = stops[idx]
+            val c1 = stops[idx + 1]
+            val r = ((c0 shr 16 and 0xFF) + (((c1 shr 16 and 0xFF) - (c0 shr 16 and 0xFF)) * frac)).toInt()
+            val g = ((c0 shr 8 and 0xFF) + (((c1 shr 8 and 0xFF) - (c0 shr 8 and 0xFF)) * frac)).toInt()
+            val b = ((c0 and 0xFF) + (((c1 and 0xFF) - (c0 and 0xFF)) * frac)).toInt()
+            adaptForTheme((0xFF shl 24) or (r shl 16) or (g shl 8) or b, isLightTheme)
+        }
+    }
+}
+
+class FluxPrefs(context: Context) {
+    private val sp: SharedPreferences =
+        context.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE)
+
+    var keyboardHeightDp: Int
+        get() = sp.getInt("height_dp", 220).coerceIn(160, 280)
+        set(v) = sp.edit().putInt("height_dp", v.coerceIn(160, 280)).apply()
+
+    var bottomLiftDp: Int
+        get() = sp.getInt("bottom_lift_dp", 16).coerceIn(0, 56)
+        set(v) = sp.edit().putInt("bottom_lift_dp", v.coerceIn(0, 56)).apply()
+
+    var minimal3Row: Boolean
+        get() = sp.getBoolean("minimal_3row", false)
+        set(v) = sp.edit().putBoolean("minimal_3row", v).apply()
+
+    /** `0 = Full Width`, `1 = One-Handed Left (82%)`, `2 = One-Handed Right (82%)`. */
+    var oneHandedMode: Int
+        get() = sp.getInt("one_handed_mode", 0).coerceIn(0, 2)
+        set(v) = sp.edit().putInt("one_handed_mode", v.coerceIn(0, 2)).apply()
+
+    var showGhostHud: Boolean
+        get() = sp.getBoolean("ghost_hud", true)
+        set(v) = sp.edit().putBoolean("ghost_hud", v).apply()
+
+    var nextWordGhost: Boolean
+        get() = sp.getBoolean("next_word_ghost", true)
+        set(v) = sp.edit().putBoolean("next_word_ghost", v).apply()
+
+    var clipboardGhost: Boolean
+        get() = sp.getBoolean("clipboard_ghost", true)
+        set(v) = sp.edit().putBoolean("clipboard_ghost", v).apply()
+
+    var quickFlickNumbers: Boolean
+        get() = sp.getBoolean("quick_flick_nums", true)
+        set(v) = sp.edit().putBoolean("quick_flick_nums", v).apply()
+
+    var doubleSpacePeriod: Boolean
+        get() = sp.getBoolean("double_space_period", true)
+        set(v) = sp.edit().putBoolean("double_space_period", v).apply()
+
+    var hapticsEnabled: Boolean
+        get() = sp.getBoolean("haptics", true)
+        set(v) = sp.edit().putBoolean("haptics", v).apply()
+
+    var swipeThresholdDp: Int
+        get() = sp.getInt("swipe_dp", 30).coerceIn(18, 52)
+        set(v) = sp.edit().putInt("swipe_dp", v.coerceIn(18, 52)).apply()
+
+    var themeId: Int
+        get() = sp.getInt("theme_id", 0).coerceIn(0, FluxThemes.ALL.lastIndex)
+        set(v) = sp.edit().putInt("theme_id", v.coerceIn(0, FluxThemes.ALL.lastIndex)).apply()
+
+    var colorPopId: Int
+        get() = sp.getInt("color_pop_id", 0).coerceIn(0, ColorPopPalettes.ALL.lastIndex)
+        set(v) = sp.edit().putInt("color_pop_id", v.coerceIn(0, ColorPopPalettes.ALL.lastIndex)).apply()
+
+    var keyAnimEnabled: Boolean
+        get() = sp.getBoolean("key_anim", true)
+        set(v) = sp.edit().putBoolean("key_anim", v).apply()
+
+    var debugXray: Boolean
+        get() = sp.getBoolean("debug_xray", false)
+        set(v) = sp.edit().putBoolean("debug_xray", v).apply()
+
+    var ggufModelPath: String
+        get() = sp.getString("gguf_path", "") ?: ""
+        set(v) = sp.edit().putString("gguf_path", v).apply()
+
+    var brainImportGen: Long
+        get() = sp.getLong("brain_import_gen", 0L)
+        set(v) = sp.edit().putLong("brain_import_gen", v).apply()
+
+    var ggufImportGen: Long
+        get() = sp.getLong("gguf_import_gen", 0L)
+        set(v) = sp.edit().putLong("gguf_import_gen", v).apply()
+
+    fun getRecentEmojis(): List<String> {
+        val raw = sp.getString("recent_emojis", "") ?: ""
+        if (raw.isEmpty()) return EmojiCatalog.DEFAULT_RECENTS
+        return raw.split('\t').filter { it.isNotEmpty() }
+    }
+
+    fun recordRecentEmoji(emoji: String) {
+        val list = getRecentEmojis().toMutableList()
+        list.remove(emoji)
+        list.add(0, emoji)
+        if (list.size > 32) list.subList(32, list.size).clear()
+        sp.edit().putString("recent_emojis", list.joinToString("\t")).apply()
+    }
+
+    fun getSnippets(): Map<String, String> {
+        val raw = sp.getString("snippets", "") ?: ""
+        if (raw.isEmpty()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (line in raw.split('\n')) {
+            val tab = line.indexOf('\t')
+            if (tab > 0) {
+                out[line.substring(0, tab)] = line.substring(tab + 1)
+            }
+        }
+        return out
+    }
+
+    fun putSnippet(trigger: String, expansion: String) {
+        val map = getSnippets().toMutableMap()
+        if (expansion.isEmpty()) map.remove(trigger) else map[trigger] = expansion
+        val encoded = map.entries.joinToString("\n") { "${it.key}\t${it.value}" }
+        sp.edit().putString("snippets", encoded).apply()
+    }
+}

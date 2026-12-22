@@ -1,0 +1,796 @@
+//! Top-level FluxKey engine coordinating spatial physics, lexicon, hybrid LM,
+//! 4-tier personal brain, incremental decoding, Swipe-Down cycling, and Swipe-Up learning.
+
+use std::path::Path;
+
+use crate::brain::PersonalBrain;
+use crate::decoder::{LatticeSlot, WordDecoder, LATTICE_HISTORY};
+use crate::lexicon::Lexicon;
+use crate::lm::HybridLanguageModel;
+use crate::spatial::SpatialModel;
+use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, TapPoint};
+
+/// Deferred brain observation: only persisted into PersonalBrain once the word survives
+/// without being deleted, backspaced, or rewritten (prevents saving partial/typo fragments!).
+#[derive(Debug, Clone)]
+struct PendingBrainObs {
+    word: String,
+    raw_literal: String,
+    prev1: Option<String>,
+    prev2: Option<String>,
+    app: AppCategory,
+    now_ms: u64,
+    is_valid_word: bool,
+}
+
+/// Unified FluxKey typing intelligence engine.
+pub struct FluxKeyEngine {
+    pub spatial: SpatialModel,
+    pub lexicon: Lexicon,
+    pub lm: HybridLanguageModel,
+    pub brain: PersonalBrain,
+    pub decoder: WordDecoder,
+    pub current_app: AppCategory,
+
+    /// Index into `decoder.lattice.last().candidates` for Swipe-Down in-place cycling.
+    cycle_index: usize,
+    /// Tracks whether the most recent word can still be cycled or reverted.
+    last_commit_active: bool,
+    last_commit_original_winner: String,
+    last_commit_raw: String,
+    /// Pending word awaiting survival before being recorded into `PersonalBrain`.
+    pending_obs: Option<PendingBrainObs>,
+    /// Deleted lattice slots (up to 10) so Swipe-Up restore brings back saved autocorrect options too!
+    deleted_slots: Vec<LatticeSlot>,
+    /// Cached high-confidence next-word ghost completion computed during background prewarm.
+    cached_next_word: Option<(String, f32)>,
+    /// True in password / incognito fields: suppresses all brain, confusion, stats & spatial learning!
+    incognito: bool,
+}
+
+impl Default for FluxKeyEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FluxKeyEngine {
+    pub fn new() -> Self {
+        Self {
+            spatial: SpatialModel::default(),
+            lexicon: Lexicon::built_in_minimal(),
+            lm: HybridLanguageModel::default(),
+            brain: PersonalBrain::default(),
+            decoder: WordDecoder::new(),
+            current_app: AppCategory::General,
+            cycle_index: 0,
+            last_commit_active: false,
+            last_commit_original_winner: String::new(),
+            last_commit_raw: String::new(),
+            pending_obs: None,
+            deleted_slots: Vec::with_capacity(10),
+            cached_next_word: None,
+            incognito: false,
+        }
+    }
+
+    pub fn load_lexicon_bytes(&mut self, bytes: &[u8]) -> Result<usize, &'static str> {
+        let lex = Lexicon::from_bytes(bytes)?;
+        Ok(self.set_lexicon(lex))
+    }
+
+    /// Install an already-parsed lexicon safely, rebuilding any in-progress mid-word beam against
+    /// the new trie so cold-start off-lock asset loading can NEVER leave stale `TrieNode` indices!
+    pub fn set_lexicon(&mut self, lex: Lexicon) -> usize {
+        let count = lex.word_count();
+        self.lexicon = lex;
+        self.decoder
+            .rebuild_beam(&self.spatial, &self.lexicon, &self.brain);
+        count
+    }
+
+    pub fn load_lexicon_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
+        let mapped = crate::mmap::MappedBytes::map_file(path)?;
+        let lex = Lexicon::from_mapped(mapped).map_err(|e| e.to_string())?;
+        Ok(self.set_lexicon(lex))
+    }
+
+    pub fn load_ngram_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.lm.load_ngram_bytes(bytes)
+    }
+
+    pub fn load_ngram_file<P: AsRef<Path>>(&mut self, path: P) -> Result<(), String> {
+        let mapped = crate::mmap::MappedBytes::map_file(path)?;
+        self.lm.ngram = crate::lm::NgramLm::from_mapped(mapped).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn load_gguf_file<P: AsRef<Path>>(&mut self, path: P) -> Result<usize, String> {
+        let model = crate::gguf_lm::GgufTransformerLm::load_file(path)?;
+        Ok(self.set_neural_model(Some(model)))
+    }
+
+    /// Install an already-parsed GGUF model (loaded off-lock to keep UI thread completely unstalled!).
+    pub fn set_neural_model(&mut self, model: Option<crate::gguf_lm::GgufTransformerLm>) -> usize {
+        self.lm.set_neural_model(model)
+    }
+
+    /// Snapshot detached neural handles so FFI can prewarm or swap GGUF without holding the main engine lock!
+    pub fn neural_handles(
+        &self,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Option<crate::gguf_lm::GgufTransformerLm>>>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.lm.neural_handles()
+    }
+
+    /// Snapshot `(sentence_words, neural_arc)` in ~0.5 µs so background prewarm runs 100% lock-free wrt UI taps!
+    pub fn prewarm_snapshot(
+        &self,
+    ) -> (
+        Vec<String>,
+        std::sync::Arc<std::sync::Mutex<Option<crate::gguf_lm::GgufTransformerLm>>>,
+    ) {
+        let (neural, _) = self.lm.neural_handles();
+        (self.decoder.sentence_words.clone(), neural)
+    }
+
+    pub fn load_brain_bytes(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        self.brain.deserialize(bytes, &mut self.spatial)
+    }
+
+    pub fn save_brain_bytes(&mut self) -> Vec<u8> {
+        self.brain.dirty = false;
+        self.brain.serialize(&self.spatial)
+    }
+
+    pub fn set_key_layout(&mut self, layout: &[KeyGeom]) {
+        self.spatial.update_layout(layout);
+    }
+
+    pub fn set_landscape(&mut self, landscape: bool) {
+        let prev = self.spatial.posture.current;
+        self.spatial.posture.set_landscape(landscape);
+        if self.spatial.posture.current != prev {
+            self.spatial.reset_drifts();
+        }
+    }
+
+    pub fn set_one_handed_mode(&mut self, mode: u8) {
+        let prev = self.spatial.posture.current;
+        self.spatial.posture.set_one_handed_mode(mode);
+        if self.spatial.posture.current != prev {
+            self.spatial.reset_drifts();
+        }
+    }
+
+    /// Lock out ALL personal learning (`session_cache`, n-grams, `char_confusions`, stats, spatial)
+    /// when inside password or `IME_FLAG_NO_PERSONALIZED_LEARNING` incognito fields!
+    pub fn set_incognito(&mut self, incognito: bool) {
+        if incognito && !self.incognito {
+            self.flush_pending_observation();
+        } else if !incognito && self.incognito {
+            // Wipe transient incognito history so nothing typed privately can leak as `prev1`/`prev2`
+            // into the next normal field's personal bigrams/trigrams!
+            self.pending_obs = None;
+            self.decoder.clear_current_word();
+            self.decoder.lattice.clear();
+            self.decoder.sentence_words.clear();
+            self.deleted_slots.clear();
+            self.cached_next_word = None;
+            self.last_commit_active = false;
+        }
+        self.incognito = incognito;
+    }
+
+    pub fn set_app_package(&mut self, package_name: &str) {
+        self.current_app = AppCategory::from_package_name(package_name);
+    }
+
+    /// Seed sliding context from surrounding text read from `InputConnection`.
+    /// Preserves existing `LatticeSlot`s (with their full saved candidate lists!) whenever
+    /// the surrounding text still matches our recent typed words, so backspacing or moving the
+    /// cursor back to an earlier word keeps Swipe-Down / Swipe-Up autocorrect options intact!
+    pub fn set_context_words(&mut self, words: &[String]) {
+        self.decoder.sentence_words.clear();
+        let sent_start = words.len().saturating_sub(24);
+        for w in &words[sent_start..] {
+            if !w.is_empty() {
+                self.decoder.sentence_words.push(w.clone());
+            }
+        }
+
+        let clean_tail: Vec<String> = words
+            .iter()
+            .filter(|w| !w.is_empty())
+            .rev()
+            .take(LATTICE_HISTORY)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+
+        // Try to align `clean_tail` against existing `lattice` slots over ALL `(old_i, tail_i)`
+        // start pairs so saved candidates survive multi-sentence backspaces and long paragraphs!
+        let old_lattice = std::mem::take(&mut self.decoder.lattice);
+        let mut new_lattice: Vec<LatticeSlot> = Vec::with_capacity(clean_tail.len());
+
+        let mut best_align: Option<(usize, usize, usize)> = None; // (old_start, tail_start, matched_len)
+        for old_i in 0..old_lattice.len() {
+            for tail_i in 0..clean_tail.len() {
+                let mut m = 0usize;
+                while old_i + m < old_lattice.len()
+                    && tail_i + m < clean_tail.len()
+                    && old_lattice[old_i + m]
+                        .committed
+                        .eq_ignore_ascii_case(&clean_tail[tail_i + m])
+                {
+                    m += 1;
+                }
+                if m > 0 {
+                    let is_better = match best_align {
+                        None => true,
+                        Some((_, bt, bm)) => {
+                            let end_cur = tail_i + m;
+                            let end_best = bt + bm;
+                            // Prefer matches covering the tail end (active cursor word), then longest match.
+                            let cur_hits_end = end_cur == clean_tail.len();
+                            let best_hits_end = end_best == clean_tail.len();
+                            (cur_hits_end && !best_hits_end)
+                                || (cur_hits_end == best_hits_end
+                                    && (m > bm || (m == bm && end_cur > end_best)))
+                        }
+                    };
+                    if is_better {
+                        best_align = Some((old_i, tail_i, m));
+                    }
+                }
+            }
+        }
+
+        let make_dummy = |w: &str| LatticeSlot {
+            committed: w.to_string(),
+            raw_literal: w.to_string(),
+            taps: Vec::new(),
+            candidates: Vec::new(),
+            user_locked: true,
+        };
+
+        if let Some((old_start, tail_start, matched_len)) = best_align {
+            for w in &clean_tail[..tail_start] {
+                new_lattice.push(make_dummy(w));
+            }
+            for slot in old_lattice.into_iter().skip(old_start).take(matched_len) {
+                new_lattice.push(slot);
+            }
+            for w in &clean_tail[tail_start + matched_len..] {
+                new_lattice.push(make_dummy(w));
+            }
+        } else {
+            for w in &clean_tail {
+                new_lattice.push(make_dummy(w));
+            }
+        }
+
+        self.decoder.sentence_boundary = false;
+        self.decoder.lattice = new_lattice;
+        self.reactivate_last_slot();
+    }
+
+    fn reactivate_last_slot(&mut self) {
+        if let Some(slot) = self.decoder.lattice.last() {
+            if slot.candidates.len() >= 2 {
+                self.last_commit_active = true;
+                self.last_commit_original_winner = slot.committed.clone();
+                self.last_commit_raw = slot.raw_literal.clone();
+                self.cycle_index = slot
+                    .candidates
+                    .iter()
+                    .position(|c| c.word.eq_ignore_ascii_case(&slot.committed))
+                    .unwrap_or(0);
+                return;
+            }
+        }
+        self.last_commit_active = false;
+        self.cycle_index = 0;
+    }
+
+    /// Inspect the active top lattice slot so Android can re-enable Swipe-Down / Swipe-Up
+    /// autocorrect options after deleting or navigating back to an earlier word!
+    pub fn peek_last_slot(&self) -> Option<(String, String, bool, Vec<String>)> {
+        if !self.last_commit_active {
+            return None;
+        }
+        let slot = self.decoder.lattice.last()?;
+        if slot.candidates.len() < 2 {
+            return None;
+        }
+        let was_auto = !slot.committed.eq_ignore_ascii_case(&slot.raw_literal);
+        let alts: Vec<String> = slot
+            .candidates
+            .iter()
+            .filter(|c| !c.word.eq_ignore_ascii_case(&slot.committed))
+            .take(3)
+            .map(|c| c.word.clone())
+            .collect();
+        Some((slot.committed.clone(), slot.raw_literal.clone(), was_auto, alts))
+    }
+
+    /// Speculatively advance the neural Transformer KV-cache for the current sentence context
+    /// AND optionally compute a high-confidence next-word ghost completion!
+    pub fn prewarm_neural(&mut self, compute_prediction: bool) -> Option<(String, f32)> {
+        let ctx = self.decoder.sentence_words.clone();
+        let pred = self.lm.prewarm_and_predict(&ctx, compute_prediction);
+        if compute_prediction {
+            self.cached_next_word = pred.clone();
+        }
+        pred
+    }
+
+    pub fn cached_next_word(&self) -> Option<&(String, f32)> {
+        self.cached_next_word.as_ref()
+    }
+
+    /// Supervised 1-Minute Calibration mini-game: feed known expected word + exact tap coords
+    /// directly into the posture-aware 2D Gaussian model!
+    pub fn calibrate_word(&mut self, expected_word: &str, taps: &[TapPoint]) -> usize {
+        for &tap in taps {
+            self.spatial.posture.observe_tap(tap);
+        }
+        let n = self.spatial.adapt_supervised_calibration(taps, expected_word);
+        if n > 0 {
+            self.brain.dirty = true;
+        }
+        n
+    }
+
+    pub fn remove_anti_correction(&mut self, raw: &str, rejected: &str) -> bool {
+        self.brain.remove_anti_correction(raw, rejected)
+    }
+
+    pub fn inspector_snapshot(
+        &self,
+    ) -> (
+        Vec<(String, u32, bool)>,
+        usize,
+        Vec<(String, String, f32)>,
+        usize,
+        usize,
+        crate::types::Posture,
+    ) {
+        let learned_total = self.brain.learned_words.len();
+        let mut learned: Vec<(String, u32, bool)> = self
+            .brain
+            .learned_words
+            .values()
+            .map(|lw| (lw.canonical.clone(), lw.count, lw.pinned))
+            .collect();
+        learned.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        learned.truncate(80);
+
+        let mut anti_map: std::collections::HashMap<(String, String), f32> =
+            std::collections::HashMap::new();
+        for ((raw, rej, _), &pen) in &self.brain.anti_corrections {
+            let e = anti_map.entry((raw.clone(), rej.clone())).or_insert(0.0);
+            if pen > *e {
+                *e = pen;
+            }
+        }
+        let anti_total = anti_map.len();
+        let mut anti: Vec<(String, String, f32)> = anti_map
+            .into_iter()
+            .map(|((r, j), p)| (r, j, p))
+            .collect();
+        anti.sort_by(|a, b| b.2.total_cmp(&a.2));
+        anti.truncate(50);
+
+        let (cal_keys, best_posture) = self.spatial.best_calibrated_posture();
+        (learned, learned_total, anti, anti_total, cal_keys, best_posture)
+    }
+
+    /// Push one normalized letter tap and return `(raw_literal, live_top_preview)`.
+    pub fn push_tap(&mut self, tap: TapPoint) -> (String, String) {
+        self.last_commit_active = false;
+        if self.decoder.is_empty() {
+            self.spatial.predict_drifts(tap.timestamp_ms);
+        }
+        self.spatial.posture.observe_tap(tap);
+        self.decoder
+            .push_tap(tap, &self.spatial, &self.lexicon, &self.brain);
+        let raw = self.decoder.raw_literal(&self.spatial);
+        let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
+        (raw, preview)
+    }
+
+    /// Push an explicit mid-word apostrophe (`don` + `'` + `t` -> `don't`) without breaking composing!
+    pub fn push_apostrophe(&mut self) -> (String, String) {
+        self.last_commit_active = false;
+        self.decoder.push_apostrophe();
+        let raw = self.decoder.raw_literal(&self.spatial);
+        let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
+        (raw, preview)
+    }
+
+    /// Single-character backspace inside current composing word.
+    pub fn pop_tap(&mut self) -> (String, String) {
+        self.decoder
+            .pop_tap(&self.spatial, &self.lexicon, &self.brain);
+        if self.decoder.is_empty() {
+            self.reactivate_last_slot();
+        }
+        let raw = self.decoder.raw_literal(&self.spatial);
+        let preview = self.decoder.peek_top_word(&self.spatial, &self.lexicon);
+        (raw, preview)
+    }
+
+    pub fn has_active_word(&self) -> bool {
+        !self.decoder.is_empty()
+    }
+
+    /// Seed the active composing decoder from a prefix before the cursor (e.g. backspacing into a
+    /// word to fix it), cancel any pending observation of the aborted earlier word, and sync
+    /// lattice/sentence context to `preceding_context_words` so stale words never cause phantom merges!
+    pub fn seed_prefix(&mut self, prefix: &str, preceding_context_words: &[String], now_ms: u64) {
+        self.pending_obs = None;
+        self.set_context_words(preceding_context_words);
+        self.decoder
+            .seed_prefix(prefix, &self.spatial, &self.lexicon, &self.brain, now_ms);
+    }
+
+    /// Discard pending brain observation (called when user backspaces into or rewrites a word).
+    pub fn discard_pending_observation(&mut self) {
+        self.pending_obs = None;
+    }
+
+    /// Flush surviving pending observation into `PersonalBrain` (called on clean sentence boundary).
+    pub fn flush_pending_observation(&mut self) {
+        if self.incognito {
+            self.pending_obs = None;
+            return;
+        }
+        if let Some(obs) = self.pending_obs.take() {
+            if obs.is_valid_word {
+                self.brain.observe_committed(
+                    &obs.word,
+                    obs.prev1.as_deref(),
+                    obs.prev2.as_deref(),
+                    obs.app,
+                    obs.now_ms,
+                );
+                // Silently update personal mistype profile from surviving accepted autocorrects!
+                if !obs.raw_literal.is_empty() && !obs.raw_literal.eq_ignore_ascii_case(&obs.word) {
+                    self.brain
+                        .observe_accepted_correction(&obs.raw_literal, &obs.word);
+                }
+            }
+        }
+    }
+
+    pub fn clear_current_word(&mut self) {
+        self.decoder.clear_current_word();
+        self.reactivate_last_slot();
+    }
+
+    pub fn reset_sentence(&mut self) {
+        self.flush_pending_observation();
+        self.decoder.reset_sentence();
+    }
+
+    /// Commit current word via Space / Swipe Right / Punctuation.
+    pub fn commit_word(
+        &mut self,
+        auto_cap: bool,
+        force_upper: bool,
+        now_ms: u64,
+    ) -> CommitAction {
+        let action = self.decoder.commit_word(
+            &mut self.spatial,
+            &self.lexicon,
+            &mut self.lm,
+            &mut self.brain,
+            self.current_app,
+            auto_cap,
+            force_upper,
+            self.incognito,
+            now_ms,
+        );
+
+        // If this commit merged or retroactively updated the previous word, update/discard pending_obs
+        // BEFORE flushing so PersonalBrain never records an obsolete or partial previous word!
+        if action.merged_prev_word {
+            self.pending_obs = None;
+        } else if let Some(ref retro) = action.retroactive {
+            if let Some(ref mut p) = self.pending_obs {
+                p.word = retro.new_word.clone();
+            }
+        }
+        self.flush_pending_observation();
+
+        // Queue this committed word as pending — it will ONLY enter PersonalBrain if it survives
+        // without being deleted or rewritten, AND is a real dictionary/learned word (never in incognito!).
+        if !self.incognito && !action.committed.is_empty() && !action.expanded_snippet {
+            let alpha: String = action
+                .committed
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let valid_len = alpha.len() >= 2 || matches!(alpha.as_str(), "a" | "i");
+            let is_known = action.committed.contains(' ')
+                || self.lexicon.lookup_alpha(&alpha).is_some()
+                || self.brain.learned_words.contains_key(&alpha)
+                || crate::decoder::morphological_log_prob(&alpha, &self.lexicon, &self.brain).is_some();
+            let len = self.decoder.lattice.len();
+            let prev1 = if len >= 2 {
+                Some(self.decoder.lattice[len - 2].committed.clone())
+            } else {
+                None
+            };
+            let prev2 = if len >= 3 {
+                Some(self.decoder.lattice[len - 3].committed.clone())
+            } else {
+                None
+            };
+            self.pending_obs = Some(PendingBrainObs {
+                word: action.committed.clone(),
+                raw_literal: action.raw_literal.clone(),
+                prev1,
+                prev2,
+                app: self.current_app,
+                now_ms,
+                is_valid_word: valid_len && is_known,
+            });
+        }
+
+        self.cycle_index = 0;
+        self.deleted_slots.clear();
+        self.last_commit_active = !action.committed.is_empty() && !action.expanded_snippet;
+        self.last_commit_original_winner = action.committed.clone();
+        self.last_commit_raw = action.raw_literal.clone();
+        self.cached_next_word = None;
+        if !self.incognito && !action.committed.is_empty() {
+            self.brain
+                .stats
+                .record_commit(action.committed.len(), action.was_autocorrected, now_ms);
+        }
+        action
+    }
+
+    /// **Swipe Down**: Cycle to the next autocorrect candidate in-place!
+    /// Returns `Some((old_word, new_word))` and records negative feedback against the rejected top-1.
+    pub fn cycle_next_candidate(&mut self) -> Option<(String, String)> {
+        if !self.last_commit_active {
+            return None;
+        }
+        let prev_word = if self.decoder.lattice.len() >= 2 {
+            Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
+        } else {
+            None
+        };
+        let slot = self.decoder.lattice.last_mut()?;
+        if slot.candidates.len() < 2 {
+            return None;
+        }
+
+        let old_word = slot.committed.clone();
+        self.cycle_index = (self.cycle_index + 1) % slot.candidates.len();
+        let new_word = slot.candidates[self.cycle_index].word.clone();
+        if new_word == old_word {
+            self.cycle_index = (self.cycle_index + 1) % slot.candidates.len();
+        }
+        let chosen = slot.candidates[self.cycle_index].word.clone();
+        slot.committed = chosen.clone();
+        slot.user_locked = true;
+        // Keep pending_obs and sentence_words in sync so the rejected autocorrect is NEVER flushed!
+        if let Some(ref mut p) = self.pending_obs {
+            p.word = chosen.clone();
+        }
+        if let Some(last_sw) = self.decoder.sentence_words.last_mut() {
+            *last_sw = chosen.clone();
+        }
+
+        // Record anti-correction penalty if user swapped away from the keyboard's original choice!
+        if !self.incognito && !self.last_commit_original_winner.eq_ignore_ascii_case(&chosen) {
+            self.brain.record_anti_correction(
+                &self.last_commit_raw,
+                &self.last_commit_original_winner,
+                prev_word.as_deref(),
+            );
+        }
+        Some((old_word, chosen))
+    }
+
+    /// **Swipe Up**: Revert the last autocorrect back to your literal typed word AND permanently
+    /// learn it into your personal brain + penalize the rejected autocorrect forever!
+    /// Preserves ALL-CAPS acronyms (e.g. `"LLVM"`) and Title Case cleanly.
+    pub fn revert_and_learn_last(&mut self) -> Option<(String, String, bool)> {
+        if !self.last_commit_active {
+            return None;
+        }
+        let prev_word = if self.decoder.lattice.len() >= 2 {
+            Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
+        } else {
+            None
+        };
+        let slot = self.decoder.lattice.last_mut()?;
+        if slot.raw_literal.is_empty() {
+            return None;
+        }
+
+        let old_word = slot.committed.clone();
+        let all_upper = old_word.len() > 1
+            && old_word
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .all(|c| c.is_uppercase());
+        let preserve_cap = !all_upper
+            && old_word
+                .chars()
+                .next()
+                .map(|c| c.is_uppercase())
+                .unwrap_or(false);
+
+        let raw_cased = if all_upper {
+            slot.raw_literal.to_ascii_uppercase()
+        } else if preserve_cap {
+            let mut chs = slot.raw_literal.chars();
+            match chs.next() {
+                Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
+                None => String::new(),
+            }
+        } else {
+            slot.raw_literal.clone()
+        };
+
+        let rejected = if !old_word.eq_ignore_ascii_case(&raw_cased) {
+            if !self.incognito {
+                self.brain.stats.record_revert();
+            }
+            Some(old_word.as_str())
+        } else {
+            None
+        };
+
+        // Don't learn unmerged 2-word pairs (`"for get"`) as a single learned word; only penalize merge.
+        // Never persist anything to PersonalBrain in password / incognito fields!
+        if !self.incognito {
+            if !raw_cased.contains(' ') {
+                self.brain
+                    .learn_word(&raw_cased, rejected, prev_word.as_deref());
+            } else if let Some(rej) = rejected {
+                self.brain
+                    .record_anti_correction(&raw_cased, rej, prev_word.as_deref());
+            }
+        }
+        slot.committed = raw_cased.clone();
+        slot.user_locked = true;
+        // Update pending_obs & sentence_words so the rejected autocorrect is NEVER flushed to PersonalBrain!
+        if let Some(ref mut p) = self.pending_obs {
+            p.word = raw_cased.clone();
+            p.is_valid_word = !self.incognito && !raw_cased.contains(' ');
+        }
+        if let Some(last_sw) = self.decoder.sentence_words.last_mut() {
+            *last_sw = raw_cased.clone();
+        }
+
+        let learned_new = !self.incognito && !raw_cased.contains(' ');
+        Some((old_word, raw_cased, learned_new))
+    }
+
+    /// Keep Rust lattice & sentence_words in sync when user Swipes Up to undo a retroactive 1-word fix.
+    pub fn revert_retroactive_in_lattice(&mut self, restored_prev_word: &str) {
+        if self.decoder.lattice.len() >= 2 {
+            let idx = self.decoder.lattice.len() - 2;
+            self.decoder.lattice[idx].committed = restored_prev_word.to_string();
+            self.decoder.lattice[idx].user_locked = true;
+        }
+        if self.decoder.sentence_words.len() >= 2 {
+            let s_idx = self.decoder.sentence_words.len() - 2;
+            self.decoder.sentence_words[s_idx] = restored_prev_word.to_string();
+        }
+        if let Some(ref mut p) = self.pending_obs {
+            p.prev1 = Some(restored_prev_word.to_string());
+        }
+    }
+
+    /// Check if arbitrary trigger (including symbols like `@@`) matches a personal snippet.
+    pub fn expand_snippet_trigger(&self, trigger: &str) -> Option<String> {
+        self.brain.expand_snippet(trigger).map(|s| s.to_string())
+    }
+
+    pub fn clear_snippets(&mut self) {
+        self.brain.clear_snippets();
+    }
+
+    /// Learn an arbitrary word directly (e.g., Swipe Up on a word or from Settings).
+    /// Blocked while `incognito == true` so private fields never persist words!
+    pub fn learn_word_explicit(&mut self, word: &str) {
+        if self.incognito {
+            return;
+        }
+        self.brain.learn_word(word, None, None);
+    }
+
+    pub fn forget_word_explicit(&mut self, word: &str) -> bool {
+        self.brain.forget_word(word)
+    }
+
+    pub fn set_snippet(&mut self, trigger: &str, expansion: &str) {
+        self.brain.set_snippet(trigger, expansion);
+    }
+
+    /// Notify lattice that the user just Swipe-Left deleted `deleted_word` (empty = pop unconditionally).
+    /// Only pops `lattice.last()` if it actually matches the deleted word so deleting digits (`123`)
+    /// or clipboard pastes never pops an unrelated earlier word out of the saved candidate lattice!
+    pub fn on_word_deleted_matching(&mut self, deleted_word: &str) {
+        self.pending_obs = None;
+        let matches_top = if deleted_word.is_empty() {
+            true
+        } else {
+            let clean = deleted_word.trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'');
+            !clean.is_empty()
+                && self
+                    .decoder
+                    .lattice
+                    .last()
+                    .is_some_and(|s| s.committed.eq_ignore_ascii_case(clean))
+        };
+        if matches_top {
+            if let Some(popped) = self.decoder.lattice.pop() {
+                if self.deleted_slots.len() >= 10 {
+                    self.deleted_slots.remove(0);
+                }
+                self.deleted_slots.push(popped);
+            }
+            self.decoder.sentence_words.pop();
+        }
+        self.decoder.sentence_boundary = false;
+        self.reactivate_last_slot();
+    }
+
+    pub fn on_word_deleted(&mut self) {
+        self.on_word_deleted_matching("");
+    }
+
+    /// Notify lattice that a deleted word was restored (Swipe-Up undo delete), preserving its
+    /// original saved autocorrect candidate list when available!
+    pub fn on_word_restored(&mut self, word: &str) {
+        let restored_slot = if self
+            .deleted_slots
+            .last()
+            .is_some_and(|s| s.committed.eq_ignore_ascii_case(word))
+        {
+            self.deleted_slots.pop().unwrap()
+        } else {
+            LatticeSlot {
+                committed: word.to_string(),
+                raw_literal: word.to_string(),
+                taps: Vec::new(),
+                candidates: Vec::new(),
+                user_locked: true,
+            }
+        };
+        self.decoder.lattice.push(restored_slot);
+        if self.decoder.lattice.len() > LATTICE_HISTORY {
+            self.decoder.lattice.remove(0);
+        }
+        self.decoder.sentence_words.push(word.to_string());
+        self.reactivate_last_slot();
+    }
+
+    pub fn debug_gaussians(&self) -> Vec<KeyGaussianDebug> {
+        self.spatial.debug_gaussians()
+    }
+
+    pub fn stats_summary(&self) -> (usize, usize, usize, bool, u8) {
+        (
+            self.lexicon.word_count(),
+            self.brain.learned_words.len(),
+            self.brain.anti_corrections.len(),
+            self.lm.has_neural(),
+            self.spatial.posture.current as u8,
+        )
+    }
+}
