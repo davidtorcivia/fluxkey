@@ -1,6 +1,6 @@
 # FluxKey
 
-Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~4.5 MB` signed release APK).
+Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~5.5 MB` signed release APK).
 
 ## Highlights
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
