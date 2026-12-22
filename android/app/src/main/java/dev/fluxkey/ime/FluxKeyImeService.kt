@@ -56,6 +56,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private sealed class HudAction {
         data object None : HudAction()
         data object CycleCandidate : HudAction()
+        data object Undo : HudAction()
         data class PasteClipboard(val text: String) : HudAction()
         data class InsertNextWord(val word: String) : HudAction()
     }
@@ -68,14 +69,16 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             val rawLiteral: String,
             val wasAutocorrected: Boolean,
             val trailing: String,
-            val retroOld: String?,
-            val retroNew: String?,
+            /** What the word before was and is, if this commit changed it and that has not been undone. */
+            val retroOld: String? = null,
+            val retroNew: String? = null,
         ) : LastAction()
         data class Punctuation(
             var currentPunct: String,
             var cycleIdx: Int,
             val isFromDoubleSpace: Boolean,
-            val priorAutocorrectedWord: CommittedWord? = null,
+            /** The word before it, if there is something about it to undo. */
+            val priorCorrected: CommittedWord? = null,
             /** If the keyboard put a space after it by itself: the text up to there, see [InputConnectionBridge.readPlace]. */
             var ownSpace: String? = null,
             /** The user has pressed Space since. */
@@ -98,6 +101,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     companion object {
         private const val MAX_UNDO_WORDS = 10
+        private val SENTENCE_ENDS = setOf(".", "!", "?")
         private val PUNCT_CYCLE = listOf(".", ",", "?", "!", "...", ":", ";", "-")
     }
 
@@ -787,6 +791,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             return null
         }
 
+        var appliedRetroOld: String? = null
+        var appliedRetroNew: String? = null
         if (res.merged && res.mergedOld.isNotEmpty()) {
             val merged = withInternalEdit {
                 icBridge.commitMergeWithPrev(ic, res.mergedOld, res.committed, appendSpace)
@@ -795,28 +801,21 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 commitUnmerged(ic, res, appendSpace)
                 return null
             }
+        } else if (res.retroOld != null && res.retroNew != null && !filledText.startsToken(res.retroOld)) {
+            val changed = withInternalEdit {
+                icBridge.commitWordAndChangePrev(ic, res.committed, appendSpace, res.retroOld, res.retroNew)
+            }
+            if (changed) {
+                appliedRetroOld = res.retroOld
+                appliedRetroNew = res.retroNew
+            }
         } else {
             withInternalEdit { icBridge.commitWord(ic, res.committed, appendSpace) }
         }
-
-        var appliedRetroOld: String? = null
-        var appliedRetroNew: String? = null
-        if (res.retroOld != null && res.retroNew != null) {
-            val applied = withInternalEdit {
-                icBridge.applyRetroactiveEdit(
-                    ic = ic,
-                    oldPrevWord = res.retroOld,
-                    newPrevWord = res.retroNew,
-                    justCommittedWord = res.committed,
-                    hadTrailingSpace = appendSpace,
-                )
-            }
-            if (applied) {
-                appliedRetroOld = res.retroOld
-                appliedRetroNew = res.retroNew
-            } else {
-                engine.revertRetroactive(res.retroOld)
-            }
+        if (res.retroOld != null && appliedRetroOld == null) {
+            // The word is not there as the engine knows it. Tell it what is.
+            engine.revertRetroactive(res.retroOld)
+            rereadContext()
         }
 
         if (res.autocorrected || appliedRetroNew != null) {
@@ -835,10 +834,18 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         lastAction = if (res.snippet) LastAction.None else committedAction
 
         val alts = res.candidates.drop(1).take(2).joinToString(" / ") { it.word }
+        val spokenCorrection = "Autocorrected ${res.raw} to ${res.committed}"
         val showedAutocorrectHud = when {
             appliedRetroOld != null && appliedRetroNew != null -> {
-                currentHudAction = HudAction.CycleCandidate
-                keyboardView?.showGhostHud("$appliedRetroOld -> $appliedRetroNew", "Up undo", null, 1800L)
+                currentHudAction = HudAction.Undo
+                val spoken = "Changed $appliedRetroOld to $appliedRetroNew"
+                keyboardView?.showGhostHud(
+                    "$appliedRetroOld -> $appliedRetroNew",
+                    "Up undo",
+                    null,
+                    1800L,
+                    announcement = if (res.autocorrected) "$spoken. $spokenCorrection" else spoken,
+                )
                 true
             }
             res.autocorrected -> {
@@ -848,7 +855,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     if (alts.isNotEmpty()) "Down $alts" else "Up learn ${res.raw}",
                     null,
                     1600L,
-                    announcement = "Autocorrected ${res.raw} to ${res.committed}",
+                    announcement = spokenCorrection,
                 )
                 true
             }
@@ -927,7 +934,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val wasMidWordEdit = midWordRawEdit
         midWordRawEdit = false
         val prevWasDigit = activeRawWord.isEmpty() && !knownAtCleanWordBoundary && icBridge.isPrecededByDigit(ic)
-        val isSentenceEnd = text == "." || text == "!" || text == "?"
+        val isSentenceEnd = text in SENTENCE_ENDS
         val isClausePunct = text in setOf(".", ",", "!", "?", ";", ":")
         val isSmartSpaceSymbol = isClausePunct || text in setOf(")", "]", "}", "%", "\"")
 
@@ -959,10 +966,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     currentPunct = text,
                     cycleIdx = idx,
                     isFromDoubleSpace = false,
-                    priorAutocorrectedWord = priorCommitted?.takeIf { it.wasAutocorrected },
+                    priorCorrected = priorCommitted?.takeIf { it.wasAutocorrected || it.retroNew != null },
                     ownSpace = ownSpace,
                 )
-                currentHudAction = HudAction.CycleCandidate
+                currentHudAction = if (priorCommitted?.retroNew != null) HudAction.Undo else HudAction.CycleCandidate
                 val endsSentence = isSentenceEnd && !prevWasDigit && !icBridge.isRawField
                 if (endsSentence) {
                     engine.resetSentence()
@@ -1043,13 +1050,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         val boundaryIdx = before.length - matchLen
         if (boundaryIdx > 0 && before[boundaryIdx - 1].isLetterOrDigit()) return
+        val isChangeThere = slot.retroNew != null && icBridge.endsWithWord(before, "${slot.retroNew} ${slot.word}$trailing")
         lastAction = LastAction.CommittedWord(
             currentWord = slot.word,
             rawLiteral = slot.raw,
             wasAutocorrected = slot.autocorrected,
             trailing = trailing,
-            retroOld = null,
-            retroNew = null,
+            retroOld = slot.retroOld.takeIf { isChangeThere },
+            retroNew = slot.retroNew.takeIf { isChangeThere },
         )
         if (showHud && slot.alts.isNotEmpty()) {
             currentHudAction = HudAction.CycleCandidate
@@ -1060,7 +1068,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private fun syncLastActionFromLattice(ic: InputConnection?, showHud: Boolean) {
         if (activeRawWord.isNotEmpty() || icBridge.isRawField) return
         val slot = engine.peekLastSlot() ?: return
-        val before = ic?.getTextBeforeCursor(slot.word.length + 4, 0)?.toString() ?: return
+        val length = slot.word.length + (slot.retroNew?.length ?: 0) + 4
+        val before = ic?.getTextBeforeCursor(length, 0)?.toString() ?: return
         syncLastActionFromText(before, showHud)
     }
 
@@ -1141,7 +1150,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     knownAtCleanWordBoundary = act.trailing == " "
                     deletedWordStack.clear()
                     currentHudAction = HudAction.CycleCandidate
-                    keyboardView?.showGhostHud(newW, "Down next  |  Up learn", null, 1500L)
+                    val up = if (act.retroNew != null) "undo ${act.retroOld} -> ${act.retroNew}" else "learn"
+                    keyboardView?.showGhostHud(newW, "Down next  |  Up $up", null, 1500L)
                 }
             }
             is LastAction.Punctuation -> {
@@ -1151,7 +1161,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 if (ok) {
                     haptics.tap()
                     rereadContext()
-                    val endsSentence = nextPunct in setOf(".", "!", "?")
+                    val endsSentence = nextPunct in SENTENCE_ENDS
                     if (endsSentence && !icBridge.isRawField) engine.resetSentence()
                     act.currentPunct = nextPunct
                     if (act.ownSpace != null) act.ownSpace = icBridge.readPlace(ic)
@@ -1211,23 +1221,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // 3. Revert autocorrect / retroactive fix / double-space period & learn!
         when (val act = lastAction) {
             is LastAction.CommittedWord -> {
-                if (act.retroOld != null && act.retroNew != null) {
-                    val ok = withInternalEdit {
-                        icBridge.applyRetroactiveEdit(
-                            ic = ic,
-                            oldPrevWord = act.retroNew,
-                            newPrevWord = act.retroOld,
-                            justCommittedWord = act.currentWord,
-                            hadTrailingSpace = act.trailing == " ",
-                        )
-                    }
-                    if (ok) {
-                        engine.revertRetroactive(act.retroOld)
-                        haptics.learnOrUndo()
-                        keyboardView?.showGhostHud("Reverted -> ${act.retroOld}", "", null, 1400L)
-                        noteReverted()
-                    }
-                    lastAction = LastAction.None
+                if (act.retroNew != null) {
+                    lastAction = undoChangeOfPrev(ic, act, act.trailing) ?: LastAction.None
                     return
                 }
 
@@ -1257,7 +1252,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 }
             }
             is LastAction.Punctuation -> {
-                val prior = act.priorAutocorrectedWord
+                val prior = act.priorCorrected
+                if (prior?.retroNew != null) {
+                    val trail = if (act.ownSpace != null) "${act.currentPunct} " else act.currentPunct
+                    val left = undoChangeOfPrev(ic, prior, trail)
+                    if (act.currentPunct in SENTENCE_ENDS) engine.resetSentence()
+                    lastAction = act.copy(priorCorrected = left, ownSpace = act.ownSpace?.let { icBridge.readPlace(ic) })
+                    return
+                }
                 if (prior != null) {
                     val res = engine.revertAndLearn()
                     if (res != null) {
@@ -1297,6 +1299,28 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (topRowDigit != null) {
             onSymbolTap(topRowDigit)
         }
+    }
+
+    /**
+     * Swipe Up after the commit of [act] changed the word before it, which goes first. [trailing] is what stands
+     * between [act] and the cursor. Returns what the next Swipe Up can still undo.
+     */
+    private fun undoChangeOfPrev(ic: InputConnection, act: LastAction.CommittedWord, trailing: String): LastAction.CommittedWord? {
+        val old = act.retroOld ?: return null
+        val new = act.retroNew ?: return null
+        currentHudAction = HudAction.None
+        if (!withInternalEdit { icBridge.changePrevWord(ic, new, old, act.currentWord, trailing) }) {
+            keyboardView?.clearGhostHud()
+            return null
+        }
+        engine.revertRetroactive(old)
+        rereadContext()
+        contextEpoch++
+        haptics.learnOrUndo()
+        val left = if (act.wasAutocorrected) act.copy(retroOld = null, retroNew = null) else null
+        keyboardView?.showGhostHud("Reverted -> $old", if (left != null) "Up learn ${act.rawLiteral}" else "", null, 1400L)
+        noteReverted()
+        return left.takeIf { !icBridge.isRawField }
     }
 
     override fun onEnterTap() {
@@ -1417,6 +1441,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 setAutoShiftKnown(false)
             }
             HudAction.CycleCandidate -> onSwipeDownCycle()
+            HudAction.Undo -> onSwipeUpUndoOrLearn(null)
             HudAction.None -> {}
         }
     }

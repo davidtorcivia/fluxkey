@@ -115,6 +115,8 @@ pub struct LatticeSlot {
     pub candidates: Vec<Candidate>,
     /// True if user manually chose this word via Swipe-Up or Swipe-Down (locks against retroactive edits).
     pub user_locked: bool,
+    /// What stood here before the commit of the next word changed it.
+    pub changed_from: Option<String>,
 }
 
 impl LatticeSlot {
@@ -126,11 +128,10 @@ impl LatticeSlot {
             taps: Vec::new(),
             candidates: Vec::new(),
             user_locked: true,
+            changed_from: None,
         }
     }
-}
 
-impl LatticeSlot {
     /// The candidate that was taken, if the next word may still change that.
     fn replaceable(&self) -> Option<&Candidate> {
         if self.user_locked || self.candidates.len() < 2 || self.committed.contains(' ') {
@@ -1079,7 +1080,7 @@ impl WordDecoder {
 
     /// The last word, and the words that the next one could still put in its place, for the language model.
     pub fn other_last_words(&self, lexicon: &Lexicon, brain: &PersonalBrain) -> (String, Vec<String>) {
-        let slot = self.lattice.last().filter(|_| !self.sentence_boundary);
+        let slot = self.lattice.last().filter(|_| !self.sentence_boundary && !self.after_symbol);
         let Some((slot, now)) = slot.and_then(|s| Some((s, s.replaceable()?))) else { return Default::default() };
         let others = slot.others(now).filter(|c| is_close_before(c, now, lexicon, brain));
         (slot.committed.clone(), others.map(|c| c.word.clone()).collect())
@@ -1388,8 +1389,9 @@ impl WordDecoder {
         }
 
         // 10. 3-Word Sliding Viterbi Lattice: Retroactive 1-Word Lookahead Correction!
+        // The app only changes a word that has nothing but a space after it.
         let mut retroactive = None;
-        if !merged_prev_word && !self.sentence_boundary {
+        if !merged_prev_word && !self.sentence_boundary && !self.after_symbol {
             let slot = self.lattice.last();
             if let Some((slot, now)) = slot.and_then(|s| Some((s, s.replaceable()?))) {
                 let prev2_ref = prev2.as_deref();
@@ -1424,7 +1426,10 @@ impl WordDecoder {
                     retroactive = Some(RetroactiveEdit { words_back: 1, old_word: cur_prev_word, new_word });
                 }
             }
-            if let (Some(edit), Some(slot)) = (&retroactive, self.lattice.last_mut()) {
+        }
+        if let Some(slot) = self.lattice.last_mut() {
+            slot.changed_from = retroactive.as_ref().map(|edit| edit.old_word.clone());
+            if let Some(edit) = &retroactive {
                 slot.committed = edit.new_word.clone();
             }
         }
@@ -1451,6 +1456,7 @@ impl WordDecoder {
             taps,
             candidates: candidates.clone(),
             user_locked: word_case == WordCase::Mixed,
+            changed_from: None,
         });
         if self.lattice.len() > LATTICE_HISTORY {
             self.lattice.remove(0);
@@ -1674,12 +1680,12 @@ pub(crate) fn picked_up_casing<'a>(alpha: &str, lexicon: &Lexicon, brain: &'a Pe
     (!listed).then_some(word.canonical.as_str())
 }
 
-/// `iphone` at a sentence start becomes `iPhone`, not `IPhone`.
 /// `word` to stand in place of `old`.
 pub(crate) fn recased(word: &str, old: &str) -> String {
     apply_casing(word, old.starts_with(char::is_uppercase), false)
 }
 
+/// `iphone` at a sentence start becomes `iPhone`, not `IPhone`.
 fn apply_casing(word: &str, capitalize_first: bool, all_upper: bool) -> String {
     if all_upper {
         return word.to_ascii_uppercase();

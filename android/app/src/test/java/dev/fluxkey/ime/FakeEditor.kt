@@ -15,8 +15,20 @@ class FakeEditor(context: Context, text: String = "") {
     val buffer: Editable = SpannableStringBuilder()
     val keys = ArrayList<Int>()
 
+    /** The text after each outermost batch of edits, which is when an app reports it. */
+    val batches = ArrayList<String>()
+    private var batchDepth = 0
+
     val ic = object : BaseInputConnection(View(context), true) {
         override fun getEditable(): Editable = buffer
+        override fun beginBatchEdit(): Boolean {
+            batchDepth++
+            return true
+        }
+        override fun endBatchEdit(): Boolean {
+            if (--batchDepth == 0) batches += this@FakeEditor.toString()
+            return batchDepth > 0
+        }
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action == KeyEvent.ACTION_DOWN) keys.add(event.keyCode)
             return true

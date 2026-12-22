@@ -387,19 +387,42 @@ class InputConnectionBridgeTest {
 
     // --- Replacing committed words
 
-    @Test fun `retroactive edit replaces the word before the last one`() {
-        ed.set("I want too go |")
-        assertTrue(bridge.applyRetroactiveEdit(ic, "too", "to", "go", hadTrailingSpace = true))
-        assertEquals("I want to go |", ed.toString())
+    @Test fun `the word before the last one is replaced`() {
+        for ((trailing, now, want) in listOf(
+            Triple(" ", "I want too go |", "I want to go |"),
+            Triple("", "too go| home", "to go| home"),
+            Triple(", ", "want too\u00A0go,\u00A0|", "want to\u00A0go,\u00A0|"),
+        )) {
+            ed.set(now)
+            assertTrue(bridge.changePrevWord(ic, "too", "to", "go", trailing))
+            assertEquals(want, ed.toString())
+        }
     }
 
-    @Test fun `retroactive edit leaves text alone that it does not recognize`() {
-        ed.set("I want 2 go |")
-        assertFalse(bridge.applyRetroactiveEdit(ic, "too", "to", "go", hadTrailingSpace = true))
-        // `too` is only the end of another word here.
-        ed.set("éatoo go |")
-        assertFalse(bridge.applyRetroactiveEdit(ic, "too", "to", "go", hadTrailingSpace = true))
-        assertEquals("éatoo go |", ed.toString())
+    @Test fun `the word before the last one stays if the text is another`() {
+        // `éatoo` only ends like it, and `Too` was edited since.
+        val texts = listOf(
+            "I want 2 go |", "éatoo go |", "Too go |", "too, go |", "too\ngo |", "too go|", "too go home |", "too go | |", "|too go ", "|",
+        )
+        for (text in texts) {
+            ed.set(text)
+            assertFalse(text, bridge.changePrevWord(ic, "too", "to", "go", " "))
+            assertEquals(text, ed.toString())
+        }
+    }
+
+    @Test fun `a word and the change before it are one step for the app`() {
+        for ((start, changed, want) in listOf(
+            Triple("I want too |", true, "I want to go |"),
+            Triple("I want 2 |", false, "I want 2 go |"),
+        )) {
+            ed.set(start)
+            ic.setComposingText("gp", 1)
+            ed.batches.clear()
+            assertEquals(changed, bridge.commitWordAndChangePrev(ic, "go", appendSpace = true, "too", "to"))
+            assertEquals(want, ed.toString())
+            assertEquals(listOf(want), ed.batches)
+        }
     }
 
     @Test fun `merge replaces both words`() {

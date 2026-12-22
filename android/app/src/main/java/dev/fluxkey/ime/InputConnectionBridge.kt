@@ -25,7 +25,7 @@ data class SurroundingSnapshot(
 
 /**
  * Hardened, low-IPC wrapper over Android's InputConnection handling app quirks (WhatsApp, Slack,
- * Chrome/WebView NBSP spaces, terminals, passwords), atomic retroactive edits, and rock-solid Double Space.
+ * Chrome/WebView NBSP spaces, terminals, passwords), atomic changes of earlier words, and rock-solid Double Space.
  */
 class InputConnectionBridge {
     var fieldKind: FieldKind = FieldKind.TEXT
@@ -360,7 +360,7 @@ class InputConnectionBridge {
     }
 
     /** Like [endsWithSpaceAware], but [needle] must not be the tail of a longer word (`über` / `ber`). */
-    private fun endsWithWord(haystack: String, needle: String): Boolean {
+    fun endsWithWord(haystack: String, needle: String): Boolean {
         if (!endsWithSpaceAware(haystack, needle)) return false
         val i = haystack.length - needle.length
         return i == 0 || !haystack[i - 1].isLetterOrDigit()
@@ -414,26 +414,50 @@ class InputConnectionBridge {
     }
 
     /**
-     * Atomically replaces the word BEFORE the most recently committed word in-place
-     * (used by the 3-word Viterbi lattice retroactive 1-word lookahead).
-     * Example: `"I want too go "` -> `"I want to go "`.
+     * Commits [word] and changes the word before it from [oldPrevWord] to [newPrevWord], as one step for the app.
+     * Returns whether [oldPrevWord] was there; [word] is committed in any case.
      */
-    fun applyRetroactiveEdit(
+    fun commitWordAndChangePrev(
+        ic: InputConnection?,
+        word: String,
+        appendSpace: Boolean,
+        oldPrevWord: String,
+        newPrevWord: String,
+    ): Boolean {
+        ic ?: return false
+        ic.beginBatchEdit()
+        try {
+            commitWord(ic, word, appendSpace)
+            return changePrevWord(ic, oldPrevWord, newPrevWord, word, if (appendSpace) " " else "")
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    /**
+     * Replaces the word before the last one: `too` in `I want too go `. The last one is [lastWord], followed by
+     * [trailing] and the cursor. Returns false and changes nothing if the text is another.
+     */
+    fun changePrevWord(
         ic: InputConnection?,
         oldPrevWord: String,
         newPrevWord: String,
-        justCommittedWord: String,
-        hadTrailingSpace: Boolean,
+        lastWord: String,
+        trailing: String,
     ): Boolean {
         ic ?: return false
-        val suffix = if (hadTrailingSpace) "$justCommittedWord " else justCommittedWord
-        val expectedTail = "$oldPrevWord $suffix"
+        val tail = "$oldPrevWord $lastWord$trailing"
         ic.beginBatchEdit()
         try {
-            val before = ic.getTextBeforeCursor(expectedTail.length + 4, 0)?.toString() ?: return false
-            if (!endsWithWord(before, expectedTail)) return false
-            ic.deleteSurroundingText(expectedTail.length, 0)
-            ic.commitText("$newPrevWord $suffix", 1)
+            val snap = getSurroundingSnapshot(ic, tail.length + 4, 0) ?: return false
+            if (snap.hasSelection || !endsWithWord(snap.before, tail)) return false
+            val now = snap.before.takeLast(tail.length)
+            // With other capitals the user has edited it since.
+            if (!now.startsWith(oldPrevWord)) return false
+            // The rest as it is in the text, which can have other spaces.
+            val rest = now.substring(oldPrevWord.length)
+            ic.deleteSurroundingText(tail.length, 0)
+            ic.commitText(newPrevWord + rest, 1)
             return true
         } finally {
             ic.endBatchEdit()

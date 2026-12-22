@@ -69,6 +69,16 @@ fn with_last_word(text: &str, old: &str, new: &str) -> Option<String> {
     whole.then(|| format!("{front}{new}{}", &text[front.len() + old.len()..]))
 }
 
+/// The last word before the cursor, as far as its taps are still known.
+pub struct LastSlot {
+    pub word: String,
+    pub raw: String,
+    pub was_autocorrected: bool,
+    /// What the word before was and is, if the commit of this one changed it.
+    pub change_before: Option<(String, String)>,
+    pub alts: Vec<String>,
+}
+
 /// Identifies a serialized brain by its trailing checksum.
 fn snapshot_id(blob: &[u8]) -> Option<u32> {
     blob.last_chunk().map(|c| u32::from_le_bytes(*c))
@@ -527,7 +537,7 @@ impl FluxKeyEngine {
 
     /// Inspect the active top lattice slot so Android can re-enable Swipe-Down / Swipe-Up
     /// autocorrect options after deleting or navigating back to an earlier word!
-    pub fn peek_last_slot(&self) -> Option<(String, String, bool, Vec<String>)> {
+    pub fn peek_last_slot(&self) -> Option<LastSlot> {
         if !self.last_commit_active {
             return None;
         }
@@ -543,7 +553,15 @@ impl FluxKeyEngine {
             .take(3)
             .map(|c| c.word.clone())
             .collect();
-        Some((slot.committed.clone(), slot.raw_literal.clone(), was_auto, alts))
+        let before = self.decoder.lattice.iter().rev().nth(1);
+        let change_before = before.and_then(|s| Some((s.changed_from.clone()?, s.committed.clone())));
+        Some(LastSlot {
+            word: slot.committed.clone(),
+            raw: slot.raw_literal.clone(),
+            was_autocorrected: was_auto,
+            change_before,
+            alts,
+        })
     }
 
     /// Supervised 1-Minute Calibration mini-game: feed known expected word + exact tap coords
@@ -1000,7 +1018,6 @@ impl FluxKeyEngine {
         if !self.last_commit_active {
             return None;
         }
-        self.learn_edited_word();
         let prev_word = if self.decoder.lattice.len() >= 2 {
             Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
         } else {
@@ -1020,6 +1037,7 @@ impl FluxKeyEngine {
         let chosen = slot.candidates[self.cycle_index].word.clone();
         slot.committed = chosen.clone();
         slot.user_locked = true;
+        slot.changed_from = None;
         // Keep pending_obs and sentence_words in sync so the rejected autocorrect is NEVER flushed!
         if let Some(ref mut p) = self.pending_obs {
             p.word = chosen.clone();
@@ -1087,6 +1105,7 @@ impl FluxKeyEngine {
         }
         slot.committed = raw_cased.clone();
         slot.user_locked = true;
+        slot.changed_from = None;
         // Update pending_obs & sentence_words so the rejected autocorrect is NEVER flushed to PersonalBrain!
         if let Some(ref mut p) = self.pending_obs {
             p.word = raw_cased.clone();
@@ -1109,6 +1128,7 @@ impl FluxKeyEngine {
             let idx = self.decoder.lattice.len() - 2;
             self.decoder.lattice[idx].committed = restored_prev_word.to_string();
             self.decoder.lattice[idx].user_locked = true;
+            self.decoder.lattice[idx].changed_from = None;
         }
         if self.decoder.sentence_words.len() >= 2 {
             let s_idx = self.decoder.sentence_words.len() - 2;

@@ -120,8 +120,8 @@ internal class LanguageModel(private val app: Context, private val prefs: FluxPr
 
     /** Remembers for the settings how fast the model is here. */
     fun onKeyboardHidden() = execute {
-        val ms = engine.stats().modelTapMs
-        if (ms > 0f && ms != prefs.modelTapMs && loaded == prefs.ggufImportGen) prefs.modelTapMs = ms
+        val ms = engine.stats().modelCallMs
+        if (ms > 0f && ms != prefs.modelCallMs && loaded == prefs.ggufImportGen) prefs.modelCallMs = ms
     }
 
     /** Calls [then] with the word that probably comes next, if the model has one in time and nobody asked again. */

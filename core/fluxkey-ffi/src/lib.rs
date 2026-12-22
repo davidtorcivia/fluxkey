@@ -530,7 +530,7 @@ fn push_wire_field(out: &mut String, s: &str) {
 }
 
 /// Inspect active top lattice slot using zero-JSON flat `\x1F` wire format:
-/// `word\x1Fraw\x1Fautocorrected(1/0)\x1Falt1\x1Falt2...`
+/// `word\x1Fraw\x1Fautocorrected(1/0)\x1FretroOld\x1FretroNew\x1Falt1\x1Falt2...`
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePeekLastSlotJson(
     env: *mut JNIEnv,
@@ -538,18 +538,19 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePeekLastSl
     handle: jlong,
 ) -> jstring {
     let wire = with_engine(handle, String::new(), |eng| {
-        let Some((word, raw, auto, alts)) = eng.peek_last_slot() else {
+        let Some(slot) = eng.peek_last_slot() else {
             return String::new();
         };
         let mut s = String::with_capacity(96);
-        push_wire_field(&mut s, &word);
+        push_wire_field(&mut s, &slot.word);
         s.push('\u{001F}');
-        push_wire_field(&mut s, &raw);
+        push_wire_field(&mut s, &slot.raw);
         s.push('\u{001F}');
-        s.push(if auto { '1' } else { '0' });
-        for a in alts {
+        s.push(if slot.was_autocorrected { '1' } else { '0' });
+        let (old, new) = slot.change_before.unwrap_or_default();
+        for field in [old, new].iter().chain(&slot.alts) {
             s.push('\u{001F}');
-            push_wire_field(&mut s, &a);
+            push_wire_field(&mut s, field);
         }
         s
     });
@@ -977,9 +978,9 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeStatsJson(
 ) -> jstring {
     let json = with_engine(handle, "{}".to_string(), |eng| {
         let (lex_n, learned_n, anti_n, neural, posture) = eng.stats_summary();
-        let tap_ms = safe_f32(eng.model.call_ms());
+        let call_ms = safe_f32(eng.model.call_ms());
         format!(
-            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelTapMs\":{tap_ms:.1},\"posture\":{posture}}}"
+            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelCallMs\":{call_ms:.1},\"posture\":{posture}}}"
         )
     });
     to_jstring(env, &json)

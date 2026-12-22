@@ -439,7 +439,7 @@ class FluxPrefs(context: Context) {
         set(v) = sp.edit()
             .putString("gguf_path", v)
             .putLong("gguf_import_gen", ggufImportGen + 1)
-            .remove("model_tap_ms")
+            .remove("model_call_ms")
             .remove("model_broken")
             .apply()
 
@@ -447,10 +447,10 @@ class FluxPrefs(context: Context) {
     val ggufImportGen: Long
         get() = sp.getLong("gguf_import_gen", 0L)
 
-    /** How long the installed model takes per tap on this phone, 0 while unknown. */
-    var modelTapMs: Float
-        get() = sp.getFloat("model_tap_ms", 0f)
-        set(v) = sp.edit().putFloat("model_tap_ms", v).apply()
+    /** How long one look of the installed model takes on this phone, 0 while unknown. */
+    var modelCallMs: Float
+        get() = sp.getFloat("model_call_ms", 0f)
+        set(v) = sp.edit().putFloat("model_call_ms", v).apply()
 
     /** The installed file is no model that runs here. */
     var modelBroken: Boolean

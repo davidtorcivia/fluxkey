@@ -76,6 +76,12 @@ class FluxKeyImeServiceTest {
         destroyed = true
     }
 
+    private fun startClean() {
+        stopService()
+        app.filesDir.listFiles()!!.forEach { it.deleteRecursively() }
+        setUp()
+    }
+
     private fun startService() {
         destroyed = false
         controller = Robolectric.buildService(FluxKeyImeService::class.java).create()
@@ -1098,21 +1104,219 @@ class FluxKeyImeServiceTest {
         assertTrue(kv.isPasswordField)
     }
 
+    // --- The next word changes the one before
+
+    /** A `u` typed towards the `i`, which the engine takes for `I` once `love` comes. */
+    private fun typeU() {
+        val (x, y) = keyCenters.getValue('u')
+        later(120)
+        ime.onLetterTap(x + 0.2f * (keyCenters.getValue('i').first - x), y, SystemClock.uptimeMillis(), 60f, 50f, 0f, 'u')
+    }
+
+    private fun undo() = ime.onSwipeUpUndoOrLearn(null)
+
+    /** Starts with an empty memory, as it learns what is taken back here. */
+    private fun whenU(rest: String) {
+        startClean()
+        open()
+        type("when ")
+        typeU()
+        type(" ")
+        assertEquals("When u |", ed.toString())
+        type(rest)
+    }
+
+    @Test fun `the word before is changed in one step, and the hint says so`() {
+        open()
+        type("when ")
+        typeU()
+        type(" love")
+        ed.batches.clear()
+        type(" ")
+        assertEquals("When I love |", ed.toString())
+        // Not once with `u` first.
+        assertEquals(listOf("When I love |"), ed.batches.distinct())
+        assertEquals("u -> I | Up undo", hud())
+        type("so ")
+        assertEquals("When I love so |", ed.toString())
+    }
+
+    @Test fun `swipe up brings the word before back, and it stays`() {
+        for (undoIt in listOf<() -> Unit>({ undo() }, { ime.onSwipeUpUndoOrLearn("1") }, { ime.onHudPillTap() })) {
+            whenU("love ")
+            undoIt()
+            assertEquals("When u love |", ed.toString())
+            assertEquals("Reverted -> u | ", hud())
+            // There is nothing more to undo.
+            undo()
+            assertEquals("When u love |", ed.toString())
+            type("so ")
+            assertEquals("When u love so |", ed.toString())
+            // Typing the next word again is no new reason.
+            repeat(2) { ime.onSwipeLeftDeleteWord() }
+            type("love ")
+            assertEquals("When u love |", ed.toString())
+            repeat(3) { ime.onBackspaceTap(false) }
+            type("ve ")
+            assertEquals("When u love |", ed.toString())
+        }
+    }
+
+    @Test fun `the word before comes back after a mark, a deleted space and a deleted word`() {
+        whenU("love, ")
+        assertEquals("When I love, |", ed.toString())
+        undo()
+        assertEquals("When u love, |", ed.toString())
+        type("so ")
+        assertEquals("When u love, so |", ed.toString())
+
+        whenU("love.")
+        assertEquals("When I love. |", ed.toString())
+        ime.onSwipeDownCycle()
+        assertEquals("When I love, |", ed.toString())
+        ime.onSwipeDownCycle()
+        assertEquals("When I love? |", ed.toString())
+        undo()
+        assertEquals("When u love? |", ed.toString())
+        type("yes ")
+        assertEquals("When u love? Yes |", ed.toString())
+
+        whenU("love ")
+        ime.onBackspaceTap(false)
+        undo()
+        assertEquals("When u love|", ed.toString())
+
+        whenU("love ")
+        ime.onSwipeLeftDeleteWord()
+        assertEquals("When I |", ed.toString())
+        undo()
+        assertEquals("When I love |", ed.toString())
+        undo()
+        assertEquals("When u love |", ed.toString())
+
+        // The period first, it came last.
+        whenU("love  ")
+        assertEquals("When I love. |", ed.toString())
+        undo()
+        assertEquals("When I love |", ed.toString())
+        undo()
+        assertEquals("When u love |", ed.toString())
+    }
+
+    @Test fun `two corrections at once are undone one by one`() {
+        whenU("lvoe ")
+        assertEquals("When I love |", ed.toString())
+        undo()
+        assertEquals("When u love |", ed.toString())
+        assertEquals("Reverted -> u | Up learn lvoe", hud())
+        undo()
+        assertEquals("When u lvoe |", ed.toString())
+
+        whenU("lvoe,")
+        assertEquals("When I love, |", ed.toString())
+        undo()
+        assertEquals("When u love, |", ed.toString())
+        undo()
+        assertEquals("When u lvoe, |", ed.toString())
+    }
+
+    @Test fun `another choice for the last word leaves the change before it undoable`() {
+        whenU("love ")
+        ime.onSwipeDownCycle()
+        val last = ed.toString().removePrefix("When I ")
+        assertNotEquals("love |", last)
+        assertTrue(hud(), hud().endsWith("Up undo u -> I"))
+        undo()
+        assertEquals("When u $last", ed.toString())
+    }
+
+    @Test fun `the word before stays if the text is another by now`() {
+        for (now in listOf("When you |", "When U |", "When u, |", "|")) {
+            whenU("")
+            ed.set(now)
+            type("love ")
+            assertEquals(now.replace("|", "love |"), ed.toString())
+            assertFalse(hud(), "undo" in hud())
+            assertEquals(null, engine.peekLastSlot()?.retroNew)
+            undo()
+            type("so ")
+            assertEquals(now.replace("|", "love so |"), ed.toString())
+        }
+        // The user went elsewhere before the undo.
+        whenU("love ")
+        report(500) { ed.set("When I love |of it") }
+        ime.onFinishInputView(true); settle()
+        report(500) { ed.set("When| I love of it") }
+        undo()
+        assertEquals("When| I love of it", ed.toString())
+        // The app wrote something else and did not say so.
+        whenU("love ")
+        ed.set("When we love |")
+        undo()
+        assertEquals("When we love |", ed.toString())
+    }
+
+    @Test fun `filled text before the word is not changed`() {
+        open()
+        fill("maria u")
+        type(" love ")
+        assertEquals("maria u love |", ed.toString())
+        // It may be the filled one as far as anyone can tell.
+        open()
+        fill("maria uma")
+        type(" "); typeU(); type(" love ")
+        assertEquals("maria uma u love |", ed.toString())
+        assertEquals(null, engine.peekLastSlot()?.retroNew)
+        // What the user typed is.
+        startClean()
+        open()
+        fill("maria")
+        type(" "); typeU(); type(" love ")
+        assertEquals("maria I love |", ed.toString())
+        undo()
+        assertEquals("maria u love |", ed.toString())
+    }
+
+    @Test fun `nothing before is changed where text stays as typed`() {
+        for (info in listOf(username(), field(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD))) {
+            open(info, "do ")
+            typeU()
+            type(" love ")
+            assertEquals("do u love |", ed.toString())
+        }
+    }
+
+    @Test fun `an app that reports late does not take the undo away`() {
+        whenU("love")
+        report(500) { type(" ") }
+        assertEquals("When I love |", ed.toString())
+        undo()
+        assertEquals("When u love |", ed.toString())
+    }
+
     @Test fun `screen readers hear what an autocorrection replaced`() {
         val spoken = ArrayList<String>()
         val manager = app.getSystemService(Context.ACCESSIBILITY_SERVICE) as AccessibilityManager
         shadowOf(manager).setEnabled(true)
-        object : FrameLayout(app) {
+        fun listen() = object : FrameLayout(app) {
             override fun requestSendAccessibilityEvent(child: View, event: AccessibilityEvent): Boolean {
                 if (event.eventType == AccessibilityEvent.TYPE_ANNOUNCEMENT) spoken += event.text.joinToString("")
                 return true
             }
         }.addView(kv)
+        listen()
         open()
         type("hello teh ")
         // This correction has alternatives, so the pill has no room for the typed word.
         assertTrue(hud(), hud().startsWith("the | Down "))
         assertEquals(listOf("Autocorrected teh to the"), spoken)
+        spoken.clear()
+        for (next in listOf("love ", "lvoe ")) {
+            whenU("")
+            listen()
+            type(next)
+        }
+        assertEquals(listOf("Changed u to I", "Changed u to I. Autocorrected lvoe to love"), spoken)
     }
 
     // --- Autofill
@@ -1150,9 +1354,7 @@ class FluxKeyImeServiceTest {
      * pairs, but sorted and without its checksum: the file has no fixed order for equally frequent ones.
      */
     private fun brainAfter(steps: () -> Unit): List<Byte> {
-        stopService()
-        app.filesDir.listFiles()!!.forEach { it.deleteRecursively() }
-        setUp()
+        startClean()
         steps()
         ime.onFinishInputView(true); settle()
         return brainFile.readBytes().dropLast(4).sorted()
@@ -1651,14 +1853,14 @@ class FluxKeyImeServiceTest {
         installModel()
         open()
         assertTrue(isModelLoaded())
-        assertEquals(0f, FluxPrefs(app).modelTapMs, 0f)
+        assertEquals(0f, FluxPrefs(app).modelCallMs, 0f)
         val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
         do {
             type("the ")
             Thread.sleep(30)
-        } while (engine.stats().modelTapMs == 0f && System.nanoTime() < end)
+        } while (engine.stats().modelCallMs == 0f && System.nanoTime() < end)
         ime.onFinishInputView(true); settle()
-        assertTrue(FluxPrefs(app).modelTapMs > 0f)
+        assertTrue(FluxPrefs(app).modelCallMs > 0f)
     }
 
     /** Puts what the model would answer in its place, as the tiny one is never sure of anything. */
@@ -1711,7 +1913,6 @@ class FluxKeyImeServiceTest {
     @Test fun `the model reads what is in the field`() {
         installModel()
         FluxPrefs(app).putSnippet("@@", "me at home")
-        val undo = { ime.onSwipeUpUndoOrLearn(null) }
         val delete = { ime.onSwipeLeftDeleteWord() }
         val cases = mapOf<String, () -> Unit>(
             "hyphen" to { type("she is well-known ") },
@@ -1723,6 +1924,9 @@ class FluxKeyImeServiceTest {
             "two marks" to { type("wow!! that ") },
             "dash" to { type("the key - in ") },
             "taught word" to { type("i met zorblax"); undo(); type("and ") },
+            "word before changed" to { type("when "); typeU(); type(" love ") },
+            "word before changed and undone" to { type("when "); typeU(); type(" love "); undo(); type("so ") },
+            "the same with a mark" to { type("when "); typeU(); type(" love."); undo(); type("so ") },
             "delete and undo" to { type("see you in there "); delete(); undo() },
             "delete, undo and go on" to { type("see you in there now "); repeat(3) { delete() }; repeat(2) { undo() }; type("the ") },
             "backspace after quotes" to { type("he said \"hello\" and then "); ime.onBackspaceTap(false); type(" the ") },

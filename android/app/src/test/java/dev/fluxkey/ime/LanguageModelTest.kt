@@ -243,15 +243,15 @@ class LanguageModelTest {
 
     @Test fun `another file has another speed`() {
         install()
-        prefs.modelTapMs = 6.4f
+        prefs.modelCallMs = 6.4f
         install()
-        assertEquals(0f, prefs.modelTapMs, 0f)
-        prefs.modelTapMs = 6.4f
+        assertEquals(0f, prefs.modelCallMs, 0f)
+        prefs.modelCallMs = 6.4f
         prefs.ggufModelPath = ""
-        assertEquals(0f, prefs.modelTapMs, 0f)
+        assertEquals(0f, prefs.modelCallMs, 0f)
         // Nor does the time of the old one count for a file the keyboard has not loaded yet.
         model.onKeyboardHidden()
         settle()
-        assertEquals(0f, prefs.modelTapMs, 0f)
+        assertEquals(0f, prefs.modelCallMs, 0f)
     }
 }

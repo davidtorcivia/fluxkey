@@ -421,8 +421,8 @@ mod tests {
         engine.on_word_deleted();
         engine.on_word_deleted();
         let peek = engine.peek_last_slot().expect("saved slot for 'the' must remain active");
-        assert_eq!(peek.0, "the");
-        assert!(!peek.3.is_empty());
+        assert_eq!(peek.word, "the");
+        assert!(!peek.alts.is_empty());
         let swapped = engine.cycle_next_candidate().expect("Swipe Down must still cycle 'the'");
         assert_eq!(swapped.0, "the");
         assert_ne!(swapped.1, "the");
@@ -438,7 +438,7 @@ mod tests {
         engine.on_word_deleted_matching("123");
         assert_eq!(engine.decoder.lattice.last().map(|s| s.committed.as_str()), Some("car"));
         engine.set_context_words(&["Hello".into(), "world".into(), "the".into()]);
-        assert_eq!(engine.peek_last_slot().map(|x| x.0), Some("the".to_string()));
+        assert_eq!(engine.peek_last_slot().map(|x| x.word), Some("the".to_string()));
 
         // Explicit apostrophe protection: `your friend's`, `i'm` -> `I'm` (no duplicate!), `dogs'`.
         engine.reset_sentence();

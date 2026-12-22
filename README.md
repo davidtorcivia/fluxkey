@@ -12,16 +12,19 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - **Swipe Left:** Delete previous word (hold to repeat; Swipe Up restores up to 10 deleted words).
   - **Swipe Right / Space:** Commit word + space; **Double Space / Double Swipe Right** inserts `. ` atomically.
   - **Swipe Down:** Cycle autocorrect alternatives or trailing punctuation in-place.
-  - **Swipe Up:** Revert autocorrect & learn word permanently, restore deleted words, or quick-flick digits on `Q..P`.
+  - **Swipe Up:** Revert autocorrect & learn word permanently, take back a change to the word before, restore deleted words, or quick-flick digits on `Q..P`.
   - **Shift Inside a Word:** Capitalizes the next letter (`iPhone`, `McDonald`, `PDFs`). Such words are kept exactly as typed and learned with their capitals.
   - **Hold Space / 2-Finger Drag:** Smooth cursor scrubbing; **Hold `.` + Slide:** Floating punctuation fan.
   - **Incognito Lockout:** Zero brain/spatial/emoji persistence and Spacebar padlock indicator in password and `IME_FLAG_NO_PERSONALIZED_LEARNING` fields.
 - **Rust Typing Brain (`fluxkey-core`):**
   - Posture-aware per-key 2D Gaussian touch model with decoupled left/right thumb drift Kalmans and adaptive dwell tap-roll blending.
   - Position- & velocity-aware spatial + cognitive/phonetic A* trie decoder (fat-finger misses, insertions, deletions, transpositions, contractions, missed-space splitting, and accidental-space merging).
-  - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`).
+  - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`). The strip shows such a change, and Swipe Up takes it back.
   - Zero-parse `mmap` binary assets: `FLX2` lexicon (`1.40 MB`, 46.7k words) + `FLN3` bigram/trigram model (`1.04 MB`).
-  - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`. It reads the text before the word on a background thread while you type, helps to choose between the likely words, and can correct the previous word once the next one is there. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
+  - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`.
+    - It helps to choose between the likely words where the keyboard hesitates, which is about one word in six. It can correct the previous word once the next one is there, and it suggests the next word.
+    - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
+    - On 50,102 simulated test words, 96.46% came out right instead of 95.35%, and 0.30% instead of 0.45% were right as typed and then changed. These are simulated taps, all left uncorrected, with the model always ready in time. Speed and battery use on real phones have not been measured yet.
   - Portable local backup (`brain.flb`) of learned words, shortcuts and touch calibration, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install

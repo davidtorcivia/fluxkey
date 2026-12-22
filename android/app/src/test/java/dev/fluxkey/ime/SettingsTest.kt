@@ -320,10 +320,12 @@ class SettingsTest {
         val file = putModel()
         start("Language model")
         assertNull(a.find("Download, 38 MB"))
+        assertNotNull(a.shownText(), a.find("Improves corrections and suggests the next word. Installed, 0 MB."))
         a.tap("Remove")
         assertFalse(file.exists())
         assertEquals("", prefs.ggufModelPath)
         assertNotNull(a.find("Download, 38 MB"))
+        assertNotNull(a.shownText(), a.find("Improves corrections and suggests the next word. Runs on this phone."))
     }
 
     @Test fun `a model that does not work is not shown as installed`() {
@@ -345,8 +347,8 @@ class SettingsTest {
         putModel()
         start("Language model")
         assertNull(a.find("Speed"))
-        for ((ms, text) in listOf(6.4f to "6 ms per tap", 0.2f to "1 ms per tap", 41.7f to "42 ms per tap", 180f to "Too slow on this phone")) {
-            prefs.modelTapMs = ms
+        for ((ms, text) in listOf(6.4f to "6 ms per check", 0.2f to "1 ms per check", 41.7f to "42 ms per check", 180f to "Too slow on this phone")) {
+            prefs.modelCallMs = ms
             a.refresh()
             assertNotNull(a.shownText(), a.find("Speed"))
             assertNotNull(a.shownText(), a.find(text))

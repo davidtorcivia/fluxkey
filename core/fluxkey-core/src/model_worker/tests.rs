@@ -767,6 +767,59 @@ fn a_change_of_the_word_before_can_be_undone() {
 }
 
 #[test]
+fn a_change_can_be_undone_as_long_as_both_words_are_last() {
+    let changed = |e: &FluxKeyEngine| e.peek_last_slot().and_then(|s| s.change_before);
+    let of = Some(("if".to_string(), "of".to_string()));
+    // With another choice for the last word, and once more words have come and gone.
+    let (mut e, _) = if_the(OF_THE);
+    assert_eq!(changed(&e), of);
+    e.cycle_next_candidate().unwrap();
+    assert_eq!(changed(&e), of);
+    e.revert_retroactive_in_lattice("if");
+    assert_eq!(changed(&e), None);
+    type_off(&mut e, "thing", 0.0);
+    assert!(e.brain.session_cache.contains_key("if") && !e.brain.session_cache.contains_key("of"));
+
+    let (mut e, _) = if_the(OF_THE);
+    let other = commit_with(&mut e, "thing", 0.0, &[], &[]).committed;
+    assert_eq!(changed(&e), None);
+    e.on_word_deleted_matching(&other);
+    assert_eq!(changed(&e), of);
+    e.on_word_deleted_matching("the");
+    assert_eq!(e.peek_last_slot().map(|s| (s.word, s.change_before)), Some(("of".into(), None)));
+    e.cycle_next_candidate().unwrap();
+    commit_with(&mut e, "the", 0.0, THE, &[]);
+    assert_eq!(changed(&e), None);
+}
+
+/// The app would not find the word there.
+#[test]
+fn nothing_changes_across_a_comma() {
+    let mut e = FluxKeyEngine::new();
+    commit_with(&mut e, "if", 0.45, &[], &[]);
+    e.note_text_before(",", true);
+    assert!(e.model_job().others.is_empty());
+    assert_eq!(change(&commit_with(&mut e, "the", 0.0, THE, OF_THE)), None);
+}
+
+#[test]
+fn a_change_keeps_the_capitals() {
+    for (upper, first, want) in [(true, "IF", "OF"), (false, "If", "Of")] {
+        let mut e = FluxKeyEngine::new();
+        let shift = |i: usize| if upper || i == 0 { LetterCase::Shift } else { LetterCase::Lower };
+        for (i, c) in "if".chars().enumerate() {
+            let g = default_qwerty_layout()[letter_idx(c).unwrap()];
+            let off = if i == 0 { 0.45 } else { 0.0 };
+            e.push_letter(TapPoint::simple(g.x + g.w * off, g.y, 1000 + 80 * i as u64), shift(i));
+        }
+        assert_eq!(e.commit_word(2000).committed, first);
+        let other = e.decoder.other_last_words(&e.lexicon, &e.brain).1.remove(0);
+        let after = [(other.as_str(), "the", -1.0, true)];
+        assert_eq!(change(&commit_with(&mut e, "the", 0.0, THE, &after)), Some((first, want)));
+    }
+}
+
+#[test]
 fn a_word_typed_again_after_a_change_is_not_changed_again() {
     let by_word = |e: &mut FluxKeyEngine| {
         e.on_word_deleted_matching("the");
