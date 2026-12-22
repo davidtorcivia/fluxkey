@@ -110,6 +110,20 @@ class ActivitiesTest {
         assertArrayEquals(good, out.toByteArray())
     }
 
+    @Test fun `words and backups of an older version are not called damaged`() {
+        val old = brainWith("old").also { "FLB6".toByteArray().copyInto(it) }
+        brainFile.writeBytes(old)
+        File(app.filesDir, "brain.flb.bak").writeBytes(old)
+        val words = settings("Your words").shownText()
+        assertFalse(words, "damaged" in words)
+        val a = settings("Backup")
+        assertFalse(a.shownText(), "damaged" in a.shownText())
+        shadowOf(app.contentResolver).registerInputStream(uri, old.inputStream())
+        a.picked(102, uri)
+        assertTrue(a.shownText(), "from another version of FluxKey" in a.shownText())
+        assertFalse(a.shownText(), "damaged" in a.shownText())
+    }
+
     @Test fun `settings reject a model that does not load`() {
         val model = File(app.filesDir, "semantic_lm.gguf").apply { writeText("working model") }
         FluxPrefs(app).ggufModelPath = model.path

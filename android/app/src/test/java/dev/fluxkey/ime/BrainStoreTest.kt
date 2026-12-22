@@ -114,6 +114,31 @@ class BrainStoreTest {
         assertEquals("bad2", words(File(dir, "brain.flb.corrupt.1")))
     }
 
+    @Test fun `files from before an update are not damaged`() {
+        current.writeBytes("FLB6 one,two".toByteArray())
+        previous.writeBytes("FLB6 one".toByteArray())
+        val e = FakeEngine()
+        val s = store.openSession(e)
+        assertEquals(BrainLoad.NO_FILE, s.load())
+        assertFalse(store.hasDamagedFiles())
+        e.learn("new")
+        assertTrue(s.save())
+        assertEquals("<new>", words(current))
+        // Still there, should anyone want them.
+        assertEquals("FLB6 one,two", words(corrupt))
+        assertEquals(BrainImport.OTHER_VERSION, store.importFrom("FLB6 one,two".byteInputStream()))
+        assertEquals("<new>", words(current))
+
+        // A damaged file of the current format is.
+        for (bad in listOf("FLB7 cut o", "FLB", "")) {
+            current.writeBytes(bad.toByteArray())
+            assertEquals(BrainLoad.DAMAGED, store.openSession(FakeEngine()).load())
+            assertTrue(store.hasDamagedFiles())
+            assertEquals(BrainImport.NOT_A_BRAIN, store.importFrom(bad.byteInputStream()))
+            File(dir, "brain.flb.corrupt.2").delete()
+        }
+    }
+
     @Test fun `a file that cannot be set aside blocks saving`() {
         current.writeBytes("bad".toByteArray())
         // Renaming a file onto a non-empty directory fails.

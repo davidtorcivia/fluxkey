@@ -28,6 +28,8 @@ internal data class FieldFacts(
     /** The user typed sentences here, today or earlier. */
     val isProseByUse: Boolean = false,
     val fieldId: Int = View.NO_ID,
+    /** The app turned a password into plain text, so that the user can see it. */
+    val isRevealedPassword: Boolean = false,
 ) {
     /**
      * Finds this field again on the next visit. Null if nothing tells it from the app's other fields.
@@ -57,7 +59,8 @@ internal data class FieldFacts(
  * with `autocomplete="off"`, SearchView sets it when it shows its own suggestions, and big chat apps set it
  * on the message box. So the other signs decide what it is worth, the most reliable ones first:
  *
- * 1. Passwords (by type or by hint), addresses, filters, terminals and everything but text: never corrected.
+ * 1. Passwords (by type or by hint, also while they are shown), addresses, filters, terminals and everything
+ *    but text: never corrected.
  * 2. Without the flag, text is corrected.
  * 3. A hint that names a login or a code, or a code editor: as typed.
  * 4. Several lines, sentence capitals, a Send key, a web field or a hint like "Message": corrected.
@@ -70,12 +73,11 @@ internal fun typingModeFor(field: FieldFacts): TypingMode {
     val type = field.inputType
     val variation = type and InputType.TYPE_MASK_VARIATION
     if (field.isTerminal || type and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return TypingMode.RAW
-    if (variation in RAW_VARIATIONS) return TypingMode.RAW
+    if (variation in RAW_VARIATIONS || field.isRevealedPassword || field.isPasswordByHint) return TypingMode.RAW
     if (type and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS == 0) return TypingMode.CORRECTED
 
     val hints = field.hintKinds
     return when {
-        HintKind.PASSWORD in hints -> TypingMode.RAW
         HintKind.LOGIN in hints || field.packageName in CODE_EDITORS -> TypingMode.LITERAL
         type and PROSE_FLAGS != 0 || variation in PROSE_VARIATIONS -> TypingMode.CORRECTED
         field.action == EditorInfo.IME_ACTION_SEND || HintKind.PROSE in hints -> TypingMode.CORRECTED
@@ -86,10 +88,14 @@ internal fun typingModeFor(field: FieldFacts): TypingMode {
     }
 }
 
-/** A password whose input type does not say so, only its hint. The app shows it, but it is just as private. */
+/**
+ * A password whose input type does not say so, only its hint. The app shows it, but it is just as private.
+ * Several lines without the flag are for text, which can be about passwords.
+ */
 internal val FieldFacts.isPasswordByHint: Boolean
     get() = inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
-        inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0 && HintKind.PASSWORD in hintKinds
+        (inputType and InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS != 0 || inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE == 0) &&
+        HintKind.PASSWORD in hintKinds
 
 private val FieldFacts.isSearch: Boolean
     get() = action == EditorInfo.IME_ACTION_SEARCH || HintKind.SEARCH in hintKinds

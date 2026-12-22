@@ -137,7 +137,13 @@ class InputConnectionBridgeTest {
             "filter" to learned.type(InputType.TYPE_TEXT_VARIATION_FILTER) to TypingMode.RAW,
             "terminal" to learned.copy(isTerminal = true) to TypingMode.RAW,
             "no text class" to chat.copy(inputType = InputType.TYPE_NULL) to TypingMode.RAW,
-            // Without the flag nothing changes.
+            // Many apps set no flag either while they show a password.
+            "password without the flag" to unknown.copy(inputType = TEXT).hint("Password") to TypingMode.RAW,
+            "recovery phrase without the flag" to unknown.copy(inputType = TEXT).hint("Recovery phrase") to TypingMode.RAW,
+            "password with sentence capitals" to unknown.copy(inputType = TEXT or CAP_SENTENCES).hint("Password") to TypingMode.RAW,
+            "text about a password" to unknown.copy(inputType = TEXT or MULTI_LINE).hint("Why did you lose your password?")
+                to TypingMode.CORRECTED,
+            // Otherwise nothing changes without the flag.
             "username without the flag" to unknown.copy(inputType = TEXT).hint("Username") to TypingMode.CORRECTED,
         )
         for ((case, mode) in table) assertEquals(case.first, mode, typingModeFor(case.second))
@@ -198,6 +204,35 @@ class InputConnectionBridgeTest {
             ed.set("hunter |")
             assertNull(b.switchToProse(ic))
         }
+    }
+
+    @Test fun `a password stays private when the app reveals it`() {
+        val masked = TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        fun afterPassword(type: Int, text: String, id: Int = 5, sameVisit: Boolean = true) = InputConnectionBridge().apply {
+            ed.set("zorb|")
+            onStartInput(field(masked, id = 5), ic = ic)
+            ed.set(text)
+            // The service reports each field twice.
+            onStartInput(field(type, id = id), sameVisit = sameVisit, ic = ic)
+            onStartInput(field(type, id = id), sameVisit = true, ic = ic)
+        }
+        // Showing it can move the cursor to the start.
+        for (text in listOf("zorb|", "|zorb", "|zorb|")) for (type in listOf(TEXT, TEXT or CAP_SENTENCES)) {
+            val b = afterPassword(type, text)
+            assertTrue(text, b.isRawField && b.isPasswordField && b.isIncognitoField)
+            assertFalse(text, b.isTextMasked)
+            assertEquals(0, b.capFlags)
+            // Until the user moves on, in Compose within the same view.
+            ed.set("")
+            b.onStartInput(field(TEXT, id = 5), sameVisit = true, ic = ic)
+            assertFalse(b.isRawField || b.isPasswordField || b.isIncognitoField)
+        }
+        for (b in listOf(
+            afterPassword(TEXT, "|"),
+            afterPassword(TEXT, "hello|", id = 6),
+            afterPassword(TEXT, "hello|", sameVisit = false),
+            afterPassword(TEXT or MULTI_LINE, "hello|"),
+        )) assertFalse(b.isRawField || b.isPasswordField || b.isIncognitoField)
     }
 
     @Test fun `only fields that can be found again have a key`() {

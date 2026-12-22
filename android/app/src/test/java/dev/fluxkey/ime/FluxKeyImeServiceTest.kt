@@ -700,6 +700,24 @@ class FluxKeyImeServiceTest {
         assertEquals(emptyList<String>(), learnedWords())
     }
 
+    @Test fun `a shown password is neither corrected nor learned`() {
+        repeat(3) {
+            open(field(TEXT, hint = "Password"))
+            type("zorblixa! recieve ")
+            assertEquals("zorblixa! recieve |", ed.toString())
+            // Shown while it is typed, by an app that gives no hint.
+            open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            type("zorbli")
+            restart()
+            type("xa recieve\n")
+            assertEquals("zorblixa recieve|", ed.toString())
+        }
+        assertEquals(emptyList<String>(), learnedWords())
+        open()
+        type("recieve ")
+        assertEquals("Receive |", ed.toString())
+    }
+
     @Test fun `accounts and secrets in chat apps are neither corrected nor learned`() {
         val next = EditorInfo.IME_ACTION_NEXT
         val fields = listOf(
@@ -1533,6 +1551,10 @@ class FluxKeyImeServiceTest {
         assertTrue("zorbl" in learned())
         assertFalse("quuxy" in learned())
         assertTrue(File(app.filesDir, "brain.flb.corrupt").exists())
+    }
+
+    @Test fun `the store knows the format of the engine`() {
+        assertEquals(BrainStore.FORMAT, String(NativeEngine().use { it.saveBrain() }, 0, 4))
     }
 
     @Test fun `import reaches a running keyboard`() {

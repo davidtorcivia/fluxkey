@@ -85,6 +85,7 @@ internal object FileWork {
         return when (input.use { BrainStore.get(app).importFrom(it) }) {
             BrainImport.IMPORTED -> "Backup imported"
             BrainImport.NOT_A_BRAIN, BrainImport.TOO_LARGE -> "Not imported. The file is damaged or not a FluxKey backup. Your words are unchanged."
+            BrainImport.OTHER_VERSION -> "Not imported. This backup is from another version of FluxKey. Your words are unchanged."
             BrainImport.SAVE_FAILED -> "Not imported. The file could not be saved."
         }
     }

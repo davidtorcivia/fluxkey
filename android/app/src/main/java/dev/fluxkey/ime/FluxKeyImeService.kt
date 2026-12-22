@@ -250,7 +250,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun startField(info: EditorInfo?, sameVisit: Boolean) {
-        icBridge.onStartInput(info, prefs.correctEverywhere, sameVisit, prefs::wantsCorrections)
+        icBridge.onStartInput(info, prefs.correctEverywhere, sameVisit, currentInputConnection, prefs::wantsCorrections)
         if (icBridge.recheckLearnedProse(currentInputConnection)) rememberField(null)
     }
 

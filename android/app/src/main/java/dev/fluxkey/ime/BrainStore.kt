@@ -29,23 +29,24 @@ enum class BrainLoad {
     /** The current file was missing or damaged, the previous version loaded instead. */
     RECOVERED,
 
-    /** Nothing was ever saved: start empty. */
+    /** Nothing was ever saved, or only by a version of FluxKey with another file format: start empty. */
     NO_FILE,
 
-    /** No usable version was left. The damaged files were set aside: start empty. */
+    /** No usable version was left, and not just because of an update. The damaged files were set aside: start empty. */
     DAMAGED,
 
     /** The files could not be read or set aside, or the engine is closed. Saving stays blocked. */
     FAILED,
 }
 
-enum class BrainImport { IMPORTED, NOT_A_BRAIN, TOO_LARGE, SAVE_FAILED }
+enum class BrainImport { IMPORTED, NOT_A_BRAIN, OTHER_VERSION, TOO_LARGE, SAVE_FAILED }
 
 /**
  * Single owner of `brain.flb` for the keyboard service and all activities (they share one process).
  *
  * On disk: `brain.flb` is the current version, `brain.flb.bak` the one before it, `brain.flb.tmp` a
- * write in progress, and `brain.flb.corrupt*` are damaged files kept for inspection.
+ * write in progress, and `brain.flb.corrupt*` are files that could not be read, kept for inspection. They
+ * are damaged or from a version of FluxKey with another format.
  *
  * Every engine works through its own [Session]. Each write bumps [revision]; a session whose engine is
  * based on an older revision must reload before it may write, so nobody overwrites changes they have
@@ -137,7 +138,7 @@ class BrainStore internal constructor(
     /** Replaces the brain with a backup. A file that is not a complete brain leaves everything as it is. */
     fun importFrom(input: InputStream): BrainImport {
         val bytes = readAtMost(input, MAX_BYTES) ?: return BrainImport.TOO_LARGE
-        if (!verify(bytes)) return BrainImport.NOT_A_BRAIN
+        if (!verify(bytes)) return if (isOtherFormat(bytes)) BrainImport.OTHER_VERSION else BrainImport.NOT_A_BRAIN
         synchronized(lock) {
             // The replaced brain becomes the .bak, so it should be up to date.
             flushLive(except = null)
@@ -160,15 +161,17 @@ class BrainStore internal constructor(
     /** Size of the current file in bytes, 0 if there is none. */
     fun sizeBytes(): Long = current.length()
 
-    fun hasDamagedFiles(): Boolean =
-        dir.list()?.any { it.startsWith("$FILE_NAME.corrupt") } == true
+    fun hasDamagedFiles(): Boolean = dir.listFiles()?.any { f ->
+        f.name.startsWith("$FILE_NAME.corrupt") &&
+            !runCatching { f.inputStream().use { s -> ByteArray(4).also { s.read(it) } } }.map(::isOtherFormat).getOrDefault(false)
+    } == true
 
     private fun flushLive(except: Session?) {
         live?.takeIf { it !== except }?.saveLocked()
     }
 
     private fun loadInto(codec: BrainCodec): BrainLoad {
-        var setAside = false
+        var damaged = false
         // A crash between the two renames in `write` leaves no current file but a complete .tmp, which
         // is newer than the .bak.
         for (f in listOf(current, pending, previous)) {
@@ -184,10 +187,10 @@ class BrainStore internal constructor(
                 pending.delete()
             } else {
                 if (!setAside(f)) return BrainLoad.FAILED
-                setAside = true
+                if (!isOtherFormat(bytes)) damaged = true
             }
         }
-        return if (setAside) BrainLoad.DAMAGED else BrainLoad.NO_FILE
+        return if (damaged) BrainLoad.DAMAGED else BrainLoad.NO_FILE
     }
 
     private fun write(bytes: ByteArray): Boolean = try {
@@ -220,7 +223,7 @@ class BrainStore internal constructor(
         val target = (0 until MAX_DAMAGED).map { i ->
             File(dir, if (i == 0) "$FILE_NAME.corrupt" else "$FILE_NAME.corrupt.$i")
         }.let { names -> names.firstOrNull { !it.exists() } ?: names.last() }
-        Log.w(TAG, "Setting damaged ${f.name} aside as ${target.name}")
+        Log.w(TAG, "Setting unreadable ${f.name} aside as ${target.name}")
         return f.renameTo(target)
     }
 
@@ -233,6 +236,16 @@ class BrainStore internal constructor(
         private const val TAG = "FluxKeyBrain"
         private const val FILE_NAME = "brain.flb"
         private const val NOT_LOADED = -1L
+
+        /** The one format the engine reads, `FLB_MAGIC` in the core. */
+        internal const val FORMAT = "FLB7"
+
+        /** True for a file of a FluxKey with another format. Nothing is wrong with it, but it does not load. */
+        private fun isOtherFormat(bytes: ByteArray): Boolean {
+            val header = String(bytes, 0, minOf(bytes.size, FORMAT.length), Charsets.ISO_8859_1)
+            return header != FORMAT && Regex("FLB[0-9]").matches(header)
+        }
+
         private const val MAX_DAMAGED = 4
 
         /** Far above any real brain; keeps a wrongly picked video from exhausting memory. */

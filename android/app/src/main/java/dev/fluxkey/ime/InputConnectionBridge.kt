@@ -93,12 +93,14 @@ class InputConnectionBridge {
     /**
      * @param correctEverywhere the user wants corrections even where the app asks for no suggestions.
      * @param sameVisit the user may still be in the same field, so what was found out about it stays.
+     * @param ic shows whether the field has text.
      * @param wantsCorrections looks a [fieldKey] up, see [FluxPrefs.wantsCorrections].
      */
     fun onStartInput(
         info: EditorInfo?,
         correctEverywhere: Boolean = false,
         sameVisit: Boolean = false,
+        ic: InputConnection? = null,
         wantsCorrections: (String) -> Boolean? = { null },
     ) {
         currentPackage = info?.packageName ?: ""
@@ -110,7 +112,7 @@ class InputConnectionBridge {
         val pkgLower = currentPackage.lowercase()
         val isTerminal = pkgLower.contains("termux") || pkgLower.contains("ssh") || pkgLower.contains("connectbot")
         val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-        val newFacts = FieldFacts(
+        var newFacts = FieldFacts(
             inputType = inputType,
             action = action,
             packageName = currentPackage,
@@ -118,6 +120,13 @@ class InputConnectionBridge {
             isTerminal = isTerminal,
             fieldId = info?.fieldId ?: View.NO_ID,
         )
+        // "Show password" often makes the field an ordinary one. In Compose and Flutter the next field looks just
+        // the same, but that one is usually empty.
+        if (sameVisit && isPasswordField && cls == InputType.TYPE_CLASS_TEXT &&
+            flags and InputType.TYPE_TEXT_FLAG_MULTI_LINE == 0 &&
+            newFacts == facts.copy(inputType = inputType, action = action, isRevealedPassword = false) &&
+            getSurroundingSnapshot(ic, 1, 1)?.let { it.hasSelection || it.before.isNotEmpty() || it.after.isNotEmpty() } == true
+        ) newFacts = newFacts.copy(isRevealedPassword = true)
         // Apps change the Enter key of a field while someone types in it.
         if (!sameVisit || newFacts != facts.copy(action = action)) {
             proseThisVisit = null
@@ -130,7 +139,7 @@ class InputConnectionBridge {
                 variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
             )) || (cls == InputType.TYPE_CLASS_NUMBER &&
             variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-        isPasswordField = isTextMasked || newFacts.isPasswordByHint ||
+        isPasswordField = isTextMasked || newFacts.isRevealedPassword || newFacts.isPasswordByHint ||
             (cls == InputType.TYPE_CLASS_TEXT && variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
 
         val noPersonalized = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
