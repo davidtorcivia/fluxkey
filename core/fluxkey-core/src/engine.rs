@@ -16,6 +16,15 @@ use crate::types::{AppCategory, CommitAction, KeyGaussianDebug, KeyGeom, LetterC
 /// From this log-probability on, a word is too common to take its capitals from a single use.
 const COMMON_WORD_LP: f32 = -11.0;
 
+/// A known word is written with a capital (`Rose`) after this many uses in a row where the user shifted it.
+const CAPITALS_TO_LEARN: u32 = 3;
+/// A word as common as `hope` or `will` also has to be missing in lower case, for as many words as would
+/// otherwise have had this many of it.
+const EVERYDAY_WORD_LP: f32 = -8.6;
+const LOWER_USES_MISSED: f32 = 3.0;
+/// `march` instead of `March`: how often in a row the user has to insist on it.
+const LOWER_TO_LEARN: u32 = 2;
+
 /// Letters and apostrophes, as they are in the text before the cursor.
 fn is_word_char(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '\''
@@ -54,6 +63,8 @@ struct PendingBrainObs {
     typed_inner_capital: bool,
     /// The user made the first letter, and only that, a capital.
     typed_title_case: bool,
+    /// So they did with a word next to it.
+    in_title: bool,
     /// The keyboard capitalized letters of it.
     auto_capital: bool,
     /// Taps to adapt the touch model with (empty when they do not line up with `word`), and the
@@ -807,6 +818,7 @@ impl FluxKeyEngine {
                 self.learn_title_case(&obs.word);
             }
             self.brain.observe_plain(&obs.word);
+            self.learn_first_case(&obs);
             if !corrected && unknown_literal && !casing_learned {
                 let own_casing = !obs.auto_capital && (obs.prev1.is_some() || has_inner_capital(&obs.word));
                 self.brain.observe_unknown_kept(&obs.word, own_casing, obs.deliberate);
@@ -867,13 +879,51 @@ impl FluxKeyEngine {
     fn learn_title_case(&mut self, word: &str) {
         let word = word.strip_suffix("'s").unwrap_or(word);
         let alpha = alpha_key(word);
-        if picked_up_casing(&alpha, &self.lexicon, &self.brain).is_none() {
-            return;
+        let Some(learned) = picked_up_casing(&alpha, &self.lexicon, &self.brain) else { return };
+        if !has_inner_capital(learned) && self.lexicon.lookup_alpha(&alpha).is_some() {
+            return; // See `learn_first_case`.
         }
         // `Sure` instead of the learned `suRe` does not make `sure` a name.
         match self.common_spelling(&alpha) {
-            Some(usual) => self.brain.set_casing(&alpha, &usual),
+            Some(usual) => self.brain.set_casing(&alpha, &usual, true),
             None => self.brain.observe_title_case(word),
+        }
+    }
+
+    /// Whether the user writes a word that everybody knows with a first capital (`Rose`), or without the usual
+    /// one (`march`).
+    fn learn_first_case(&mut self, obs: &PendingBrainObs) {
+        let word = obs.word.strip_suffix("'s").unwrap_or(&obs.word);
+        let key = alpha_key(word);
+        // An automatic capital says nothing, nor does a word in capitals.
+        if obs.auto_capital || key.len() < 2 || key.len() != word.len() || word[1..] != key[1..] {
+            return;
+        }
+        let Some((_, listed, lp)) = self.lexicon.lookup_alpha(&key) else { return };
+        let listed = listed.to_string();
+        let learned = self.brain.learned_words.get(&key);
+        let usual = learned.map_or(&listed, |lw| &lw.canonical);
+        let front_only = |w: &str| w.len() == key.len() && w[1..] == key[1..];
+        if learned.is_some_and(|lw| lw.pinned) || !front_only(&listed) || !front_only(usual) {
+            return;
+        }
+        if usual == word {
+            self.brain.forget_first_case(&key);
+            return;
+        }
+        let enough = if word == key {
+            self.brain.count_first_case(word, None).0 >= LOWER_TO_LEARN
+        } else {
+            // At the start of a clause or in a title, any word can have a capital.
+            let Some(before) = obs.prev1.as_deref().filter(|_| !obs.after_symbol && !obs.in_title) else { return };
+            if !obs.typed_title_case {
+                return;
+            }
+            let (uses, words) = self.brain.count_first_case(word, Some(before));
+            uses >= CAPITALS_TO_LEARN && (lp < EVERYDAY_WORD_LP || words as f32 * lp.exp() >= LOWER_USES_MISSED)
+        };
+        if enough {
+            self.brain.set_casing(&key, word, word == listed);
         }
     }
 
@@ -930,7 +980,8 @@ impl FluxKeyEngine {
         same_keys
     }
 
-    /// The user typed the letters of a word again after the keyboard had changed their case.
+    /// The user typed the letters of a word again after the keyboard had changed their case. They stay as typed,
+    /// and a casing that was only picked up from use is dropped.
     fn reject_casing(&mut self, old: &PendingBrainObs, raw: &str) {
         let wanted = self.decoder.typed_by_hand(&self.spatial);
         let shouted = wanted.len() > 1 && !wanted.contains(|c: char| c.is_ascii_lowercase());
@@ -941,8 +992,10 @@ impl FluxKeyEngine {
         let alpha = alpha_key(&wanted);
         if picked_up_casing(&alpha, &self.lexicon, &self.brain).is_some() {
             let casing = self.common_spelling(&alpha).unwrap_or(wanted);
-            self.brain.set_casing(&alpha, &casing);
+            let listed = self.lexicon.lookup_alpha(&alpha).is_some_and(|found| found.1 == casing);
+            self.brain.set_casing(&alpha, &casing, listed);
         }
+        self.decoder.keeps_case = true;
     }
 
     /// Commit current word via Space / Swipe Right / Punctuation.
@@ -985,6 +1038,16 @@ impl FluxKeyEngine {
         if action.merged_prev_word {
             self.pending_obs = None;
         }
+        // `Happy Birthday Everyone`: such capitals belong to the title. The first word of a sentence has one
+        // anyway, and `I` always.
+        let is_i = |word: &str| word.split('\'').next() == Some("I");
+        let in_title = typed_title_case
+            && !after_symbol
+            && !is_i(&action.committed)
+            && self.pending_obs.as_ref().is_some_and(|p| p.typed_title_case && p.prev1.is_some() && !is_i(&p.word));
+        if let Some(p) = self.pending_obs.as_mut().filter(|_| typed_title_case && !after_symbol) {
+            p.in_title |= !is_i(&action.committed);
+        }
         let edited = self.pending_obs.take_if(|_| action.retroactive.is_some());
         self.flush_pending_observation();
 
@@ -1007,6 +1070,7 @@ impl FluxKeyEngine {
                 now_ms,
                 typed_inner_capital,
                 typed_title_case,
+                in_title,
                 auto_capital,
                 swiped_from: None,
                 counted: false,
@@ -1071,6 +1135,7 @@ impl FluxKeyEngine {
                 counted: true,
                 typed_inner_capital: false,
                 typed_title_case: false,
+                in_title: false,
                 auto_capital: false,
                 taps: Vec::new(),
                 posture: self.spatial.posture.current,

@@ -52,8 +52,8 @@ impl LearnedWord {
     }
 }
 
-/// A string on its way to becoming one of the user's words: one outside the lexicon, or a common word
-/// typed with capitals inside.
+/// A string on its way to becoming one of the user's words: one outside the lexicon, or a word that the
+/// user writes with other capitals.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnknownWord {
     /// How often it survived exactly as typed, and how often a correction of it did.
@@ -63,6 +63,10 @@ pub struct UnknownWord {
     pub cased: Option<String>,
     /// `TypingStats::total_words` when it was last typed.
     pub last_seen: u64,
+    /// For the first letter of a known word: the same when it was first typed with `cased`, and the hash of
+    /// the word before it the last time.
+    pub since: u64,
+    pub after: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -307,13 +311,41 @@ impl PersonalBrain {
         }
     }
 
-    /// Replace the casing of a learned word.
-    pub fn set_casing(&mut self, key: &str, word: &str) {
-        if let Some(lw) = self.learned_words.get_mut(key) {
-            lw.canonical = word.to_string();
-            self.unknown_words.remove(key);
+    /// The user chose the case of the first letter of a known word against its usual one. Returns how often that
+    /// happened in a row, and over how many words they typed. `after` is the word before it, if the same one twice
+    /// is to count once: whoever writes `Happy Birthday` need not write `Birthday`.
+    pub fn count_first_case(&mut self, word: &str, after: Option<&str>) -> (u32, u64) {
+        let now = self.stats.total_words;
+        let after = after.map_or(0, fnv1a_lower);
+        let entry = self.unknown_word(alpha_key(word));
+        if entry.cased.as_deref() != Some(word) {
+            *entry = UnknownWord { cased: Some(word.to_string()), last_seen: now, since: now, ..Default::default() };
+        }
+        if after == 0 || after != entry.after {
+            entry.kept += 1;
+            entry.after = after;
+        }
+        (entry.kept, now.saturating_sub(entry.since))
+    }
+
+    /// The user wrote a known word in its usual case.
+    pub fn forget_first_case(&mut self, key: &str) {
+        if self.unknown_words.remove(key).is_some() {
             self.dirty = true;
         }
+    }
+
+    /// The user writes `word` like this from now on. If that is how it is `listed` in the lexicon, there is
+    /// nothing special about it any more.
+    pub fn set_casing(&mut self, key: &str, word: &str, listed: bool) {
+        self.unknown_words.remove(key);
+        if listed {
+            self.learned_words.remove(key);
+        } else {
+            let lw = LearnedWord { canonical: String::new(), count: 1, pinned: false };
+            self.learned_words.entry(key.to_string()).or_insert(lw).canonical = word.to_string();
+        }
+        self.dirty = true;
     }
 
     /// If `word` was typed without capitals inside, an earlier use with some was not a habit.
@@ -658,6 +690,8 @@ impl PersonalBrain {
             out.extend_from_slice(&u.kept.to_le_bytes());
             out.extend_from_slice(&u.replaced.to_le_bytes());
             out.extend_from_slice(&u.last_seen.to_le_bytes());
+            out.extend_from_slice(&u.since.to_le_bytes());
+            out.extend_from_slice(&u.after.to_le_bytes());
         }
 
         // 3. Top-25k Bigrams sorted by frequency.
@@ -873,13 +907,15 @@ impl BrainSnapshot {
             }
         }
 
-        for _ in 0..r.count(20)? {
+        for _ in 0..r.count(if from_1_10 { 20 } else { 36 })? {
             let (key, cased) = (r.str()?, r.str()?);
             let word = UnknownWord {
                 kept: r.u32()?.min(MAX_STORED_COUNT),
                 replaced: r.u32()?.min(MAX_STORED_COUNT),
                 cased: Some(cased).filter(|c| !c.is_empty()),
                 last_seen: r.u64()?,
+                since: if from_1_10 { 0 } else { r.u64()? },
+                after: if from_1_10 { 0 } else { r.u64()? },
             };
             brain.unknown_words.insert(key, word);
         }

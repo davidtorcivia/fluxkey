@@ -229,6 +229,8 @@ pub struct WordDecoder {
     pub lattice: Vec<LatticeSlot>,
     /// The user took back a correction of the word being typed and typed the same keys again.
     pub(crate) insisted: bool,
+    /// The same, but the keyboard had only changed the case of the letters.
+    pub(crate) keeps_case: bool,
     /// The words of the current sentence, up to 32.
     pub sentence_words: Vec<String>,
     /// True immediately after sentence-ending punctuation (`.`, `!`, `?`): suppresses cross-sentence
@@ -276,6 +278,7 @@ impl WordDecoder {
             revision: 0,
             lattice: Vec::with_capacity(LATTICE_HISTORY),
             insisted: false,
+            keeps_case: false,
             sentence_words: Vec::with_capacity(32),
             sentence_boundary: false,
             after_symbol: false,
@@ -1086,6 +1089,7 @@ impl WordDecoder {
         let typed = self.raw_literal(spatial);
         let raw_literal = typed.to_ascii_lowercase();
         let word_case = self.word_case();
+        let keeps_case = std::mem::take(&mut self.keeps_case);
 
         if taps.is_empty() {
             return CommitAction {
@@ -1213,9 +1217,8 @@ impl WordDecoder {
         let capitalize = self.letter_case(0).is_upper();
         winner = apply_casing(&winner, capitalize, force_upper);
         // Shift overrules a casing that was only picked up from use.
-        let shift_wins = self.has_typed_title_case()
-            && winner.eq_ignore_ascii_case(&typed)
-            && picked_up_casing(&raw_alpha, lexicon, brain).is_some();
+        let shifted = self.has_typed_title_case() && picked_up_casing(&raw_alpha, lexicon, brain).is_some();
+        let shift_wins = (keeps_case || shifted) && winner.eq_ignore_ascii_case(&typed);
         if shift_wins {
             winner = typed.clone();
         }

@@ -2117,6 +2117,168 @@ mod literal_tests {
         }
     }
 
+    /// The shipped lexicon with some of its words written differently.
+    fn engine_listing(words: &[&str]) -> FluxKeyEngine {
+        let mut e = shipped_engine();
+        let all: Vec<(String, f32)> = (0..e.lexicon.word_count())
+            .map(|i| {
+                let word = e.lexicon.word(i);
+                let listed = words.iter().find(|w| w.eq_ignore_ascii_case(word)).copied();
+                (listed.unwrap_or(word).to_string(), e.lexicon.word_lp(i).exp() * 1e9)
+            })
+            .collect();
+        e.set_lexicon(crate::lexicon::Lexicon::build_from_entries(all.iter().map(|(w, f)| (w.as_str(), *f as f64))));
+        e
+    }
+
+    /// Types a sentence, with shift for its capitals. Returns what is on the screen.
+    fn write(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        let words = text.split(' ').map(|word| {
+            let first = if word.starts_with(char::is_uppercase) { LetterCase::Shift } else { LetterCase::Lower };
+            type_cased(e, word, first);
+            e.commit_word(5_000).committed
+        });
+        let out = words.collect::<Vec<_>>().join(" ");
+        e.reset_sentence();
+        out
+    }
+
+    #[test]
+    fn a_capital_that_the_user_keeps_typing_is_learned_for_a_known_word() {
+        let mut e = engine_listing(&["rose", "bristol", "sarah"]);
+        for (n, text) in ["ask Rose about it", "met Bristol people", "with Rose today", "hi Sarah", "in Bristol now"].iter().enumerate() {
+            assert_eq!(write(&mut e, text), *text);
+            assert!(e.brain.learned_words.is_empty(), "{n}");
+        }
+        assert_eq!(write(&mut e, "ask rose"), "ask rose", "back in lower case");
+        for text in ["ask Rose about it", "with Rose today", "to Bristol then"] {
+            write(&mut e, text);
+        }
+        assert_eq!((casing(&e, "rose"), casing(&e, "bristol").as_deref()), (None, Some("Bristol")));
+        let mut e2 = engine_listing(&["rose", "bristol", "sarah"]);
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        assert_eq!(write(&mut e2, "is Rose's car here"), "is Rose's car here", "the run goes on after a restart");
+        assert_eq!(write(&mut e2, "for rose and bristol"), "for Rose and Bristol");
+        assert_eq!(casing(&e2, "sarah"), None);
+        // It is an ordinary word in all other ways.
+        assert!(!e2.brain.learned_words["rose"].pinned);
+        assert!(e2.forget_word_explicit("Rose"));
+        assert_eq!(write(&mut e2, "for rose"), "for rose");
+    }
+
+    #[test]
+    fn capitals_that_say_nothing_about_a_known_word_are_not_learned() {
+        let mut e = engine_listing(&["birthday", "rose", "bill", "frank"]);
+        for _ in 0..4 {
+            // Sentence starts, by the keyboard and by hand.
+            use_at_start(&mut e, "Rose");
+            write(&mut e, "Rose is here");
+            // Capitals throughout, titles, and always the same phrase.
+            write(&mut e, "a ROSE for me");
+            write(&mut e, "the ROSE is red");
+            write(&mut e, "see The Bill Of Rights");
+            write(&mut e, "read Frank Talk now");
+            write(&mut e, "Happy Birthday to you");
+        }
+        // After a comma, a quote or the like.
+        for before in ["so, ", "say \"", "no: ", "1. "] {
+            e.reset_sentence();
+            e.set_context_text(before);
+            type_cased(&mut e, "Rose", LetterCase::Shift);
+            e.commit_word(5_000);
+        }
+        e.reset_sentence();
+        assert!(e.brain.learned_words.is_empty(), "{:?}", e.brain.learned_words);
+        assert_eq!(write(&mut e, "a rose and bill and frank"), "a rose and bill and frank");
+        // `I` is no title.
+        for text in ["so I Rose", "do Rose I", "but I'm Rose"] {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "rose").as_deref(), Some("Rose"));
+    }
+
+    #[test]
+    fn an_everyday_word_needs_more_than_a_talk_about_somebody_of_that_name() {
+        let mut e = engine_listing(&["will"]);
+        let talk = ["ask Will", "with Will today", "is Will here", "and Will too", "hi Will", "to Will then"];
+        for text in talk {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "will"), None);
+        assert_eq!(write(&mut e, "it will be fine"), "it will be fine");
+        // Somebody who would have written it by now if they ever did.
+        write(&mut e, talk[0]);
+        for _ in 0..350 {
+            write(&mut e, "all good at home");
+        }
+        for text in talk {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "will").as_deref(), Some("Will"));
+    }
+
+    /// Types `text`, swipes its last word away and types that again. Returns what the word is then.
+    fn insist_on_lower_case(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        let (before, last) = text.rsplit_once(' ').unwrap();
+        e.set_context_text(&format!("{before} "));
+        tap_word(e, last, 0.0, 0.0);
+        let first = e.commit_word(5_000).committed;
+        assert!(first.starts_with(char::is_uppercase), "{first}");
+        e.on_word_deleted_matching(&first);
+        tap_word(e, last, 0.0, 0.0);
+        let second = e.commit_word(6_000).committed;
+        e.reset_sentence();
+        second
+    }
+
+    #[test]
+    fn a_listed_capital_goes_if_the_user_keeps_taking_it_back() {
+        let listing = ["March", "English", "Monday"];
+        let mut e = engine_listing(&listing);
+        assert_eq!(write(&mut e, "in march or on monday"), "in March or on Monday");
+        // The same keys again are kept as they are, and the second time they are learned.
+        assert_eq!(insist_on_lower_case(&mut e, "they march"), "march");
+        assert_eq!(write(&mut e, "in march"), "in March", "that may have been the other word");
+        assert_eq!(insist_on_lower_case(&mut e, "they march"), "march");
+        assert_eq!(casing(&e, "march"), None, "the capital was fine in between");
+        let mut e2 = engine_listing(&listing);
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        assert_eq!(insist_on_lower_case(&mut e2, "we march"), "march");
+        assert_eq!(write(&mut e2, "they march on monday"), "they march on Monday");
+        assert_eq!(write(&mut e2, "it is English and march"), "it is English and march");
+        // Shift still makes a capital, and brings the usual one back if it is always there.
+        for text in ["in March", "since March", "by March"] {
+            assert_eq!(write(&mut e2, text), text);
+        }
+        assert_eq!(write(&mut e2, "in march"), "in March");
+        assert_eq!(casing(&e2, "march"), None);
+
+        // Swipe Up settles it at once.
+        e2.set_context_text("my ");
+        tap_word(&mut e2, "english", 0.0, 0.0);
+        assert_eq!(e2.commit_word(5_000).committed, "English");
+        assert_eq!(e2.revert_and_learn_last().unwrap().1, "english");
+        assert_eq!(write(&mut e2, "speak english"), "speak english");
+        for text in ["in English", "speak English", "my English", "good English"] {
+            write(&mut e2, text);
+        }
+        assert_eq!(write(&mut e2, "speak english"), "speak english", "what is taught stays");
+    }
+
+    #[test]
+    fn a_learned_capital_goes_when_the_user_takes_it_back() {
+        let mut e = engine_listing(&["rose"]);
+        for text in ["ask Rose about it", "with Rose today", "hi Rose"] {
+            write(&mut e, text);
+        }
+        assert_eq!(write(&mut e, "a rose"), "a Rose");
+        assert_eq!(insist_on_lower_case(&mut e, "a rose"), "rose");
+        assert_eq!(write(&mut e, "a rose"), "a rose");
+        assert_eq!(casing(&e, "rose"), None);
+    }
+
     /// An engine that has learned `Tadhg` from three uses.
     fn knows_tadhg() -> FluxKeyEngine {
         let mut e = shipped_engine();
