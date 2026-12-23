@@ -27,7 +27,14 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
         FINISHING,
     }
 
-    enum class Problem { MICROPHONE_IN_USE, NOTHING_HEARD }
+    enum class Problem {
+        MICROPHONE_IN_USE,
+        NOTHING_HEARD,
+
+        /** Neither the user nor a pause has ended it. */
+        TOO_LONG,
+        ENGINE_FAILED,
+    }
 
     interface Listener {
         fun onVoiceState(state: State)
@@ -38,7 +45,7 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
         /** Everything said so far. It may still change. */
         fun onVoiceText(text: String)
 
-        /** The final text, empty only if there is a [problem]. */
+        /** The final text, empty only if there is a [problem]. There can be both. */
         fun onVoiceEnd(text: String, problem: Problem?)
     }
 
@@ -69,10 +76,10 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
                     // It is closed when it comes back, if ever.
                     s.worker.close()
                     stuck += s.worker
-                    end(s, "", null)
+                    end(s, "", Problem.ENGINE_FAILED)
                 }
                 // The microphone does not even say that it is lost.
-                s.isRecording && now - s.soundAt > DEAF_MS -> onRecorded(s, isLost = true)
+                s.isRecording && now - s.soundAt > DEAF_MS -> onRecorded(s, Problem.MICROPHONE_IN_USE)
             }
         }
     }
@@ -83,7 +90,7 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
         main.removeCallbacks(freeSoon)
         stuck.removeAll { it.busySince == 0L }
         if (stuck.size >= MAX_STUCK) {
-            listener.onVoiceEnd("", Problem.NOTHING_HEARD)
+            listener.onVoiceEnd("", Problem.ENGINE_FAILED)
             return
         }
         val w = worker?.takeUnless { it.isGone } ?: Worker(create).also { worker = it }
@@ -132,11 +139,10 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
     }
 
     /** On the main thread, when the microphone is off again. */
-    private fun onRecorded(s: Session, isLost: Boolean) {
+    private fun onRecorded(s: Session, problem: Problem?) {
         if (session !== s || !s.isRecording) return
         s.isRecording = false
-        val problem = if (isLost) Problem.MICROPHONE_IN_USE else null
-        if (isLost && !s.hasSound) {
+        if (problem == Problem.MICROPHONE_IN_USE && !s.hasSound) {
             end(s, "", problem)
             return
         }
@@ -195,7 +201,7 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
                     job(e)
                 } catch (_: Throwable) {
                     close()
-                    main.post { session?.let { if (it.worker === this) end(it, "", null) } }
+                    main.post { session?.let { if (it.worker === this) end(it, "", Problem.ENGINE_FAILED) } }
                 }
                 busySince = 0L
             }
@@ -238,25 +244,25 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
         @Volatile private var textAt = -1L
 
         override fun run() {
-            val isLost = try {
+            val problem = try {
                 microphone.start()
                 listen()
             } catch (_: Throwable) {
-                true
+                Problem.MICROPHONE_IN_USE
             }
             runCatching { microphone.stop() }
-            main.post { onRecorded(this, isLost) }
+            main.post { onRecorded(this, problem) }
         }
 
-        /** Until there is a reason to stop. Returns true if that is the microphone. */
-        private fun listen(): Boolean {
+        /** Until there is a reason to stop. Returns it if the user has to know. */
+        private fun listen(): Problem? {
             var doneAt = Long.MAX_VALUE
             while (true) {
                 val chunk = ShortArray(CHUNK)
                 var n = 0
                 while (n < CHUNK) {
                     val got = microphone.read(chunk, n, minOf(FRAME, CHUNK - n))
-                    if (isDropped || !isRecording) return false
+                    if (isDropped || !isRecording) return null
                     if (got > 0) {
                         soundAt = SystemClock.uptimeMillis()
                         val level = ears.hear(chunk, n, got)
@@ -269,7 +275,11 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
                     val isLost = got <= 0 || ears.now - maxOf(ears.soundAt, 0) > DEAD
                     if (isLost || ears.now >= doneAt || ears.now >= LONGEST || isQuiet()) {
                         if (n > 0) push(chunk.copyOf(n))
-                        return isLost
+                        return when {
+                            isLost -> Problem.MICROPHONE_IN_USE
+                            !isDone && ears.now >= LONGEST -> Problem.TOO_LONG
+                            else -> null
+                        }
                     }
                 }
                 push(chunk)
@@ -277,10 +287,10 @@ internal class VoiceInput(private val microphone: () -> Microphone, private val 
         }
 
         private fun isQuiet(): Boolean {
-            val lastWord = maxOf(ears.speechAt, textAt)
             return when {
-                lastWord < 0 -> ears.now > PATIENCE_FOR_FIRST_WORD
-                ears.now - lastWord > PAUSE -> true
+                // What was loud can have been a cough.
+                textAt < 0 && ears.now <= PATIENCE_FOR_FIRST_WORD -> false
+                ears.now - maxOf(ears.speechAt, textAt) > PAUSE -> true
                 // A noisy place never gets quiet, but an engine that has caught up and writes nothing hears no words.
                 else -> textAt >= 0 && waiting.get() <= 1 && ears.now - textAt > PAUSE_IN_NOISE
             }

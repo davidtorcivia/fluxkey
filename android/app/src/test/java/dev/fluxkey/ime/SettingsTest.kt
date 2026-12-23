@@ -353,6 +353,31 @@ class SettingsTest {
         assertNotNull(VoiceModel.engine(app))
     }
 
+    @Test fun `voice typing is off with the user's settings`() {
+        putVoice(app)
+        shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName).lastUpdateTime = 1000L
+        app.getSharedPreferences("crash_guard", 0).edit().putInt("level", CrashGuard.BASIC).putLong("version", 1000L).commit()
+        start()
+        assertTrue(a.shownText(), Regex("Voice typing\\s+Off").containsMatchIn(a.shownText()))
+        a.tap("Voice typing")
+        assertNotNull(a.find("Off until you use your settings again."))
+        assertNull(a.find("Try again"))
+        assertFalse(a.preview.keyboard.canDictate)
+        a.tap("Back")
+        a.tap("Use my settings again")
+        a.tap("Voice typing")
+        assertNull(a.find("Off until you use your settings again."))
+        assertTrue(a.preview.keyboard.canDictate)
+    }
+
+    @Test fun `a speech model that did not work is downloaded again`() {
+        VoiceModel.home(app).mkdirs()
+        start("Voice typing")
+        assertNotNull(a.find("The installed files did not work. Download them again."))
+        assertNotNull(a.find("Download, 34 MB"))
+        assertNull(a.find("Remove"))
+    }
+
     @Test fun `the keyboard opens the page on top of the main one, or what is open`() {
         fun intent(): Intent {
             SettingsActivity.showVoice(app)

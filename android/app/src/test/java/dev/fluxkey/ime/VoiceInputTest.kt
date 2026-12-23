@@ -114,6 +114,29 @@ class VoiceInputTest {
         assertEquals("end  NOTHING_HEARD", lastEvent)
     }
 
+    @Test fun `a cough before the first word leaves the time to think`() {
+        start()
+        mic.silence(500)
+        mic.speak(400)
+        mic.silence(6800)
+        await("the microphone") { mic.isWaiting }
+        heard(7700)
+        assertEquals(State.LISTENING, voice.state)
+        mic.silence(1000)
+        ended()
+        assertEquals("end  NOTHING_HEARD", lastEvent)
+        // Shortly before the end of that time it can be the first word.
+        mic = FakeMicrophone()
+        engine.samples = 0
+        start()
+        mic.silence(7500)
+        mic.speak(400)
+        mic.silence(2500)
+        await("the microphone") { mic.isWaiting }
+        heard(10_400)
+        assertEquals(State.LISTENING, voice.state)
+    }
+
     @Test fun `steady noise is not speech`() {
         start()
         mic.speak(20_000, loudness = 1500)
@@ -201,8 +224,8 @@ class VoiceInputTest {
             if (step == "finish") voice.finish()
             mic.speak(400)
             ended()
-            val text = if (step == "push" || step == "finish") "so far" else " NOTHING_HEARD"
-            assertEquals(step, "end $text", lastEvent)
+            val text = if (step == "push" || step == "finish") "so far" else ""
+            assertEquals(step, "end $text ENGINE_FAILED", lastEvent)
             if (step != "create") await("the close") { engine.calls.last() == "close" }
         }
         // The next one is new.
@@ -226,7 +249,7 @@ class VoiceInputTest {
         assertEquals(State.FINISHING, voice.state)
         pass(3000)
         ended()
-        assertEquals("end so far", lastEvent)
+        assertEquals("end so far ENGINE_FAILED", lastEvent)
 
         val old = engine
         engine = FakeSpeechEngine().apply { live = "new" }
@@ -251,7 +274,7 @@ class VoiceInputTest {
                 pass(9000)
             }
             ended()
-            assertTrue(lastEvent, lastEvent.startsWith("end  "))
+            assertEquals("end  ENGINE_FAILED", lastEvent)
         }
         assertEquals(2, made)
     }

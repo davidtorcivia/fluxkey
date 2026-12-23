@@ -6,7 +6,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
 - **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, every emoji of Unicode 18 that the phone can draw with keyword search and skin tones (hold an emoji), automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
 - **Knows What a Field Is For:** Corrects message boxes even where the app asks for no suggestions, as Instagram does, and picks up on them in unknown apps. Usernames, codes, and program code stay as typed; passwords are never learned.
-- **Voice Typing:** Hold the emoji key and speak. Punctuation comes by itself, and the sound never leaves the phone. Needs a one-time download of 34 MB.
+- **Voice Typing:** Hold the emoji key and speak, up to three minutes at a time. Punctuation comes by itself, and the sound never leaves the phone. Needs a one-time download of 34 MB.
 - **Close-Up Settings:** Every settings screen is a close-up of your own keys. Seven themes plus Match system, and gestures that play on the keys.
 - **Inline Autofill:** Logins, passkeys, and addresses from any password manager that supports Android's inline suggestions, above the keys (Android 11+).
 - **Fleksy-Class Gestures & Hardened Incognito:**
@@ -14,7 +14,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - **Swipe Right / Space:** Commit word + space; **Double Space / Double Swipe Right** inserts `. ` atomically.
   - **Automatic Spaces:** A space follows a mark like `.` or `:`. If what you type next makes it a smiley, an address or an abbreviation (`:)`, `example.com`, `p.m.`), the text stays as typed.
   - **Swipe Down:** Cycle autocorrect alternatives or trailing punctuation in-place.
-  - **Swipe Up:** Revert autocorrect & learn word permanently, take back a change to the word before, restore deleted words, or quick-flick digits on `Q..P`.
+  - **Swipe Up:** Revert autocorrect & learn word permanently, take back a change to the word before, restore deleted words, take back a dictation, or quick-flick digits on `Q..P`.
   - **Shift Inside a Word:** Capitalizes the next letter (`iPhone`, `McDonald`, `PDFs`). Such words are kept exactly as typed and learned with their capitals.
   - **Hold Space / 2-Finger Drag:** Smooth cursor scrubbing; **Hold `.` + Slide:** Floating punctuation fan.
   - **Incognito Lockout:** Zero brain/spatial/emoji persistence and Spacebar padlock indicator in password and `IME_FLAG_NO_PERSONALIZED_LEARNING` fields.

@@ -4,7 +4,7 @@ import android.content.Context
 import android.os.Process
 import java.io.File
 
-/** The speech model in [dir], run by `voice.rs` in `libfluxkey`. A model that cannot be opened is deleted. */
+/** The speech model in [dir], run by `voice.rs` in `libfluxkey`. A model that cannot be opened is deleted, but for the empty [dir]. */
 internal class VoiceEngine(private val app: Context, private val dir: File = VoiceModel.home(app)) : SpeechEngine {
     private var handle = 0L
 
@@ -14,7 +14,7 @@ internal class VoiceEngine(private val app: Context, private val dir: File = Voi
         CrashGuard.onSpeechBusy(app)
         synchronized(VoiceModel) {
             handle = nativeOpen(VoiceModel.file(dir, VoiceModel.ASR).path, VoiceModel.file(dir, VoiceModel.VAD).path)
-            if (handle == 0L) dir.deleteRecursively()
+            if (handle == 0L) dir.listFiles()?.forEach { it.delete() }
         }
         CrashGuard.onSpeechIdle(app)
         check(handle != 0L)

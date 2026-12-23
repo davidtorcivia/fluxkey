@@ -17,7 +17,7 @@ class VoicePanelTest {
 
     private fun holdEmoji() {
         rig.down(rig.x(0.19f), rig.row(3))
-        rig.idle(400)
+        rig.idle(600)
     }
 
     @Test
@@ -36,6 +36,34 @@ class VoicePanelTest {
         rig.tap(rig.x(0.19f), rig.row(3))
         assertEquals("a tap still opens the emoji", KeyboardMode.EMOJI, rig.view.mode)
         assertEquals(listOf("voice"), rig.listener.edits)
+    }
+
+    @Test
+    fun aSlowTapOnTheEmojiKeyIsStillATap() {
+        rig.view.hasVoiceKey = true
+        rig.down(rig.x(0.19f), rig.row(3))
+        rig.idle(350)
+        rig.up()
+        assertEquals(KeyboardMode.EMOJI, rig.view.mode)
+        assertEquals(emptyList<String>(), rig.listener.edits)
+    }
+
+    @Test
+    fun aTapThatWasMeantForItTypesNothing() {
+        rig.view.openVoice()
+        rig.draw()
+        val spots = listOf(panel.cancelRect, panel.doneRect).map { it.centerX() to it.centerY() } + (rig.x(0.5f) to panel.doneRect.top * 0.5f)
+        for ((x, y) in spots) {
+            rig.view.openVoice()
+            rig.view.closeVoice()
+            rig.idle(300)
+            rig.tap(x, y)
+            assertEquals(emptyList<String>(), rig.listener.edits)
+            assertEquals(KeyboardMode.QWERTY, rig.view.mode)
+        }
+        rig.idle(200)
+        rig.tap(spots[2].first, spots[2].second)
+        assertEquals(1, rig.listener.edits.size)
     }
 
     @Test
@@ -74,6 +102,41 @@ class VoicePanelTest {
         rig.view.closeVoice()
         rig.tap(rig.x(0.05f), rig.row(0))
         assertEquals("letter q", rig.listener.edits.last())
+    }
+
+    @Test
+    fun aTapThatComesTooLateForAButtonTypesNothing() {
+        rig.view.openVoice()
+        rig.draw()
+        val y = panel.doneRect.centerY()
+        val enter = panel.doneRect.left + panel.doneRect.width() * 0.8f
+        // It closes by itself, and the finger is on its way.
+        rig.view.closeVoice()
+        for (x in listOf(enter, panel.doneRect.centerX(), panel.cancelRect.centerX(), rig.x(0.5f))) {
+            rig.tap(x, if (x == rig.x(0.5f)) panel.doneRect.top * 0.5f else y)
+        }
+        assertEquals(emptyList<String>(), rig.listener.edits)
+        assertEquals(KeyboardMode.QWERTY, rig.view.mode)
+        // The other keys work at once.
+        rig.tap(rig.x(0.05f), rig.row(0))
+        assertEquals(listOf("letter q"), rig.listener.edits)
+        rig.idle(600)
+        rig.tap(enter, y)
+        assertEquals(listOf("letter q", "enter"), rig.listener.edits)
+    }
+
+    @Test
+    fun afterAButtonOnlyASecondTapOnItTypesNothing() {
+        rig.view.openVoice()
+        rig.draw()
+        val y = panel.doneRect.centerY()
+        rig.tap(panel.doneRect.centerX(), y)
+        rig.view.closeVoice()
+        rig.tap(panel.doneRect.centerX(), y)
+        assertEquals(listOf("voiceDone"), rig.listener.edits)
+        rig.tap(rig.x(0.5f), panel.doneRect.top * 0.5f)
+        assertEquals(2, rig.listener.edits.size)
+        assertTrue(rig.listener.edits.last().startsWith("letter"))
     }
 
     @Test

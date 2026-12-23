@@ -1,6 +1,7 @@
 package dev.fluxkey.ime
 
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
@@ -145,7 +146,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
             kb.emojiSearch.onTap(x, y)
             return
         }
-        if (!kb.emojiSearch.isActive && kb.hud.onTap(x, y)) {
+        // Without room of its own it lies over the keys, which still work.
+        if (!kb.emojiSearch.isActive && kb.prefs.showGhostHud && kb.hud.onTap(x, y)) {
             downPointerId = event.getPointerId(0)
             gestureConsumed = true
             return
@@ -154,7 +156,13 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
 
         cancelTouch()
         beginPointer(event, 0)
-        kb.mainHandler.postDelayed(longPressRunnable, if (pressedKey?.action == KeyAction.DOT) 230L else 285L)
+        val hold = when (pressedKey?.action) {
+            KeyAction.DOT -> 230L
+            // Not by a slow tap: it turns on the microphone or leaves the app.
+            KeyAction.MODE_EMOJI -> ViewConfiguration.getLongPressTimeout().toLong()
+            else -> 285L
+        }
+        kb.mainHandler.postDelayed(longPressRunnable, hold)
     }
 
     private fun onPointerDown(event: MotionEvent) {

@@ -5,8 +5,8 @@ import java.io.File
 import java.io.IOException
 
 /**
- * The speech model: two files in a directory that is there as a whole or not at all. Nothing is loaded from it but by a
- * [VoiceEngine], and that needs the files only while it opens.
+ * The speech model: two files in a directory that is there as a whole or not at all, or empty if they did not work.
+ * Nothing is loaded from it but by a [VoiceEngine], and that needs the files only while it opens.
  */
 internal object VoiceModel {
     const val ASR_PAGE = "https://huggingface.co/TelegramMessenger/TinyASR"
@@ -36,6 +36,9 @@ internal object VoiceModel {
     fun incoming(app: Context) = File(app.filesDir, "voice.part")
 
     fun isInstalled(app: Context) = FILES.all { file(home(app), it).length() == it.unpackedBytes }
+
+    /** It was, but could not be opened. */
+    fun isBroken(app: Context) = home(app).list()?.isEmpty() == true
 
     /** For [SpeechEngine.provider]. */
     fun engine(app: Context): (() -> SpeechEngine)? =

@@ -104,14 +104,17 @@ internal class VoicePage(host: SettingsActivity) : Page(host, "Voice typing") {
         kit.synced {
             val state = VoiceDownloader.state
             val installed = VoiceModel.isInstalled(host)
-            val off = !CrashGuard.speechAllowed(host)
+            val crashed = !CrashGuard.speechAllowed(host)
+            val off = crashed || CrashGuard.level(host) == CrashGuard.BASIC
             host.preview.keyboard.canDictate = installed && !off
             about.text = when {
-                off -> "Turned off because FluxKey crashed."
+                crashed -> "Turned off because FluxKey crashed."
+                off -> "Off until you use your settings again."
+                VoiceModel.isBroken(host) -> "The installed files did not work. Download them again."
                 installed -> "Hold the emoji key and speak. The sound stays on this phone. Installed, 39 MB."
                 else -> "Hold the emoji key and speak. The sound stays on this phone."
             }
-            tryAgain.visibility = visible(off)
+            tryAgain.visibility = visible(crashed)
             button.visibility = visible(state.active || !installed && !off)
             button.sync(true)
             remove.visibility = visible(!state.active && installed)

@@ -41,6 +41,8 @@ class KeyboardCanvasView(
     private val touch = KeyboardTouchHandler(this)
     internal val emojiPanel = EmojiPanel(this)
     internal val voicePanel = VoicePanel(this)
+    /** The touch going on was meant for [voicePanel], which has just closed. */
+    private var isLateForVoice = false
     internal val accessibility = KeyboardAccessibility(this)
 
     var mode: KeyboardMode = KeyboardMode.QWERTY
@@ -219,6 +221,7 @@ class KeyboardCanvasView(
      * Shows a short-lived message above the keys and tells screen readers about it.
      *
      * @param announcement what to say instead of a sentence derived from the text; empty for nothing.
+     * @param always also over the keys if the user has turned off what is shown above them.
      */
     fun showGhostHud(
         primary: String,
@@ -226,9 +229,10 @@ class KeyboardCanvasView(
         emoji: String? = null,
         durationMs: Long = 1600L,
         announcement: String? = null,
+        always: Boolean = false,
     ) {
         accessibility.onHudMessage(primary, alt, announcement)
-        if (!prefs.showGhostHud || emojiSearch.isActive) return
+        if (!prefs.showGhostHud && !always || emojiSearch.isActive) return
         hud.show(primary, alt, emoji, accessibility.hudDurationMs(durationMs))
         accessibility.onContentChanged()
     }
@@ -311,6 +315,10 @@ class KeyboardCanvasView(
             voicePanel.onTouch(event)
             return true
         }
+        val isLate = voicePanel.isLateTap(event)
+        // The rest of this touch as well.
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) isLateForVoice = isLate
+        if (isLate || isLateForVoice) return true
         return if (mode == KeyboardMode.EMOJI) emojiPanel.onTouch(event) else touch.onTouch(event)
     }
 

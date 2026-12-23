@@ -112,7 +112,10 @@ internal class FakeSpeechEngine : SpeechEngine {
         samples = 0
     }
 
-    override fun close() = note("close")
+    override fun close() {
+        note("close")
+        samples = 0
+    }
 }
 
 /** Lets the other threads work until [condition] holds. */

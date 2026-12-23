@@ -150,7 +150,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             // Only what is going on right now: the settings themselves show the rest.
             val off = CrashGuard.level(host)
             model.value(ModelDownloader.progress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
-            voice.value(VoiceDownloader.progress().ifEmpty { if (CrashGuard.speechAllowed(host)) "" else "Off" })
+            voice.value(VoiceDownloader.progress().ifEmpty { if (CrashGuard.speechAllowed(host) && off != CrashGuard.BASIC) "" else "Off" })
             ownSettings.visibility = visible(off == CrashGuard.BASIC)
             backup.value(if (AutoBackup.status(host).problem != null) "Not saved" else "")
             setup = host.setupState()

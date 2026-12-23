@@ -76,7 +76,10 @@ internal class DictatedText(
     private fun replace(ic: InputConnection, next: String, isFinal: Boolean): Boolean {
         if (!isThere(ic)) return false
         if (composingLost && shown.isNotEmpty()) {
-            if (!bridge.replaceBeforeCursor(ic, shown, if (isFinal) next else "", if (isFinal) "" else next)) return false
+            // The app may have changed its capitals or quotes.
+            val now = bridge.readContextBeforeCursor(ic, shown.length)
+            if (shape(now) != shape(shown)) return false
+            if (!bridge.replaceBeforeCursor(ic, now, if (isFinal) next else "", if (isFinal) "" else next)) return false
         } else if (isFinal) {
             ic.commitText(next, 1)
         } else {
@@ -102,6 +105,11 @@ internal class DictatedText(
     }
 
     private fun letters(text: String) = text.filter { it.isLetterOrDigit() }.lowercase()
+
+    /** Which letters and spaces are where. */
+    private fun shape(text: String) = text.map {
+        if (it.isLetterOrDigit()) it.lowercaseChar() else if (it.isWhitespace() || it == '\u00A0') ' ' else '.'
+    }
 
     /** [text] as it goes into the field. */
     private fun written(text: String): String {

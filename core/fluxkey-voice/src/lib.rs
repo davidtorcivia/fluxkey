@@ -16,6 +16,11 @@ const BEAM: usize = 4;
 /// Half a second of silence, before and after what was said. The model overhears fewer short answers with it.
 static HUSH: [f32; 8000] = [0.0; 8000];
 
+/// For how much sound a session may commit nothing. It decodes all of that again and again, and while others talk too it
+/// can go on so for minutes, until one call takes longer than anyone waits and a GB of memory. A session cuts a long
+/// sentence itself after 20 seconds, so one speaker rarely gets here.
+const LONGEST_OPEN: usize = 25 * 16_000;
+
 /// The loaded models and at most one dictation.
 pub struct Voice {
     dictation: Option<Dictation>,
@@ -29,6 +34,8 @@ struct Dictation {
     done: String,
     /// The rest, which may.
     open: String,
+    /// How many samples came since the last commit.
+    open_for: usize,
 }
 
 impl Voice {
@@ -48,6 +55,9 @@ impl Voice {
         // SAFETY: only `drop` frees the models, after the dictation.
         let models: &'static Models = unsafe { &*self.models };
         let dictation = self.dictation.get_or_insert_with(|| Dictation::new(models));
+        if dictation.open_for >= LONGEST_OPEN {
+            dictation.renew(models);
+        }
         dictation.listen(&sound);
         dictation.text()
     }
@@ -80,12 +90,23 @@ impl Dictation {
         // `low_cpu` rewrites the open sentence half as often, which halves the work and changes the final text little.
         let options = Options { beam: BEAM, low_cpu: true, ..Options::default() };
         let session = Session::new(models, &LANGS, options);
-        let mut dictation = Dictation { session, done: String::new(), open: String::new() };
+        let mut dictation = Dictation { session, done: String::new(), open: String::new(), open_for: 0 };
         dictation.listen(&HUSH);
         dictation
     }
 
+    /// Goes on in a new session, with everything up to here committed.
+    fn renew(&mut self, models: &'static Models) {
+        let events = self.session.finish();
+        self.read(events);
+        let mut done = std::mem::take(&mut self.done);
+        // Dots for a speaker who was cut off, but nobody was.
+        done.truncate(done.trim_end_matches("...").len());
+        *self = Dictation { done, ..Dictation::new(models) };
+    }
+
     fn listen(&mut self, sound: &[f32]) {
+        self.open_for += sound.len();
         let events = self.session.push(sound);
         self.read(events);
     }
@@ -96,6 +117,7 @@ impl Dictation {
                 Event::Commit(words) => {
                     append(&mut self.done, &words);
                     self.open.clear();
+                    self.open_for = 0;
                 }
                 Event::Partial { open, tail } => {
                     self.open.clear();

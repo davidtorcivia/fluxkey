@@ -170,7 +170,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
 
     private fun contains(id: Int): Boolean = id == HOST || boundsOf(id, tmpRectF)
 
-    private fun isHudReadable() = kb.mode != KeyboardMode.EMOJI && kb.hud.isVisible && !kb.isPasswordField
+    private fun isHudReadable() = kb.mode != KeyboardMode.EMOJI && kb.prefs.showGhostHud && kb.hud.isVisible && !kb.isPasswordField
 
     /** Ids name a grid position, not a character: `123` and `ABC` share one, so focus survives the switch. */
     private inline fun forEachKey(block: (Int, KeySpec) -> Unit) {

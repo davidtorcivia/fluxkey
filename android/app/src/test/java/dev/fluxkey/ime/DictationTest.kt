@@ -4,10 +4,15 @@ import android.Manifest
 import android.app.Application
 import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -123,6 +128,9 @@ open class DictationTest {
 
     /** Holds the emoji key and speaks until [live] is there. */
     private fun say(live: String) {
+        // What the last dictation still does must not count for this one: its thread turns its microphone off.
+        await("the last dictation") { speech.samples == 0 }
+        mic = FakeMicrophone()
         ime.onVoiceKey()
         goOn(live)
     }
@@ -130,7 +138,7 @@ open class DictationTest {
     private fun goOn(live: String) {
         speech.live = live
         mic.speak(200)
-        await("the sound") { mic.isWaiting && (speech.samples > 0 || !isListening) }
+        await("the sound") { !isListening || mic.isWaiting && speech.samples > 0 }
         // One more piece, so that there was a push after the change.
         val before = speech.samples
         mic.speak(200)
@@ -147,7 +155,6 @@ open class DictationTest {
 
     /** From hold to final text. */
     private fun dictate(final: String, live: String = final.lowercase()) {
-        mic = FakeMicrophone()
         say(live)
         done(final)
     }
@@ -156,6 +163,21 @@ open class DictationTest {
     private fun isMicrophoneOff() {
         mic.silence(100)
         await("the microphone") { !mic.isOn }
+    }
+
+    /** The app changes the text by itself, which ends the composing text, and says so at once. */
+    private fun change(old: String, new: String) {
+        val (s, e) = ed.selStart to ed.selEnd
+        val at = ed.buffer.indexOf(old)
+        ed.buffer.replace(at, at + old.length, new)
+        BaseInputConnection.removeComposingSpans(ed.buffer)
+        later(20)
+        ime.onUpdateSelection(s, e, ed.selStart, ed.selEnd, -1, -1)
+    }
+
+    private fun restart() {
+        start(field(TEXT or CAP_SENTENCES).apply { fieldId = 1 }, restarting = true)
+        ime.onStartInputView(ime.currentInputEditorInfo, true)
     }
 
     private val isListening get() = kv.voicePanel.isOpen
@@ -243,6 +265,61 @@ open class DictationTest {
         assertEquals("Is it you.", ed.toString().take(10))
     }
 
+    @Test fun `what else begins a word behind it`() {
+        for ((said, sign, result) in listOf(
+            Triple("Call me at", "5", "Call me at 5|"),
+            Triple("It ends at 5", "0", "It ends at 50|"),
+            Triple("See you", "(", "See you (|"),
+            Triple("He said", "\"", "He said \"|"),
+            Triple("It costs", "$", "It costs $|"),
+            Triple("Ask Tom", "'", "Ask Tom'|"),
+            Triple("Well", "-", "Well-|"),
+        )) {
+            open("")
+            dictate(said)
+            ime.onSymbolTap(sign)
+            assertEquals(result, ed.toString())
+        }
+        open("he said \"")
+        dictate("Not me")
+        ime.onSymbolTap("\"")
+        assertEquals("he said \"not me\"|", ed.toString())
+
+        open("")
+        dictate("See you.")
+        kv.setMode(KeyboardMode.EMOJI)
+        ime.onEmojiSelected("X")
+        ime.onEmojiSelected("X")
+        assertEquals("See you. XX|", ed.toString())
+
+        // Nothing was picked.
+        open("")
+        dictate("See you.")
+        kv.setMode(KeyboardMode.EMOJI)
+        kv.setMode(KeyboardMode.QWERTY)
+        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        letter('i')
+        assertEquals("See you. ", ed.toString().take(9))
+    }
+
+    @Test fun `typing goes on although the app starts the input anew`() {
+        open("")
+        dictate("Is it you?")
+        restart()
+        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        letter('i')
+        assertEquals("Is it you? ", ed.toString().take(11))
+
+        // With another text it is over.
+        open("")
+        dictate("Is it you")
+        ed.set("Is it your|")
+        restart()
+        letter('s')
+        assertEquals("Is it your", ed.toString().take(10))
+        assertEquals(12, ed.toString().length)
+    }
+
     @Test fun `nothing of it is learned`() {
         open("")
         repeat(4) { dictate("Ask Zorblax Quendit.") }
@@ -258,7 +335,7 @@ open class DictationTest {
         assertEquals("a |red| car", ed.toString())
         dictate("Blue.")
         assertEquals("a blue| car", ed.toString())
-        ime.onBackspaceTap(false)
+        ime.onSwipeUpUndoOrLearn(null)
         assertEquals("a red| car", ed.toString())
     }
 
@@ -299,25 +376,103 @@ open class DictationTest {
         assertEquals(emptyList<String>(), engine.brainInspector().learned.map { it.word })
     }
 
-    @Test fun `one backspace takes the whole dictation`() {
+    @Test fun `swipe up takes the whole dictation and brings it back`() {
         open("one two")
         dictate("Three four five.")
         report(300)
-        ime.onBackspaceTap(false)
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("the digit comes first", "one two three four five.", ed.toString().take(24))
+        open("one two")
+        dictate("Three four five.")
+        report(300)
+        ime.onSwipeUpUndoOrLearn(null)
         assertEquals("one two|", ed.toString())
-        ime.onBackspaceTap(false)
-        assertEquals("one tw|", ed.toString())
+        assertEquals("Deleted | Up undo", hud())
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("one two three four five.|", ed.toString())
+        assertEquals(emptyList<String>(), engine.brainInspector().learned.map { it.word })
+    }
+
+    @Test fun `backspace mends the end and nothing else is lost`() {
+        open("Dear Anna.")
+        dictate("The trip was so grand.")
+        repeat(3) {
+            later(150)
+            ime.onBackspaceTap(false)
+        }
+        assertEquals("Dear Anna. The trip was so gra|", ed.toString())
+        "ss".forEach(::letter)
+        assertTrue("the word goes on: $ed", Regex("Dear Anna\\. The trip was so gra\\p{L}{2}\\|").matches(ed.toString()))
+    }
+
+    @Test fun `it comes back in an app that reports late or starts the input anew`() {
+        for (answer in listOf<(() -> Unit) -> Unit>(
+            { report(20, it) },
+            { report(400, it) },
+            { it(); restart() },
+        )) {
+            open("one two")
+            dictate("Three four five six seven.")
+            report(20)
+            answer { ime.onSwipeUpUndoOrLearn(null) }
+            assertEquals("one two|", ed.toString())
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("one two three four five six seven.|", ed.toString())
+            // As if it had not been away.
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("one two|", ed.toString())
+            ime.onSwipeUpUndoOrLearn(null)
+            letter('i')
+            assertEquals("one two three four five six seven. ", ed.toString().take(35))
+
+            open("one two")
+            say("three four five")
+            answer { ime.onVoiceCancel() }
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("one two three four five|", ed.toString())
+        }
+        // The report of the live text comes after Cancel.
+        open("one two")
+        say("three four five")
+        ime.onVoiceCancel()
+        later(200)
+        ime.onUpdateSelection(7, 7, 23, 23, 7, 23)
+        later(100)
+        ime.onUpdateSelection(23, 23, 7, 7, -1, -1)
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("one two three four five|", ed.toString())
+    }
+
+    @Test fun `it does not come back in another place`() {
+        open("one two")
+        dictate("Three.")
+        ime.onSwipeUpUndoOrLearn(null)
+        report(400) { ed.ic.setSelection(3, 3) }
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("one| two", ed.toString())
+    }
+
+    @Test fun `it comes back in the place of the selection`() {
+        open("I like |cats| a lot")
+        dictate("Dogs.")
+        assertEquals("I like dogs| a lot", ed.toString())
+        repeat(2) {
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("I like cats| a lot", ed.toString())
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("I like dogs| a lot", ed.toString())
+        }
     }
 
     @Test fun `a late report of a long text does not end that`() {
         open("one two")
         val text = "this is a long sentence that goes on and on, past what one key could ever have written."
         report(400) { dictate(text) }
-        ime.onBackspaceTap(false)
+        ime.onSwipeUpUndoOrLearn(null)
         assertEquals("one two|", ed.toString())
     }
 
-    @Test fun `backspace later takes one letter`() {
+    @Test fun `later it is ordinary text`() {
         open("")
         dictate("Three four.")
         ime.onSpaceTap(SystemClock.uptimeMillis())
@@ -325,18 +480,15 @@ open class DictationTest {
         assertEquals("Three four.|", ed.toString())
         ime.onBackspaceTap(false)
         assertEquals("Three four|", ed.toString())
-
-        open("")
-        dictate("Three four.")
-        ime.onBackspaceTap(true)
+        ime.onSwipeUpUndoOrLearn(null)
         assertEquals("Three four|", ed.toString())
 
         // The app has changed it meanwhile.
         open("")
         dictate("Three four.")
         ed.set("Three four!|")
-        ime.onBackspaceTap(false)
-        assertEquals("Three four|", ed.toString())
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("Three four!|", ed.toString())
     }
 
     // --- When something else happens
@@ -357,6 +509,50 @@ open class DictationTest {
         goOn("hello there")
         assertEquals("|", ed.toString())
         assertFalse(isListening)
+    }
+
+    @Test fun `the app ends the composing text or changes it`() {
+        for ((old, new) in listOf("hello" to "hello", "hello" to "HELLO")) {
+            open("so ")
+            say("hello there")
+            change(old, new)
+            goOn("hello there my friend")
+            assertEquals("so hello there my friend|", ed.toString())
+            assertTrue(isListening)
+            change("my", "My")
+            done("Hello there, my friend.")
+            assertEquals("so hello there, my friend.|", ed.toString())
+        }
+        // Something else than capitals and signs is not written over.
+        open("so ")
+        say("hello there")
+        change(" hello", " well, hello")
+        goOn("hello there my friend")
+        assertFalse(isListening)
+        assertTrue(ed.toString(), ed.toString().endsWith("well, hello there|"))
+    }
+
+    @Test fun `a tap on Done that comes too late does not send`() {
+        open("")
+        say("meet me at")
+        kv.voicePanel.place()
+        val x = kv.voicePanel.doneRect.left + kv.voicePanel.doneRect.width() * 0.8f
+        val y = kv.voicePanel.doneRect.centerY()
+        fun tap() {
+            val t = SystemClock.uptimeMillis()
+            kv.dispatchTouchEvent(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0))
+            later(60)
+            kv.dispatchTouchEvent(MotionEvent.obtain(t, t + 60, MotionEvent.ACTION_UP, x, y, 0))
+        }
+        speech.final = "Meet me at"
+        mic.silence(9000)
+        await("the end") { !isListening }
+        later(80)
+        tap()
+        assertEquals(emptyList<Int>(), ed.keys)
+        later(500)
+        tap()
+        assertEquals(listOf(KeyEvent.KEYCODE_ENTER), ed.keys)
     }
 
     @Test fun `another field gets nothing`() {
@@ -399,6 +595,39 @@ open class DictationTest {
         assertEquals(-1, ed.composingStart)
         assertFalse(isListening)
         isMicrophoneOff()
+    }
+
+    /** Says something that has no live text yet, and presses Done. */
+    private fun finishSlowly() {
+        open("")
+        say("")
+        speech.final = "Yes."
+        speech.onFinish = { blocked.await() }
+        ime.onVoiceDone()
+        mic.silence(300)
+        await("the last call") { speech.calls.last() == "finish" }
+    }
+
+    @Test fun `the keyboard is hidden right after Done`() {
+        finishSlowly()
+        ime.onFinishInputView(false)
+        blocked.countDown()
+        await("the end") { !isListening }
+        assertEquals("Yes.|", ed.toString())
+        isMicrophoneOff()
+    }
+
+    @Test fun `the field is left right after Done`() {
+        finishSlowly()
+        val old = ed
+        ime.onFinishInputView(false)
+        open("other", id = 2)
+        assertFalse(isListening)
+        blocked.countDown()
+        later(100)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("|", old.toString())
+        assertEquals("other|", ed.toString())
     }
 
     @Test fun `the screen goes off`() {
@@ -448,6 +677,101 @@ open class DictationTest {
         done("")
         assertEquals("Didn't catch that | ", hud())
         assertEquals("|", ed.toString())
+        dictate("Hello.")
+        assertEquals("nothing to say", " | ", hud())
+    }
+
+    @Test fun `messages without the strip lie over the keys, which still work`() {
+        FluxPrefs(app).showGhostHud = false
+        createView()
+        open("")
+        ime.onVoiceKey()
+        mic.zeros(1700)
+        await("the end") { !isListening }
+        assertEquals("The microphone is in use | ", hud())
+        assertTrue(kv.hud.isVisible)
+        draw()
+        later(600)
+        tap(kv.hud.rect.centerX(), kv.hud.rect.bottom - 1)
+        assertEquals("a letter", 2, ed.toString().length)
+        mic = FakeMicrophone()
+        say("hello")
+        ime.onVoiceCancel()
+        assertEquals("Deleted | Up undo", hud())
+    }
+
+    @Test fun `an engine that fails says so`() {
+        open("")
+        speech.onOpen = { error("damaged") }
+        ime.onVoiceKey()
+        mic.speak(500)
+        await("the end") { !isListening }
+        assertEquals("Voice typing stopped working | ", hud())
+        speech.onOpen = {}
+        mic = FakeMicrophone()
+        say("hello")
+        speech.onPush = { error("fault") }
+        mic.speak(200)
+        await("the end") { !isListening }
+        assertEquals("Hello|", ed.toString())
+        assertEquals("Voice typing stopped working | ", hud())
+    }
+
+    @Test fun `it says that three minutes are the most`() {
+        open("")
+        speech.final = "Hello."
+        say("hello")
+        // With new words all the time and moments of quiet between them, or it would end earlier.
+        for (i in 1..40) {
+            if (!isListening) break
+            repeat(5) {
+                mic.speak(700)
+                mic.silence(300)
+            }
+            goOn("hello $i")
+        }
+        await("the end", 60) { !isListening }
+        assertEquals("Hello.|", ed.toString())
+        assertEquals("Stopped after 3 minutes | ", hud())
+    }
+
+    // --- Its buttons and the keys below them
+
+    private fun draw() = kv.draw(Canvas(Bitmap.createBitmap(kv.width, kv.height, Bitmap.Config.ARGB_8888)))
+
+    private fun tap(x: Float, y: Float) {
+        val at = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            MotionEvent.obtain(at, SystemClock.uptimeMillis(), action, x, y, 0).let {
+                kv.dispatchTouchEvent(it)
+                it.recycle()
+            }
+            later(40)
+        }
+    }
+
+    @Test fun `a tap on Done that comes too late does not send the message`() {
+        for (share in listOf(0.3f, 0.8f)) for (itself in listOf(true, false)) {
+            open("")
+            mic = FakeMicrophone()
+            say("see you")
+            draw()
+            val done = kv.voicePanel.doneRect
+            val x = done.left + share * done.width()
+            speech.final = "See you."
+            if (itself) mic.silence(3200) else {
+                tap(x, done.centerY())
+                mic.silence(300)
+            }
+            await("the end") { !isListening }
+            later(200)
+            tap(x, done.centerY())
+            assertEquals("See you.|", ed.toString())
+            assertEquals(emptyList<Int>(), ed.keys)
+            later(400)
+            tap(x, done.centerY())
+            assertTrue("then the keys are back", ed.keys.isNotEmpty() || ed.toString() != "See you.|")
+        }
     }
 
     @Test fun `an engine that throws leaves what there is and a keyboard that works`() {

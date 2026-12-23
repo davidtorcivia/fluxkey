@@ -119,7 +119,8 @@ class VoiceTest {
         val engine = VoiceModel.engine(app)!!()
         assertThrows(IllegalStateException::class.java) { engine.open() }
         engine.close()
-        assertFalse(home.exists())
+        assertEquals(emptyList<String>(), home.list()!!.toList())
+        assertTrue(VoiceModel.isBroken(app))
         assertNull(VoiceModel.engine(app))
     }
 

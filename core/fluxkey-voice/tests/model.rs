@@ -153,8 +153,12 @@ fn what_was_cancelled_does_not_come_back() {
 
 /// The resident memory of this process, in MB.
 fn memory() -> usize {
+    status("RssAnon")
+}
+
+fn status(name: &str) -> usize {
     let status = fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|l| l.starts_with("RssAnon")).unwrap();
+    let line = status.lines().find(|l| l.starts_with(name)).unwrap();
     line.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() / 1024
 }
 
@@ -186,4 +190,22 @@ fn many_dictations_and_a_long_one_do_not_add_up() {
     let after = memory();
     println!("{before} MB, after five minutes {after} MB");
     assert!(after < before + 30, "{before} MB became {after} MB");
+
+    // A crowd in which nobody can be made out, so the model is never sure of anything.
+    let crowd: Vec<i16> = (0..150 * 16_000)
+        .map(|i| {
+            let voice = |n: usize| {
+                let sound = &clips[n % clips.len()].0;
+                sound[(i + n * 9_876) % sound.len()] as i32
+            };
+            ((0..16).map(voice).sum::<i32>() / 4).clamp(-32768, 32767) as i16
+        })
+        .collect();
+    // Starts the peak anew.
+    fs::write("/proc/self/clear_refs", "5").unwrap();
+    let before = status("VmHWM");
+    dictate(&mut voice, &crowd);
+    let peak = status("VmHWM");
+    println!("{before} MB, in a crowd up to {peak} MB");
+    assert!(peak < before + 100, "{before} MB became {peak} MB");
 }

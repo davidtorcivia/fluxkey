@@ -43,6 +43,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
     private var pressed: RectF? = null
     private var pointerId = -1
+
+    /** What was tapped last. Null if nothing was, and it closes by itself. */
+    private var tapped: RectF? = null
+    private var closedAt = -LATE_MS
     private val arcRect = RectF()
 
     fun open() {
@@ -50,12 +54,14 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         isFinishing = false
         shown = 0f
         pressed = null
+        tapped = null
         kb.invalidate()
     }
 
     fun close() {
         isOpen = false
         pressed = null
+        closedAt = SystemClock.uptimeMillis()
         kb.invalidate()
     }
 
@@ -155,12 +161,25 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
                 if (target == null || event.getPointerId(i) != pointerId) return
                 pressed = null
                 if (targetAt(event.getX(i), event.getY(i)) === target) {
+                    tapped = target
                     if (target === cancelRect) kb.listener.onVoiceCancel() else kb.listener.onVoiceDone()
                 }
             }
             MotionEvent.ACTION_CANCEL -> pressed = null
         }
         kb.invalidate()
+    }
+
+    /**
+     * True if a finger lands where a button was a moment ago, and must have meant that. The keys have come back under it,
+     * and Enter, which can send the message, is one of them.
+     */
+    fun isLateTap(event: MotionEvent): Boolean {
+        if (event.actionMasked != MotionEvent.ACTION_DOWN && event.actionMasked != MotionEvent.ACTION_POINTER_DOWN) return false
+        if (event.eventTime - closedAt > LATE_MS) return false
+        val target = targetAt(event.getX(event.actionIndex), event.getY(event.actionIndex)) ?: return false
+        // After a button only a double tap can be meant for it.
+        return tapped == null || target === tapped
     }
 
     private fun targetAt(x: Float, y: Float): RectF? {
@@ -180,5 +199,6 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         /** The size of the circle behind the microphone when it is loudest, by that of the microphone's own. */
         const val HALO_MAX = 1.55f
         const val WAIT_MS = 400L
+        const val LATE_MS = 500L
     }
 }

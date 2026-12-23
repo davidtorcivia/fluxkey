@@ -788,7 +788,7 @@ class InputConnectionBridge {
     }
 
     /** A `"` right after a digit stands for inches, unless there is a quote to close. */
-    private fun isQuoteOpen(line: String): Boolean {
+    fun isQuoteOpen(line: String): Boolean {
         var isOpen = false
         line.forEachIndexed { i, c -> if (c == '"' && (isOpen || i == 0 || !line[i - 1].isDigit())) isOpen = !isOpen }
         return isOpen
