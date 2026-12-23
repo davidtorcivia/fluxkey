@@ -1142,7 +1142,7 @@ impl WordDecoder {
             };
         }
 
-        let (_, prev2) = self.preceding_words(0);
+        let (prev1, prev2) = self.preceding_words(0);
         let mut weighed = self.weigh(spatial, lexicon, lm, brain, app, now_ms);
         self.insisted = false;
 
@@ -1166,7 +1166,11 @@ impl WordDecoder {
             picked_up,
             is_derived,
         } = weighed;
+        // A correction that was turned down stays within reach of Swipe Down.
+        let turned_down = |c: &&Candidate| brain.is_anti_corrected(&raw_literal, &c.word, prev1.as_deref());
+        let turned_down = candidates.iter().skip(6).find(turned_down).cloned();
         candidates.truncate(6);
+        candidates.extend(turned_down);
 
         // 7b. Entropy-Gated Abstention ("First, Do No Harm"):
         // If `raw_literal` is a valid known English word tapped cleanly AND the top

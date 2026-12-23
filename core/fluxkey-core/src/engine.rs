@@ -46,6 +46,10 @@ struct PendingBrainObs {
     now_ms: u64,
     /// The user picked or insisted on this word instead of just not touching it.
     deliberate: bool,
+    /// The keyboard's own word, if the user swiped down from it.
+    swiped_from: Option<String>,
+    /// The word was learned before the user came back and swiped, so only the swipe is new.
+    counted: bool,
     /// The user shifted inside the word.
     typed_inner_capital: bool,
     /// The user made the first letter, and only that, a capital.
@@ -101,8 +105,6 @@ pub struct FluxKeyEngine {
     cycle_index: usize,
     /// Tracks whether the most recent word can still be cycled or reverted.
     last_commit_active: bool,
-    last_commit_original_winner: String,
-    last_commit_raw: String,
     /// Pending word awaiting survival before being recorded into `PersonalBrain`.
     pending_obs: Option<PendingBrainObs>,
     /// The word before that one, if the last commit changed it. It is learned with the first letter of the next
@@ -157,8 +159,6 @@ impl FluxKeyEngine {
             current_app: AppCategory::General,
             cycle_index: 0,
             last_commit_active: false,
-            last_commit_original_winner: String::new(),
-            last_commit_raw: String::new(),
             pending_obs: None,
             edited_obs: None,
             deleted_slots: Vec::with_capacity(10),
@@ -181,8 +181,6 @@ impl FluxKeyEngine {
         self.decoder.revision = revision;
         self.cycle_index = 0;
         self.last_commit_active = false;
-        self.last_commit_original_winner.clear();
-        self.last_commit_raw.clear();
         self.pending_obs = None;
         self.edited_obs = None;
         self.deleted_slots.clear();
@@ -527,8 +525,6 @@ impl FluxKeyEngine {
         if let Some(slot) = self.decoder.lattice.last() {
             if slot.candidates.len() >= 2 {
                 self.last_commit_active = true;
-                self.last_commit_original_winner = slot.committed.clone();
-                self.last_commit_raw = slot.raw_literal.clone();
                 self.cycle_index = slot
                     .candidates
                     .iter()
@@ -767,10 +763,12 @@ impl FluxKeyEngine {
     }
 
     /// Forget about the last word and the one that it changed: neither did they survive, nor did the user reject
-    /// them. For when the cursor moves elsewhere.
+    /// them. For when the cursor moves elsewhere. What the user swiped to is a choice all the same.
     pub fn discard_pending_observation(&mut self) {
         self.edited_obs = None;
-        self.pending_obs = None;
+        if let Some(obs) = self.pending_obs.take().filter(|_| !self.incognito) {
+            self.learn_swipe(&obs);
+        }
         self.taken_back = None;
     }
 
@@ -797,6 +795,10 @@ impl FluxKeyEngine {
 
     fn learn(&mut self, obs: Option<PendingBrainObs>) {
         if let Some(obs) = obs {
+            self.learn_swipe(&obs);
+            if obs.counted {
+                return;
+            }
             let corrected = !obs.raw_literal.eq_ignore_ascii_case(&obs.word);
             let unknown_literal = !self.is_learnable(&obs.raw_literal)
                 && !self.lexicon.misspellings.contains_key(&alpha_key(&obs.raw_literal));
@@ -835,6 +837,20 @@ impl FluxKeyEngine {
                         .observe_accepted_correction(&obs.raw_literal, &obs.word);
                 }
             }
+        }
+    }
+
+    /// The user swiped down and left it at `obs.word`. Only going back to the keys means that they should not be
+    /// corrected like that. Any other word may be right for them next time.
+    fn learn_swipe(&mut self, obs: &PendingBrainObs) {
+        let Some(from) = &obs.swiped_from else { return };
+        if obs.word.eq_ignore_ascii_case(&obs.raw_literal) {
+            self.brain.record_anti_correction(&obs.raw_literal, from, obs.prev1.as_deref());
+        } else {
+            self.brain.remove_anti_correction(&obs.raw_literal, &obs.word);
+        }
+        if *from != obs.word {
+            self.brain.doubt_learned(from);
         }
     }
 
@@ -901,6 +917,7 @@ impl FluxKeyEngine {
             return false;
         }
         if old.word.eq_ignore_ascii_case(&raw) {
+            self.learn_swipe(&old);
             self.reject_casing(&old, &raw);
             return false;
         }
@@ -911,7 +928,9 @@ impl FluxKeyEngine {
         self.brain.doubt_learned(&old.word);
         let same_keys = raw.eq_ignore_ascii_case(&old.raw_literal);
         if same_keys {
-            self.brain.record_anti_correction(&raw, &old.word, old.prev1.as_deref());
+            for rejected in old.swiped_from.iter().chain([&old.word]) {
+                self.brain.record_anti_correction(&raw, rejected, old.prev1.as_deref());
+            }
         }
         same_keys
     }
@@ -994,6 +1013,8 @@ impl FluxKeyEngine {
                 typed_inner_capital,
                 typed_title_case,
                 auto_capital,
+                swiped_from: None,
+                counted: false,
                 deliberate: insisted && action.committed.eq_ignore_ascii_case(&action.raw_literal),
                 taps: if action.merged_prev_word || action.committed.contains(' ') {
                     Vec::new()
@@ -1007,8 +1028,6 @@ impl FluxKeyEngine {
         self.cycle_index = 0;
         self.deleted_slots.clear();
         self.last_commit_active = !action.committed.is_empty() && !action.expanded_snippet;
-        self.last_commit_original_winner = action.committed.clone();
-        self.last_commit_raw = action.raw_literal.clone();
         if !self.incognito && !action.committed.is_empty() {
             self.brain
                 .stats
@@ -1020,16 +1039,12 @@ impl FluxKeyEngine {
     }
 
     /// **Swipe Down**: Cycle to the next autocorrect candidate in-place!
-    /// Returns `Some((old_word, new_word))` and records negative feedback against the rejected top-1.
+    /// Returns `Some((old_word, new_word))`. On the way round nothing is learned: that waits for the word the
+    /// user stops at.
     pub fn cycle_next_candidate(&mut self) -> Option<(String, String)> {
         if !self.last_commit_active {
             return None;
         }
-        let prev_word = if self.decoder.lattice.len() >= 2 {
-            Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
-        } else {
-            None
-        };
         let slot = self.decoder.lattice.last_mut()?;
         if slot.candidates.len() < 2 {
             return None;
@@ -1045,25 +1060,35 @@ impl FluxKeyEngine {
         slot.committed = chosen.clone();
         slot.user_locked = true;
         slot.changed_from = None;
+        let raw_literal = slot.raw_literal.clone();
+        if !self.incognito && self.pending_obs.is_none() {
+            let (prev1, prev2) = self.decoder.preceding_words(word_count(&old_word));
+            self.pending_obs = Some(PendingBrainObs {
+                word: old_word.clone(),
+                raw_literal,
+                prev1,
+                prev2,
+                after_symbol: false,
+                app: self.current_app,
+                now_ms: 0,
+                deliberate: true,
+                swiped_from: None,
+                counted: true,
+                typed_inner_capital: false,
+                typed_title_case: false,
+                auto_capital: false,
+                taps: Vec::new(),
+                posture: self.spatial.posture.current,
+            });
+        }
         // Keep pending_obs and sentence_words in sync so the rejected autocorrect is NEVER flushed!
         if let Some(ref mut p) = self.pending_obs {
+            p.swiped_from.get_or_insert_with(|| old_word.clone());
             p.word = chosen.clone();
             p.deliberate = true;
         }
         self.replace_in_sentence(&old_word, &chosen, 0);
         self.post(false);
-
-        if !self.incognito && self.last_commit_original_winner == old_word {
-            self.brain.doubt_learned(&old_word);
-        }
-        // Record anti-correction penalty if user swapped away from the keyboard's original choice!
-        if !self.incognito && !self.last_commit_original_winner.eq_ignore_ascii_case(&chosen) {
-            self.brain.record_anti_correction(
-                &self.last_commit_raw,
-                &self.last_commit_original_winner,
-                prev_word.as_deref(),
-            );
-        }
         Some((old_word, chosen))
     }
 
@@ -1086,15 +1111,13 @@ impl FluxKeyEngine {
 
         let old_word = slot.committed.clone();
         let raw_cased = slot.raw_literal.clone();
-
-        let rejected = if !old_word.eq_ignore_ascii_case(&raw_cased) {
-            if !self.incognito {
-                self.brain.stats.record_revert();
-            }
-            Some(old_word.as_str())
-        } else {
-            None
-        };
+        if !self.incognito && !old_word.eq_ignore_ascii_case(&raw_cased) {
+            self.brain.stats.record_revert();
+        }
+        // After Swipe Down that is the word the keyboard had put there, not the one the user got to.
+        let swiped_from = self.pending_obs.as_mut().and_then(|p| p.swiped_from.take());
+        let rejected = swiped_from.as_deref().unwrap_or(&old_word);
+        let rejected = Some(rejected).filter(|r| !r.eq_ignore_ascii_case(&raw_cased));
 
         // Don't learn unmerged 2-word pairs (`"for get"`) as a single learned word; only penalize merge.
         // Never persist anything to PersonalBrain in password / incognito fields!
@@ -1254,6 +1277,7 @@ impl FluxKeyEngine {
                     raw_literal: word.to_string(),
                     typed_inner_capital: false,
                     typed_title_case: false,
+                    swiped_from: None,
                     ..obs
                 });
             }

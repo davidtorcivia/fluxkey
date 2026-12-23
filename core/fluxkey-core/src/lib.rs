@@ -2251,6 +2251,151 @@ mod literal_tests {
         assert_eq!(use_word(&mut e, &context, "sofia"), "sofia", "still a word");
     }
 
+    /// Slips that the keyboard corrects, and that stay corrected for whoever only looks at the alternatives.
+    const SLIPS: &[(&str, &str)] =
+        &[("thr", "the"), ("goimg", "going"), ("abput", "about"), ("knpw", "know"), ("thimgs", "things"), ("peiple", "people")];
+
+    /// Types `keys` after `before` and swipes down until `stop` says so. Returns the words swiped to.
+    fn swipe(e: &mut FluxKeyEngine, before: &str, keys: &str, mut stop: impl FnMut(&str) -> bool) -> Vec<String> {
+        e.reset_sentence();
+        e.set_context_text(before);
+        tap_word(e, keys, 0.0, 0.0);
+        e.commit_word(5_000);
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|w: &String| stop(w)) {
+            assert!(seen.len() < 40, "{keys}: {seen:?}");
+            seen.push(e.cycle_next_candidate().unwrap().1);
+        }
+        seen
+    }
+
+    fn reloaded(e: &mut FluxKeyEngine) -> FluxKeyEngine {
+        let mut e2 = shipped_engine();
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        e2
+    }
+
+    #[test]
+    fn looking_at_the_alternatives_does_not_end_a_correction() {
+        for &(keys, right) in SLIPS {
+            // All the way round, and to some other word.
+            for round in [true, false] {
+                let mut e = shipped_engine();
+                let stop = |w: &str| if round { w == right } else { w != right && w != keys };
+                let seen = swipe(&mut e, "with ", keys, stop);
+                assert!(!round || seen.iter().any(|w| w == keys), "{keys} is offered on the way: {seen:?}");
+                assert!(e.brain.anti_corrections.is_empty(), "nothing is settled yet");
+                e.reset_sentence();
+                assert!(e.brain.anti_corrections.is_empty(), "{:?}", e.brain.anti_corrections);
+                let mut e = reloaded(&mut e);
+                if round {
+                    assert_eq!(use_word(&mut e, &["with"], keys), right);
+                }
+                assert_ne!(use_word(&mut e, &["so"], keys), keys);
+            }
+        }
+    }
+
+    #[test]
+    fn only_going_back_to_the_keys_ends_a_correction_and_picking_the_word_brings_it_back() {
+        for &(keys, right) in SLIPS {
+            let mut e = shipped_engine();
+            swipe(&mut e, "with ", keys, |w| w == keys);
+            e.reset_sentence();
+            assert!(e.brain.is_anti_corrected(keys, right, None));
+            let mut e = reloaded(&mut e);
+            assert_eq!(use_word(&mut e, &["with"], keys), keys);
+            swipe(&mut e, "with ", keys, |w| w == right);
+            e.reset_sentence();
+            assert!(!e.brain.is_anti_corrected(keys, right, Some("with")), "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_is_settled_once_whatever_comes_after_it() {
+        let banned = |e: &FluxKeyEngine| e.brain.anti_corrections.get(&("goimg".into(), "going".into(), 0)).copied();
+        let once = Some(4.5);
+        let to_keys = |e: &mut FluxKeyEngine| swipe(e, "with ", "goimg", |w| w == "goimg");
+
+        // The next word, or the cursor goes elsewhere.
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        tap_word(&mut e, "home", 0.0, 0.0);
+        assert_eq!(banned(&e), None);
+        e.commit_word(6_000);
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.discard_pending_observation();
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+
+        // Several times round.
+        let mut e = shipped_engine();
+        let mut seen = 0;
+        swipe(&mut e, "with ", "goimg", |w| {
+            seen += usize::from(w == "goimg");
+            seen == 3
+        });
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+
+        // The word was deleted, so it was not what the user wanted after all. The same keys again are.
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.on_word_deleted_matching("goimg");
+        assert_eq!(use_word(&mut e, &["with"], "goimg"), "going");
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.on_word_deleted_matching("goimg");
+        tap_word(&mut e, "goimg", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "goimg");
+        // Another alternative that was deleted for the keys.
+        let mut e = shipped_engine();
+        let other = swipe(&mut e, "with ", "goimg", |w| w != "going" && w != "goimg").pop().unwrap();
+        e.on_word_deleted_matching(&other);
+        tap_word(&mut e, "goimg", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "goimg");
+        assert!(e.brain.is_anti_corrected("goimg", &other, None) && banned(&e) == once);
+
+        // Back at a word that was learned long ago.
+        let mut e = shipped_engine();
+        e.set_context_text("");
+        for word in ["goimg", "home"] {
+            tap_word(&mut e, word, 0.0, 0.0);
+            e.commit_word(5_000);
+        }
+        e.on_word_deleted_matching("home");
+        let uses = |e: &FluxKeyEngine| e.brain.session_cache.get("going").map_or(0.0, |u| u.0).round();
+        assert_eq!(uses(&e), 1.0);
+        while e.cycle_next_candidate().unwrap().1 != "going" {}
+        e.reset_sentence();
+        assert_eq!((uses(&e), banned(&e)), (1.0, None));
+    }
+
+    #[test]
+    fn swipe_up_after_swipe_down_turns_down_the_keyboards_word() {
+        let mut e = shipped_engine();
+        let other = swipe(&mut e, "with ", "goimg", |w| w != "going" && w != "goimg").pop().unwrap();
+        assert_eq!(e.revert_and_learn_last().unwrap(), (other.clone(), "goimg".into(), true));
+        assert!(e.brain.is_anti_corrected("goimg", "going", None));
+        e.reset_sentence();
+        assert!(!e.brain.is_anti_corrected("goimg", &other, None));
+        assert_eq!(e.brain.learned_words["goimg"].pinned, true);
+    }
+
+    #[test]
+    fn swiping_all_the_way_round_does_not_doubt_the_users_own_word() {
+        let mut e = knows_tadhg();
+        swipe(&mut e, "ask ", "tadhg", |w| w == "Tadhg");
+        e.reset_sentence();
+        assert_eq!(uses(&e, "tadhg"), 4);
+        swipe(&mut e, "ask ", "tadhg", |w| w != "Tadhg");
+        e.reset_sentence();
+        assert_eq!(uses(&e, "tadhg"), 2);
+    }
+
     #[test]
     fn changing_the_word_changes_what_is_learned() {
         let pick = |keys: &str, want: &str| {
