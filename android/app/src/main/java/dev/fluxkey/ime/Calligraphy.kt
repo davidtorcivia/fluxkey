@@ -6,7 +6,9 @@ import android.graphics.Paint
 import java.nio.ByteBuffer
 import java.text.Normalizer
 import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.atan2
+import kotlin.math.cbrt
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -24,12 +26,80 @@ import kotlin.math.sqrt
 class Calligraphy(data: ByteArray) {
     private class Stroke(val flags: Int, val points: FloatArray) {
         val count get() = points.size / 3
+
+        /** The places on the way of the pen, from a clamped, uniform, cubic B-spline. */
+        inline fun trace(put: (x: Float, y: Float, half: Float) -> Unit) {
+            val degree = min(3, count - 1)
+            val spans = count - degree
+            val p = FloatArray(12)
+            val knots = FloatArray(count + degree + 1) { (it - degree).coerceIn(0, spans).toFloat() }
+            for (i in 0..spans * STEPS) {
+                val u = i / STEPS.toFloat()
+                val span = min(i / STEPS, spans - 1)
+                points.copyInto(p, 0, 3 * span, 3 * (span + degree + 1))
+                for (r in 1..degree) for (j in degree downTo r) {
+                    val low = knots[j + span]
+                    val t = (u - low) / (knots[j + 1 + span + degree - r] - low)
+                    for (d in 0..2) p[3 * j + d] = p[3 * j - 3 + d] * (1 - t) + p[3 * j + d] * t
+                }
+                put(p[3 * degree], p[3 * degree + 1], p[3 * degree + 2])
+            }
+        }
     }
 
-    private class Glyph(val index: Int, val advance: Int, val middle: Int, val joins: Boolean, val strokes: List<Stroke>)
+    private class Glyph(val index: Int, val advance: Int, val middle: Int, val joins: Boolean, val strokes: List<Stroke>) {
+        /** How far the ink reaches to both sides in each of the [BANDS], if there is any. */
+        val left = FloatArray(BANDS) { Float.POSITIVE_INFINITY }
+        val right = FloatArray(BANDS) { Float.NEGATIVE_INFINITY }
+
+        /** The same for the first and the last stem or bowl of a small letter, without its hairlines, seen along the slant. */
+        var bodyLeft = Float.POSITIVE_INFINITY
+        var bodyRight = Float.NEGATIVE_INFINITY
+
+        init {
+            for (stroke in strokes) {
+                var last = Int.MAX_VALUE
+                if (stroke.flags and OUT != 0) {
+                    // The way out does not count from where it turns up for the last time.
+                    var before = Float.NEGATIVE_INFINITY
+                    var i = 0
+                    stroke.trace { _, y, _ ->
+                        if (y < before) last = i
+                        before = y
+                        i++
+                    }
+                }
+                var i = 0
+                stroke.trace { x, y, half ->
+                    val band = ((y - LOWEST) / BAND).toInt().coerceIn(0, BANDS - 1)
+                    left[band] = min(left[band], x - half)
+                    right[band] = max(right[band], x + half)
+                    if (y in 150f..520f && stroke.flags and LATE == 0) {
+                        if (half > 28) bodyLeft = min(bodyLeft, x - 1.29f * half - STEM * y)
+                        if (i <= last) bodyRight = max(bodyRight, x + 1.29f * half - STEM * y)
+                    }
+                    i++
+                }
+            }
+            if (bodyLeft.isInfinite()) bodyLeft = left.min()
+            if (bodyRight.isInfinite()) bodyRight = right.max()
+        }
+    }
+
+    /**
+     * One side of a written word, in units from where it begins. [line]: whether it grows out of or into the line, at [end].
+     * [near] is how far it reaches where small letters are.
+     */
+    internal class Side(val line: Boolean, val end: Float, val body: Float, val near: Float, val bands: FloatArray, val kind: Int)
+
+    /** A word whose characters have their places. */
+    private class Laid(val text: String, val glyphs: List<Glyph>, val at: FloatArray, val left: Side, val right: Side)
 
     private val glyphs = HashMap<Char, Glyph>()
     private val kerning: ByteArray
+
+    /** How far after its beginning each letter arrives at the line. */
+    private val exits: Map<Glyph, Float>
 
     init {
         val bytes = ByteBuffer.wrap(data)
@@ -59,6 +129,8 @@ class Calligraphy(data: ByteArray) {
                 kerning[first * count + second] = bytes.get()
             }
         }
+        val ink = Ink(1f, 1f, 1f)
+        exits = glyphs.values.filter { it.joins }.associateWith { ink.exit(it, 0f) }
     }
 
     /** Whether each character has strokes, possibly those of what it is made of. [write] leaves out the others. */
@@ -83,9 +155,10 @@ class Calligraphy(data: ByteArray) {
      * Writes a word or a few (up to [LONGEST] characters) with small letters [xHeight] px high and no line thinner than
      * [hairline] px.
      *
-     * x = 0 is where the line from the left ends and the writing starts, [Writing.end] where it goes on to the right, both at
-     * [Writing.level]. With [enters] and [leaves] the first and the last letter grow out of and into that line, which is [line]
-     * px thick, if they are letters that can. Other characters keep a little distance to it: the pen is lifted.
+     * x = 0 is where the line from the left arrives, [Writing.end] where it goes on to the right, both at [Writing.level]. With
+     * [enters] and [leaves] the first and the last letter grow out of and into that line, which is [line] px thick, if they are
+     * letters that can. Other characters stand free, with the ink of the first one from x = 0: the pen is lifted. [Writing.next]
+     * says where the next word belongs. A last letter can let go of the line later, see [Writing.free].
      *
      * The line shows no seams if its edges are on whole px: [line] a whole number, and the canvas moved to where it fits.
      */
@@ -98,99 +171,185 @@ class Calligraphy(data: ByteArray) {
         leaves: Boolean = true,
     ): Writing {
         val ink = Ink(xHeight / X_HEIGHT, hairline / 2, line / 2)
-        val words = spell(text).take(LONGEST).split(' ').map { word -> word.filter { it in glyphs } }.filter { it.isNotEmpty() }
+        val words = spell(text).take(LONGEST).split(' ')
+            .map { word -> word.filter { it in glyphs }.dropWhile(::isMark) }
+            .filter { it.isNotEmpty() }
+            .mapIndexed { i, word -> lay(word, enters || i > 0) }
+        if (words.isEmpty()) return ink.dry(NOTHING, NOTHING, 0f)
         var x = 0f
-        words.forEachIndexed { i, word ->
-            if (i > 0) {
-                // No dash where the pen is lifted.
-                val from = joinsRight(words[i - 1])
-                val to = joinsLeft(word)
-                val space = SPACE * if (from) (if (to) 1f else 0.8f) else (if (to) 0.15f else 0.35f)
-                if (from) ink.straight(x, x + space, to)
-                x += space
-            }
-            val after = i > 0
-            val more = i < words.lastIndex
-            x = word(ink, word, x, enters || after, leaves || more, after && joinsRight(words[i - 1]), more)
+        var joined = false
+        for (i in 0 until words.lastIndex) {
+            val a = words[i].right
+            val b = words[i + 1].left
+            val space = space(a, b)
+            word(ink, words[i], x, if (a.line && b.line) INTO_LINE else FREE, joined)
+            joined = a.line && b.line
+            if (joined) ink.straight(x + a.end, x + space)
+            x += space
         }
-        return ink.dry(
-            x, enters && words.isNotEmpty() && joinsLeft(words.first()), leaves && words.isNotEmpty() && joinsRight(words.last()),
+        word(ink, words.last(), x, EITHER, joined)
+        return ink.dry(words.first().left, words.last().right, x).also { if (!leaves) it.free = 1f }
+    }
+
+    /** How far after the beginning of one word the next one begins. */
+    private fun space(a: Side, b: Side): Float {
+        var space: Float
+        val apart: Float
+        if (a.line && b.line) {
+            // As much from stem to stem for all letters, and always a piece of the line.
+            space = max(a.end + 0.12f * X_HEIGHT, a.body + WORD * X_HEIGHT - b.body)
+            apart = 90f
+        } else {
+            val clear = when {
+                b.line -> if (a.kind == STOP) 0.6f else 0.4f
+                b.kind == CAPITAL -> if (a.kind == STOP) 0.9f else if (a.line) 0.55f else 0.7f
+                else -> 0.8f
+            }
+            space = a.near + clear * X_HEIGHT - b.near
+            apart = if (b.kind == OTHER) 320f else 270f
+        }
+        for (i in a.bands.indices) {
+            if (a.line && b.line && i in SMALL) continue
+            for (j in max(0, i - 1)..min(BANDS - 1, i + 1)) {
+                val gap = a.bands[i] + apart - b.bands[j]
+                if (gap > space && gap.isFinite()) space = gap
+            }
+        }
+        return space
+    }
+
+    /** Finds the places of the characters of a word, and what it is like at both sides. */
+    private fun lay(word: String, enters: Boolean): Laid {
+        val list = word.map { glyphs.getValue(it) }
+        val at = FloatArray(word.length)
+        val line = enters && word[0].isLowerCase()
+        var x = if (line) ENTRY else 0f
+        var before = -1
+        var room = 0f
+        for (i in word.indices) {
+            if (isMark(word[i])) continue
+            if (isApostrophe(word, i)) {
+                room = room(word, i)
+                continue
+            }
+            if (before >= 0) {
+                x += list[before].advance + kerning[list[before].index * glyphs.size + list[i].index] * KERN_UNIT + room
+            } else if (!line) {
+                x -= list[i].left.min()
+            }
+            at[i] = x
+            before = i
+            room = 0f
+        }
+        // The first and the last characters together: what stands behind can reach out over them.
+        val left = FloatArray(BANDS) { Float.POSITIVE_INFINITY }
+        val right = FloatArray(BANDS) { Float.NEGATIVE_INFINITY }
+        before = -1
+        for (i in word.indices) {
+            val glyph = list[i]
+            if (isMark(word[i])) {
+                at[i] = at[i - 1] + if (isMark(word[i - 1])) 0 else list[i - 1].middle
+                continue
+            }
+            if (isApostrophe(word, i)) {
+                // Between the letters at its sides, as seen along the slant.
+                val from = at[before] + list[before].bodyRight - if (word[before] == 's') 250f else 0f
+                val next = word.indices.firstOrNull { it > i && !isMark(word[it]) && !isApostrophe(word, it) }
+                val to = if (next == null) from + 360 else min(from + 420, at[next] + list[next].bodyLeft)
+                at[i] = max(to - 245, from + 10)
+                continue
+            }
+            before = i
+            if (at[i] - at[0] < 900) for (b in 0 until BANDS) left[b] = min(left[b], at[i] + glyph.left[b])
+        }
+        for (i in word.indices) {
+            if (isMark(word[i]) || isApostrophe(word, i) || at[before] - at[i] > 900) continue
+            for (b in 0 until BANDS) right[b] = max(right[b], at[i] + list[i].right[b])
+        }
+        val last = before
+        var low = SMALL.minOf { left[it] }
+        if (low.isInfinite()) low = at[0] + list[0].bodyLeft + STEM * X_HEIGHT / 2
+        var high = SMALL.maxOf { right[it] }
+        val top = at[last] + list[last].bodyRight + STEM * X_HEIGHT / 2
+        if (high.isInfinite()) high = top else if (word[last] in QUOTES) high = max(high, top - 0.4f * X_HEIGHT)
+        val toLine = list[last].joins && word[last] !in LOOPED
+        val end = if (toLine) at[last] + exits.getValue(list[last]) else right.max()
+        return Laid(
+            word, list, at,
+            Side(line, 0f, at[0] + list[0].bodyLeft, if (line) 0f else low, left, kind(word[0])),
+            Side(toLine, end, at[last] + list[last].bodyRight, high, right, kind(word[last])),
         )
     }
 
-    private fun joinsLeft(word: String) = word[0].isLowerCase()
+    private fun kind(char: Char) = if (char.isUpperCase()) CAPITAL else if (char in ".,;:!?") STOP else OTHER
 
-    private fun joinsRight(word: String): Boolean {
-        val last = word.lastOrNull { !isMark(it) } ?: return false
-        return glyphs.getValue(last).joins && last !in LOOPED
+    /** An apostrophe is set when the letters at its sides are joined, as if it were not there. */
+    private fun isApostrophe(word: String, at: Int) =
+        (word[at] == '\'' || word[at] == '\u2019') && at > 0 && (word[at - 1].isLetter() || isMark(word[at - 1]))
+
+    /** What the apostrophe [at] adds between its letters: more if they are tall. */
+    private fun room(word: String, at: Int): Float {
+        val tall = word.getOrNull(at + 1).let { it != null && (it in TALL || it.isUpperCase()) }
+        return ROOM * if (word[at - 1].isUpperCase()) (if (tall) 4 else 2) else if (tall) 2 else 1
     }
 
-    private fun word(ink: Ink, word: String, start: Float, enters: Boolean, leaves: Boolean, after: Boolean, more: Boolean): Float {
-        var x = start
-        var before: Glyph? = null
-        var end = start
-        val late = ArrayList<Float>()
-        val lateStrokes = ArrayList<Stroke>()
-        val last = word.indexOfLast { !isMark(it) }
-        word.forEachIndexed { i, char ->
-            val glyph = glyphs.getValue(char)
+    /** A stroke that waits until the pen is up, of which [letter] of the word. */
+    private class Late(val stroke: Stroke, val letter: Int, val x: Float, val y: Float, val size: Float)
+
+    /** Writes a word at [x]. [after]: the line leads to it. */
+    private fun word(ink: Ink, laid: Laid, x: Float, ending: Int, after: Boolean) {
+        val word = laid.text
+        val waiting = ArrayList<Late>()
+        var letter = 0
+        val last = word.indices.lastOrNull { !isMark(word[it]) && !isApostrophe(word, it) } ?: -1
+        fun putDown() {
+            for (late in waiting) ink.stroke(late.stroke, late.x, late.y, late.size, true)
+            waiting.clear()
+        }
+        for (i in word.indices) {
+            val char = word[i]
+            val glyph = laid.glyphs[i]
+            val at = x + laid.at[i]
             if (isMark(char)) {
-                val base = word.getOrNull(i - 1) ?: return@forEachIndexed
-                val origin = x - glyphs.getValue(base).advance + glyphs.getValue(base).middle
+                val base = word.getOrNull(i - 1) ?: continue
                 val up = if (char != CEDILLA && (base.isUpperCase() || base in TALL)) RAISE else 0f
-                for (stroke in glyph.strokes) {
-                    lateStrokes += stroke
-                    late += origin + up * SLOPE
-                    late += up
-                }
-                return@forEachIndexed
+                for (stroke in glyph.strokes) waiting += Late(stroke, letter, at + up * SLOPE, up, 1f)
+                continue
             }
-            val previous = before
-            if (previous != null) {
-                x += kerning[previous.index * glyphs.size + glyph.index] * KERN_UNIT
-            } else if (joinsLeft(word) && enters) {
-                ink.enter(x, x + ENTRY, after)
-                x += ENTRY
-            } else if (enters) {
-                x += LIFT - left(glyph)
+            if (isApostrophe(word, i)) {
+                // Seen along the slant: at is where it would stand on the baseline.
+                val size = 0.62f
+                val y = if (word[i - 1].isUpperCase()) 1240f else 1150f
+                for (stroke in glyphs.getValue('\'').strokes) {
+                    waiting += Late(stroke, letter, at + STEM * y - 569 * size, y - 1390 * size, size)
+                }
+                continue
+            }
+            letter++
+            if (i == 0 && laid.left.line) ink.enter(x, at, after)
+            if (waiting.isNotEmpty()) {
+                // Dots and bars do not wait for the end of a long word, but for a moment when the pen is up anyway.
+                val passed = letter - waiting[0].letter
+                if (passed >= 5 || passed == 4 && char in LIFTED) putDown()
             }
             val dotless = word.getOrNull(i + 1)?.let { isMark(it) && it != CEDILLA } == true && (char == 'i' || char == 'j')
-            val goesOn = i == last && leaves && joinsRight(word)
+            val room = if (i < last && isApostrophe(word, i + 1)) room(word, i + 1) else 0f
             for (stroke in glyph.strokes) {
                 if (stroke.flags and LATE != 0) {
-                    if (dotless) continue
-                    lateStrokes += stroke
-                    late += x
-                    late += 0f
-                } else if (goesOn && stroke.flags and OUT != 0) {
-                    end = ink.leave(stroke, x, more)
+                    if (!dotless) waiting += Late(stroke, letter, at, 0f, 1f)
+                } else if (stroke.flags and OUT == 0) {
+                    ink.stroke(stroke, at, 0f)
+                } else if (i == last && laid.right.line && ending != FREE) {
+                    ink.leave(glyph, at, ending == EITHER)
                 } else {
-                    ink.stroke(stroke, x, 0f)
+                    ink.stroke(stroke, at, 0f, room = room)
                 }
             }
-            if (i == last && !goesOn) end = x + if (leaves) right(glyph) + LIFT else glyph.advance.toFloat()
-            x += glyph.advance
-            before = glyph
         }
-        lateStrokes.forEachIndexed { i, stroke -> ink.stroke(stroke, late[2 * i], late[2 * i + 1]) }
-        return end
+        putDown()
     }
 
     private fun isMark(char: Char) = char in '\u0300'..'\u036F'
-
-    private fun left(glyph: Glyph) = glyph.strokes.minOf { s -> (0 until s.count).minOf { s.points[3 * it] - s.points[3 * it + 2] } }
-
-    /** How far a character reaches to the right where small letters are: a capital leans over them. */
-    private fun right(glyph: Glyph): Float {
-        var low = Float.NEGATIVE_INFINITY
-        var all = low
-        for (stroke in glyph.strokes) for (i in stroke.points.indices step 3) {
-            val x = stroke.points[i] + stroke.points[i + 2]
-            all = max(all, x)
-            if (stroke.points[i + 1] < X_HEIGHT) low = max(low, x)
-        }
-        return max(low, all - LEAN)
-    }
 
     /** Turns strokes into rows of four corners across the pen: transparent, ink, ink, transparent, so that the edges are smooth. */
     private inner class Ink(val scale: Float, val thinnest: Float, val line: Float) {
@@ -201,22 +360,38 @@ class Calligraphy(data: ByteArray) {
         private var corners = FloatArray(8 * 1024)
         private var solid = FloatArray(1024)
         private var middle = FloatArray(3 * 1024)
-        private var along = FloatArray(1024)
         private var joined = BooleanArray(1024)
         private var room = FloatArray(1024)
         private var rows = 0
-        private var length = 0f
 
-        fun stroke(stroke: Stroke, x: Float, y: Float) {
-            trace(stroke, x, y)
+        /** Where late strokes begin and end, in rows. */
+        private val late = ArrayList<IntArray>()
+
+        /** The two ways out of the last letter: into the line, and free. As many places in both, so that one can become the other. */
+        private val tail = FloatArray(3 * (TAIL + 1))
+        private val freeTail = FloatArray(3 * (TAIL + 1))
+        private var tailRow = 0
+        private var freeCorners = FloatArray(0)
+        private var freeMiddle = FloatArray(0)
+
+        fun stroke(stroke: Stroke, x: Float, y: Float, size: Float = 1f, isLate: Boolean = false, room: Float = 0f) {
+            trace(stroke, x, y, size)
+            if (room != 0f) {
+                val turn = lowest()
+                val from = way[3 * turn]
+                val reach = way[3 * (count - 1)] - from
+                for (i in turn until count) way[3 * i] += room * scale * (way[3 * i] - from) / reach
+            }
+            val first = rows
             lay(stroke.flags)
+            if (isLate) late += intArrayOf(first, rows)
         }
 
-        fun straight(from: Float, to: Float, goesOn: Boolean) {
+        fun straight(from: Float, to: Float) {
             count = 0
             add(from * scale, -LEVEL * scale, line)
             add(to * scale, -LEVEL * scale, line)
-            lay(FLAT_START or if (goesOn) FLAT_END else 0)
+            lay(FLAT_START or FLAT_END)
         }
 
         /** From the line up to where a letter at [to] takes over: the way out of an i. */
@@ -241,45 +416,126 @@ class Calligraphy(data: ByteArray) {
             lay(if (goesOn) FLAT_START else 0)
         }
 
-        /** The way out of the last letter at [x], but down to the line, or up to it from below. Returns where it arrives. */
-        fun leave(stroke: Stroke, x: Float, goesOn: Boolean): Float {
-            trace(stroke, x, 0f)
+        /**
+         * Finds the two ways out of a last letter at [x]: [tail], down to the line or up to it from below, and [freeTail] as if
+         * another letter followed. What is before both is left as the way at hand. Returns where the line goes on.
+         */
+        fun exit(glyph: Glyph, x: Float): Float {
             val level = -LEVEL * scale
-            val turn = lowest()
-            var from = turn
-            val height = level - way[3 * turn + 1]
-            var run = (170 + 12 * abs(height / scale)) * scale
+            val out = glyph.strokes.first { it.flags and OUT != 0 }
+            if (glyph === glyphs['s']) {
+                // The bowl closes along the line.
+                trace(glyph.strokes.last { it.flags and OUT == 0 }, x, 0f)
+                var turn = 0
+                for (i in 0 until count) if (way[3 * i + 1] > way[3 * turn + 1]) turn = i
+                val end = (x + glyph.bodyRight + 0.35f * X_HEIGHT) * scale
+                bend(tail, way[3 * turn], way[3 * turn + 1], line, 1f, 0f, end, level)
+                trace(out, x, 0f)
+                spread(0, freeTail)
+                count = 0
+                return end / scale
+            }
+            trace(out, x, 0f)
+            var from = lowest()
+            val height = level - way[3 * from + 1]
+            var dx = 1f
+            var dy = 0f
+            var end = way[3 * from] + (0.25f * X_HEIGHT + 12 * abs(height / scale)) * scale
             if (height < -100 * scale) {
                 // Out of a loop below the line: it bends over.
                 while (from < count - 1 && way[3 * from + 1] > level + 150 * scale) from++
-                run = 0f
+                dx = way[3 * from] - way[3 * from - 3]
+                dy = way[3 * from + 1] - way[3 * from - 2]
+                end = way[3 * from] + 2 * (level - way[3 * from + 1]) * dx / dy
             } else if (height > 60 * scale) {
-                // High above it: down in a soft bend that begins before the turn.
-                while (from > 1 && way[3 * from + 1] - way[3 * from - 2] < 0.9f * (way[3 * from] - way[3 * from - 3])) from--
-                run = 420 * scale
+                // High above it: on at that height, and down in a soft bend.
+                end = way[3 * from] + 0.75f * X_HEIGHT * scale
+                if (way[3 * from] - way[0] < 150 * scale) {
+                    // Out of a hook, which is too narrow a turn if it does not go up again.
+                    val x1 = way[3 * from] + 70 * scale
+                    val y1 = way[3 * from + 1] + 6 * scale
+                    bend(tail, way[0], way[1], way[2], way[6] - way[0], way[7] - way[1], x1, y1, 0.1f, 0, HOOK)
+                    bend(tail, x1, y1, line, 1f, 0.1f, end, level, 0f, HOOK, TAIL)
+                    spread(0, freeTail)
+                    count = 0
+                    return end / scale
+                }
             }
-            val ax = way[3 * from]
-            val ay = way[3 * from + 1]
-            val aw = way[3 * from + 2]
-            var dx = ax - way[3 * from - 3]
-            var dy = ay - way[3 * from - 2]
-            if (run == 0f) run = 2 * (level - ay) * dx / dy else if (height < 60 * scale) dy = 0f
-            val norm = run / dx
-            dx *= norm
-            dy *= norm
+            bend(tail, way[3 * from], way[3 * from + 1], way[3 * from + 2], dx, dy, end, level)
+            spread(from, freeTail)
             count = from + 1
-            for (i in 1..STEPS) {
-                val t = i / STEPS.toFloat()
+            return end / scale
+        }
+
+        /** A curve that begins in the given direction and arrives level or with a [slope], as some of the places of a tail. */
+        private fun bend(
+            into: FloatArray, x: Float, y: Float, half: Float, dx: Float, dy: Float, end: Float, level: Float,
+            slope: Float = 0f, first: Int = 0, last: Int = TAIL,
+        ) {
+            val run = end - x
+            // A steep start has its length from the way there.
+            val norm = hypot(run, level - y) / hypot(dx, dy)
+            val goX = if (abs(dy) < abs(dx)) run else dx * norm
+            val goY = if (abs(dy) < abs(dx)) run * dy / dx else dy * norm
+            for (i in first..last) {
+                val t = (i - first) / (last - first).toFloat()
                 val a = (1 + 2 * t) * (1 - t) * (1 - t)
                 val b = t * (1 - t) * (1 - t)
-                add(
-                    a * ax + b * dx + (1 - a) * (ax + run) - t * t * (1 - t) * run,
-                    a * ay + b * dy + (1 - a) * level,
-                    aw + (line - aw) * smooth(t),
-                )
+                val c = t * t * (1 - t) * run
+                into[3 * i] = a * x + b * goX + (1 - a) * end - c
+                into[3 * i + 1] = a * y + b * goY + (1 - a) * level - c * slope
+                into[3 * i + 2] = half + (line - half) * smooth(t)
             }
-            lay(stroke.flags and STARTS_CUT or if (goesOn) FLAT_END else 0)
-            return (ax + run) / scale
+        }
+
+        /** The way at hand after place [from] in even steps. */
+        private fun spread(from: Int, into: FloatArray) {
+            var length = 0f
+            for (i in from + 1 until count) length += hypot(way[3 * i] - way[3 * i - 3], way[3 * i + 1] - way[3 * i - 2])
+            var i = from
+            var passed = 0f
+            for (n in 0..TAIL) {
+                val goal = length * n / TAIL
+                var step = 0f
+                while (i < count - 1) {
+                    step = hypot(way[3 * i + 3] - way[3 * i], way[3 * i + 4] - way[3 * i + 1])
+                    if (passed + step >= goal) break
+                    passed += step
+                    i++
+                }
+                val t = if (i < count - 1 && step > 0f) (goal - passed) / step else 0f
+                for (d in 0..2) into[3 * n + d] = way[3 * i + d] + (way[3 * min(i + 1, count - 1) + d] - way[3 * i + d]) * t
+            }
+        }
+
+        /** The way out of the last letter at [x] into the line, or, for the last word, [either] that or free. */
+        fun leave(glyph: Glyph, x: Float, either: Boolean) {
+            exit(glyph, x)
+            val flags = glyph.strokes.first { it.flags and OUT != 0 }.flags
+            val stands = count > 0
+            if (stands) lay(flags and STARTS_CUT or FLAT_END)
+            if (either) {
+                val first = rows
+                tailRows(freeTail, stands, true)
+                freeCorners = corners.copyOfRange(8 * first, 8 * rows)
+                freeMiddle = middle.copyOfRange(3 * first, 3 * rows)
+                rows = first
+                tailRow = first
+            }
+            tailRows(tail, stands, either)
+        }
+
+        private fun tailRows(tail: FloatArray, joined: Boolean, ends: Boolean) {
+            for (i in 0..TAIL) {
+                val a = 3 * max(0, i - 1)
+                val b = 3 * min(TAIL, i + 1)
+                val norm = hypot(tail[b] - tail[a], tail[b + 1] - tail[a + 1])
+                val tx = (tail[b] - tail[a]) / norm
+                val ty = (tail[b + 1] - tail[a + 1]) / norm
+                if (i == 0 && !joined) cap(tail[0], tail[1], tail[2], tx, ty, -1)
+                row(tail[3 * i], tail[3 * i + 1], tail[3 * i + 2], tx, ty, Float.NaN, false, true)
+                if (i == TAIL && ends) cap(tail[3 * i], tail[3 * i + 1], tail[3 * i + 2], tx, ty, 1)
+            }
         }
 
         /** The last place of the way at hand where it turns from down to up. */
@@ -299,27 +555,14 @@ class Calligraphy(data: ByteArray) {
             count++
         }
 
-        /** A clamped, uniform, cubic B-spline. */
-        private fun trace(stroke: Stroke, x: Float, y: Float) {
+        private fun trace(stroke: Stroke, x: Float, y: Float, size: Float = 1f) {
             count = 0
-            val n = stroke.count
-            val degree = min(3, n - 1)
-            val spans = n - degree
-            val p = FloatArray(12)
-            fun knot(i: Int) = (i - degree).coerceIn(0, spans).toFloat()
-            for (i in 0..spans * STEPS) {
-                val u = i / STEPS.toFloat()
-                val span = min(i / STEPS, spans - 1)
-                stroke.points.copyInto(p, 0, 3 * span, 3 * (span + degree + 1))
-                for (r in 1..degree) for (j in degree downTo r) {
-                    val low = knot(j + span)
-                    val t = (u - low) / (knot(j + 1 + span + degree - r) - low)
-                    for (d in 0..2) p[3 * j + d] = p[3 * j - 3 + d] * (1 - t) + p[3 * j + d] * t
-                }
-                val half = p[3 * degree + 2] * scale
-                val thin = thinnest * thinnest
+            val thin = thinnest * thinnest
+            stroke.trace { px, py, r ->
                 // Never thinner than the hairline, with a soft passage from one to the other.
-                add((p[3 * degree] + x) * scale, -(p[3 * degree + 1] + y) * scale, sqrt(sqrt(half * half * half * half + thin * thin)))
+                val half = r * scale * if (size == 1f) 1f else 0.85f
+                val square = half * half
+                add((px * size + x) * scale, -(py * size + y) * scale, sqrt(cbrt(square * square * square + thin * thin * thin)))
             }
         }
 
@@ -332,7 +575,8 @@ class Calligraphy(data: ByteArray) {
             val startCut = if (flags and STARTS_CUT != 0) way[1] else Float.NaN
             val endCut = if (flags and ENDS_CUT != 0) way[3 * last + 1] else Float.NaN
             var kept = 0
-            var angle = 0f
+            var beforeX = 0f
+            var beforeY = 0f
             var turned = 0f
             for (i in 0..last) {
                 val a = 3 * max(0, i - 1)
@@ -343,15 +587,21 @@ class Calligraphy(data: ByteArray) {
                 if (norm < 1e-6f) continue
                 tx /= norm
                 ty /= norm
-                val now = atan2(ty, tx)
-                turned = if (i == 0) 0f else turned + abs(turn(now - angle))
-                angle = now
+                // Close to the angle, as places are close to each other.
+                turned += if (i == 0) 0f else if (tx * beforeX + ty * beforeY < 0) 1f else abs(tx * beforeY - ty * beforeX)
+                beforeX = tx
+                beforeY = ty
                 val x = way[3 * i]
                 val y = way[3 * i + 1]
                 val half = way[3 * i + 2]
+                val grows = ((way[b + 2] - way[a + 2]) / norm).coerceIn(-0.9f, 0.9f)
                 if (i == 0) {
-                    if (flags and FLAT_START != 0) Unit else if (startCut.isNaN()) cap(x, y, half, tx, ty, -1) else cut(x, y, half, tx, ty, startCut, topOfStart, -1)
-                    row(x, y, half, tx, ty, startCut, topOfStart, flags and FLAT_START == 0)
+                    when {
+                        flags and FLAT_START != 0 -> Unit
+                        startCut.isNaN() -> cap(x, y, half, tx, ty, -1, grows)
+                        else -> cut(x, y, half, tx, ty, startCut, topOfStart, -1)
+                    }
+                    row(x, y, half, tx, ty, startCut, topOfStart, flags and FLAT_START == 0, grows)
                     continue
                 }
                 val next = 3 * min(last, i + 1)
@@ -361,16 +611,25 @@ class Calligraphy(data: ByteArray) {
                     // Only close to the cut: a stroke may come by at that height once more.
                     val reach = 4 * half + 2
                     when {
-                        !startCut.isNaN() && hypot(x - way[0], y - way[1]) < reach -> row(x, y, half, tx, ty, startCut, topOfStart, true)
+                        !startCut.isNaN() && hypot(x - way[0], y - way[1]) < reach ->
+                            row(x, y, half, tx, ty, startCut, topOfStart, true)
                         !endCut.isNaN() && hypot(x - way[3 * last], y - way[3 * last + 1]) < reach ->
                             row(x, y, half, tx, ty, endCut, topOfEnd, true)
-                        else -> row(x, y, half, tx, ty, Float.NaN, false, true)
+                        else -> {
+                            val bend = if (i == last) 0f else 2 / norm *
+                                turn(atan2(way[b + 1] - y, way[b] - x) - atan2(y - way[a + 1], x - way[a]))
+                            row(x, y, half, tx, ty, Float.NaN, false, true, grows, bend)
+                        }
                     }
                     kept = i
                     turned = 0f
                 }
                 if (i == last) {
-                    if (flags and FLAT_END != 0) Unit else if (endCut.isNaN()) cap(x, y, half, tx, ty, 1) else cut(x, y, half, tx, ty, endCut, topOfEnd, 1)
+                    when {
+                        flags and FLAT_END != 0 -> Unit
+                        endCut.isNaN() -> cap(x, y, half, tx, ty, 1, grows)
+                        else -> cut(x, y, half, tx, ty, endCut, topOfEnd, 1)
+                    }
                 }
             }
         }
@@ -382,10 +641,11 @@ class Calligraphy(data: ByteArray) {
         }
 
         /** A round end: rows that get narrower like a half circle. They add nothing to the length. */
-        private fun cap(x: Float, y: Float, half: Float, tx: Float, ty: Float, side: Int) {
+        private fun cap(x: Float, y: Float, half: Float, tx: Float, ty: Float, side: Int, grows: Float = 0f) {
+            val first = asin(-side * grows)
             for (i in 1..CAP) {
-                val a = (if (side < 0) CAP + 1 - i else i) * Math.PI.toFloat() / 2 / CAP
-                row(x, y, half * cos(a), tx, ty, Float.NaN, false, side > 0 || i > 1, false)
+                val a = first + (Math.PI.toFloat() / 2 - first) * (if (side < 0) CAP + 1 - i else i) / CAP
+                row(x, y, half * cos(a), tx, ty, Float.NaN, false, side > 0 || i > 1)
                 val r = rows - 1
                 for (c in 0..3) {
                     val radius = if (c == 0 || c == 3) half + 0.5f else max(half - 0.5f, 0f)
@@ -395,6 +655,7 @@ class Calligraphy(data: ByteArray) {
                     corners[8 * r + 2 * c + 1] = y + tx * across + ty * out
                 }
                 solid[r] = min(1f, half + 0.5f)
+                middle[3 * r + 2] = half
             }
         }
 
@@ -411,7 +672,7 @@ class Calligraphy(data: ByteArray) {
         }
 
         private fun level(x: Float, y: Float, half: Float, tx: Float, ty: Float, level: Float, join: Boolean, alpha: Float) {
-            row(x, y, half, tx, ty, Float.NaN, false, join, false)
+            row(x, y, half, tx, ty, Float.NaN, false, join)
             val r = rows - 1
             for (c in 0..3) {
                 val back = (corners[8 * r + 2 * c + 1] - level) / ty
@@ -421,28 +682,29 @@ class Calligraphy(data: ByteArray) {
             solid[r] *= alpha
         }
 
+        /**
+         * [grows] is by how much the half width changes on each px: the edge of ink made by a round pen is then not straight beside
+         * its middle. [bend] is the curvature: on the inner side the edge must not turn back.
+         */
         private fun row(
-            x: Float, y: Float, half: Float, tx: Float, ty: Float, cut: Float, top: Boolean, join: Boolean, counts: Boolean = true,
+            x: Float, y: Float, half: Float, tx: Float, ty: Float, cut: Float, top: Boolean, join: Boolean,
+            grows: Float = 0f, bend: Float = 0f,
         ) {
-            if (rows == along.size) {
+            if (rows == joined.size) {
                 corners = corners.copyOf(2 * corners.size)
                 solid = solid.copyOf(2 * rows)
                 middle = middle.copyOf(2 * middle.size)
-                along = along.copyOf(2 * rows)
                 joined = joined.copyOf(2 * rows)
                 room = room.copyOf(2 * rows)
             }
             val r = rows++
-            if (counts && join && r > 0 && joined[r - 1] && !counted.isNaN()) length += hypot(x - countedX, y - counted)
             for (c in 0..3) {
-                val off = when (c) {
-                    0 -> -half - 0.5f
-                    1 -> -max(half - 0.5f, 0f)
-                    2 -> max(half - 0.5f, 0f)
-                    else -> half + 0.5f
-                }
-                var cx = x - ty * off
-                var cy = y + tx * off
+                val radius = if (c == 0 || c == 3) half + 0.5f else max(half - 0.5f, 0f)
+                val side = if (c < 2) -1 else 1
+                val most = if (bend * side > 1e-3f) max(0.9f / abs(bend), radius - half) else 1e6f
+                val across = side * min(radius * sqrt(1 - grows * grows), most)
+                var cx = x - ty * across - tx * radius * grows
+                var cy = y + tx * across - ty * radius * grows
                 if (!cut.isNaN()) {
                     val limit = if (top) cut + 0.5f else cut - 0.5f
                     if (top && cy < limit || !top && cy > limit) {
@@ -460,27 +722,66 @@ class Calligraphy(data: ByteArray) {
             middle[3 * r] = x
             middle[3 * r + 1] = y
             middle[3 * r + 2] = half
-            along[r] = length
             joined[r] = join
             room[r] = if (cut.isNaN()) 1e6f else abs(y - cut)
-            if (!join) counted = Float.NaN
-            if (counts) {
-                countedX = x
-                counted = y
-            }
         }
 
-        private var countedX = 0f
-        private var counted = Float.NaN
+        /**
+         * How far the pen is at each row. It is slower where it presses, sets in and turns, and faster in a hairline, by up to a
+         * quarter; all in all as long as the way. Through the air it goes [AIR] of that, and dots and bars have a time of their own.
+         */
+        private fun pace(): FloatArray {
+            val xHeight = X_HEIGHT * scale
+            val step = FloatArray(rows)
+            val slow = FloatArray(rows)
+            var angle = Float.NaN
+            for (r in 1 until rows) {
+                val dx = middle[3 * r] - middle[3 * r - 3]
+                val dy = middle[3 * r + 1] - middle[3 * r - 2]
+                step[r] = hypot(dx, dy)
+                if (!joined[r]) angle = Float.NaN
+                if (!joined[r] || step[r] < 1e-3f) {
+                    slow[r] = slow[r - 1]
+                    continue
+                }
+                val now = atan2(dy, dx)
+                val bend = if (angle.isNaN()) 0f else abs(turn(now - angle)) / step[r] * xHeight
+                angle = now
+                val half = middle[3 * r + 2]
+                val press = (half - thinnest) / max(60 * scale - thinnest, thinnest)
+                val sets = (half - middle[3 * r - 1]) / step[r]
+                slow[r] = (press + min(bend / 5, 1.2f) + (4 * sets).coerceIn(0f, 0.8f) - 1).coerceIn(-1f, 1f)
+            }
+            // Evenly, there and back.
+            for (r in 1 until rows) slow[r] = slow[r - 1] + (slow[r] - slow[r - 1]) * (step[r] / (step[r] + 0.15f * xHeight))
+            for (r in rows - 2 downTo 0) slow[r] = slow[r + 1] + (slow[r] - slow[r + 1]) * (step[r + 1] / (step[r + 1] + 0.15f * xHeight))
+            var plain = 0f
+            var paced = 0f
+            for (r in 1 until rows) if (joined[r]) {
+                plain += step[r]
+                paced += step[r] * (1 + 0.25f * slow[r])
+            }
+            val even = if (paced > 0f) plain / paced else 1f
+            for (r in 1 until rows) step[r] *= if (joined[r]) (1 + 0.25f * slow[r]) * even else AIR
+            for ((first, end) in late) {
+                var long = 0f
+                for (r in first + 1 until end) long += step[r]
+                val least = (if (long < 0.3f * xHeight) DOT else BAR) * xHeight
+                if (long > 0f) for (r in first + 1 until end) step[r] *= max(1f, least / long)
+            }
+            for (r in 1 until rows) step[r] += step[r - 1]
+            return step
+        }
 
-        fun dry(end: Float, fromLine: Boolean, toLine: Boolean) = Writing(
-            corners.copyOf(8 * rows), solid.copyOf(rows), middle.copyOf(3 * rows), along.copyOf(rows), joined.copyOf(rows),
-            room.copyOf(rows), end * scale, -LEVEL * scale, length, fromLine, toLine,
+        fun dry(left: Side, right: Side, x: Float) = Writing(
+            this@Calligraphy, corners.copyOf(8 * rows), solid.copyOf(rows), middle.copyOf(3 * rows), pace(), joined.copyOf(rows),
+            room.copyOf(rows), tailRow, freeCorners, freeMiddle, scale, left, right, x * scale, (x + right.end) * scale, -LEVEL * scale,
         )
     }
 
     /** Written text. Origin at the baseline, y downwards; move the canvas to where it belongs. */
     class Writing internal constructor(
+        private val hand: Calligraphy,
         allCorners: FloatArray,
         private val solid: FloatArray,
         private val middle: FloatArray,
@@ -488,15 +789,19 @@ class Calligraphy(data: ByteArray) {
         private val joined: BooleanArray,
         /** How far the middle is from a level cut: the round tip of the pen must not reach over it. */
         private val room: FloatArray,
-        /** Where the line goes on to the right. */
+        /** The first row of the way out, and what is there if it does not lead into the line. */
+        private val tail: Int,
+        private val freeCorners: FloatArray,
+        private val freeMiddle: FloatArray,
+        private val scale: Float,
+        private val before: Side,
+        private val after: Side,
+        /** Where the last word begins. */
+        private val last: Float,
+        /** Where the line goes on to the right, if [toLine], or else how far the ink of the last characters reaches. */
         val end: Float,
         /** The height of the line between words, a little above the baseline. */
         val level: Float,
-        /** How far the pen goes on the paper, without the ways through the air. */
-        val length: Float,
-        /** Whether the first letter grows out of the line, and the last one into it. If not, they stand free. */
-        val fromLine: Boolean,
-        val toLine: Boolean,
     ) {
         private val rows = along.size
         /** Batches of rows, in arrays of their own: Canvas.drawVertices crashes with an offset and without a texture. */
@@ -505,6 +810,7 @@ class Calligraphy(data: ByteArray) {
         }
         private val colors = Array(corners.size) { IntArray(corners[it].size / 2) }
         private val indices = ShortArray(18 * rows)
+        private val farthest = FloatArray(rows)
 
         /** How many [indices] the rows up to each one take. */
         private val used = IntArray(rows)
@@ -512,11 +818,35 @@ class Calligraphy(data: ByteArray) {
         private val tip = FloatArray(16)
         private val tipColors = IntArray(8)
         private var inked = 0
+        private val lineCorners = allCorners.copyOfRange(8 * tail, 8 * tail + freeCorners.size)
+        private val lineMiddle = middle.copyOfRange(3 * tail, 3 * tail + freeMiddle.size)
+        private val lineAlong = along.copyOfRange(tail, rows)
 
-        val left = (0 until rows).minOfOrNull { min(allCorners[8 * it], allCorners[8 * it + 6]) } ?: 0f
-        val top = (0 until rows).minOfOrNull { min(allCorners[8 * it + 1], allCorners[8 * it + 7]) } ?: 0f
-        val right = (0 until rows).maxOfOrNull { max(allCorners[8 * it], allCorners[8 * it + 6]) } ?: 0f
-        val bottom = (0 until rows).maxOfOrNull { max(allCorners[8 * it + 1], allCorners[8 * it + 7]) } ?: 0f
+        /** How much later the pen is at the rows from [tail] on if the way out is free. */
+        private val later = FloatArray(rows - tail)
+
+        /**
+         * How far the pen goes, in px. Ways through the air and dots count for the time they take, and the pace is not even: it is
+         * slower in shades and turns. Move the distance evenly and the pen moves like one. An average letter is as long as small
+         * letters are high 5.5 times. It changes a little with [free].
+         */
+        val length get() = if (rows == 0) 0f else along[rows - 1]
+
+        /** Whether the first letter grows out of the line, and the last one can grow into it. If not, they stand free. */
+        val fromLine get() = before.line
+        val toLine get() = after.line
+
+        val left = bound(0, -1)
+        val top = bound(1, -1)
+        val right = bound(0, 1)
+        val bottom = bound(1, 1)
+
+        private fun bound(corner: Int, side: Int): Float {
+            var most = Float.NEGATIVE_INFINITY
+            for (batch in corners) for (i in corner until batch.size step 2) most = max(most, side * batch[i])
+            for (i in corner until freeCorners.size step 2) most = max(most, side * freeCorners[i])
+            return if (rows == 0) 0f else side * most
+        }
 
         /** Where the pen was after the last [draw] or [place], and how wide it wrote. */
         var penX = 0f
@@ -525,6 +855,60 @@ class Calligraphy(data: ByteArray) {
             private set
         var penWidth = 0f
             private set
+
+        /** The rightmost place the pen had come to. Paper that follows it does not go back for a dot. */
+        var reach = 0f
+            private set
+
+        /** Whether the pen was on the paper, not on its way to the next stroke. */
+        var isDown = false
+            private set
+
+        /**
+         * How the last letter ends if it can go on into the line ([toLine]): 0 in the line, 1 in a free stroke upwards, as it has to
+         * before a word that does not begin on the line. Move it from 0 to 1 to take back a line already drawn, first the straight
+         * one up to [end], then this.
+         */
+        var free = 0f
+            set(value) {
+                if (value == field) return
+                field = value
+                for (i in 0 until freeMiddle.size / 3) {
+                    val row = tail + i
+                    between(lineMiddle, freeMiddle, 3 * i, middle, 3 * row, 3)
+                    val batch = row / BATCH
+                    between(lineCorners, freeCorners, 8 * i, corners[batch], 8 * (row - first(batch)), 8)
+                    // The next batch begins with the last row of this one.
+                    if (batch < corners.lastIndex && row == first(batch + 1)) {
+                        between(lineCorners, freeCorners, 8 * i, corners[batch + 1], 0, 8)
+                    }
+                }
+                for (i in later.indices) along[tail + i] = lineAlong[i] + later[i] * value
+                follow(tail)
+            }
+
+        private fun between(a: FloatArray, b: FloatArray, from: Int, into: FloatArray, at: Int, count: Int) {
+            for (i in 0 until count) into[at + i] = a[from + i] + (b[from + i] - a[from + i]) * free
+        }
+
+        /** Whether the line runs from this word into [next] without a lift. */
+        fun joins(next: Writing) = toLine && next.fromLine
+
+        /**
+         * Where [next] belongs, both of the same size: from x = 0 here to x = 0 there. If it [joins], the straight line between
+         * them goes from [end] to that place. If not, nothing is drawn there, and this one ends [free].
+         */
+        fun next(next: Writing) = last + hand.space(after, next.before) * scale
+
+        /** The distance up to which both have the same ink, as far as this one goes. For a word that is heard anew. */
+        fun shared(other: Writing): Float {
+            var r = 0
+            while (r < min(rows, other.rows) && joined[r] == other.joined[r]) {
+                if ((3 * r..3 * r + 2).any { abs(middle[it] - other.middle[it]) > 0.01f }) break
+                r++
+            }
+            return if (r == 0) 0f else along[r - 1]
+        }
 
         init {
             var n = 0
@@ -537,7 +921,24 @@ class Calligraphy(data: ByteArray) {
                 }
                 used[r] = n
             }
+            if (freeMiddle.isNotEmpty() && tail > 0 && !joined[tail]) {
+                val x = middle[3 * tail - 3]
+                val y = middle[3 * tail - 2]
+                later[0] = AIR * (hypot(freeMiddle[0] - x, freeMiddle[1] - y) - hypot(lineMiddle[0] - x, lineMiddle[1] - y))
+            }
+            for (i in 1 until later.size) {
+                later[i] = later[i - 1]
+                if (3 * i >= freeMiddle.size) continue
+                val line = hypot(lineMiddle[3 * i] - lineMiddle[3 * i - 3], lineMiddle[3 * i + 1] - lineMiddle[3 * i - 2])
+                val free = hypot(freeMiddle[3 * i] - freeMiddle[3 * i - 3], freeMiddle[3 * i + 1] - freeMiddle[3 * i - 2])
+                if (line > 1e-3f) later[i] += (lineAlong[i] - lineAlong[i - 1]) * (free / line - 1)
+            }
+            follow(0)
             place(0f)
+        }
+
+        private fun follow(from: Int) {
+            for (r in from until rows) farthest[r] = max(middle[3 * r], if (r > 0) farthest[r - 1] else 0f)
         }
 
         /** Puts the pen where it is after [distance] px and returns the last row before that. */
@@ -550,16 +951,18 @@ class Calligraphy(data: ByteArray) {
                 if (along[mid] <= distance) low = mid else high = mid - 1
             }
             val part = part(low, distance)
+            isDown = part == 0f || joined[low + 1]
             val a = 3 * low
             val b = if (part > 0f) a + 3 else a
             penX = middle[a] + (middle[b] - middle[a]) * part
             penY = middle[a + 1] + (middle[b + 1] - middle[a + 1]) * part
             penWidth = 2 * (middle[a + 2] + (middle[b + 2] - middle[a + 2]) * part)
+            reach = max(farthest[low], if (isDown) penX else farthest[low])
             return low
         }
 
         private fun part(row: Int, distance: Float): Float {
-            if (row >= rows - 1 || !joined[row + 1]) return 0f
+            if (row >= rows - 1) return 0f
             val step = along[row + 1] - along[row]
             return if (step > 0f) ((distance - along[row]) / step).coerceIn(0f, 1f) else 0f
         }
@@ -582,7 +985,7 @@ class Calligraphy(data: ByteArray) {
                 }
                 batch++
             }
-            if (distance >= length) return
+            if (distance >= length || !isDown) return
             val part = part(row, distance)
             if (part > 0f) {
                 val next = (row + 1) / BATCH
@@ -645,11 +1048,41 @@ class Calligraphy(data: ByteArray) {
         private const val X_HEIGHT = 676f
         private const val LEVEL = 12f
         private const val KERN_UNIT = 6
+        /** How far stems lean: x for each y. */
+        private const val STEM = 0.82f
+
+        // Heights at which it is known how far a character reaches.
+        private const val LOWEST = -700f
+        private const val BAND = 100f
+        private const val BANDS = 25
+        private val SMALL = 8..12
+
+        private const val CAPITAL = 0
+        private const val STOP = 1
+        private const val OTHER = 2
+        private val NOTHING = Side(false, 0f, 0f, 0f, FloatArray(BANDS), OTHER)
+
         /** From the line to the first letter, as from an i to the next letter. */
         private const val ENTRY = 397f
-        private const val SPACE = 460f
-        private const val LIFT = 190f
-        private const val LEAN = 480f
+        /** From the last stem of a word to the first one of the next, if the line runs between them, in heights of a small letter. */
+        private const val WORD = 1.45f
+        /** What an apostrophe adds between two letters. */
+        private const val ROOM = 81f
+
+        // How a word ends.
+        private const val INTO_LINE = 0
+        private const val FREE = 1
+        private const val EITHER = 2
+        private const val TAIL = 24
+        private const val HOOK = 8
+
+        // Time for what is not a line: the share of a way through the air, and the least for late strokes, in heights of a small letter.
+        private const val AIR = 0.3f
+        private const val DOT = 2f
+        private const val BAR = 3f
+        /** Letters before which the pen is lifted. */
+        private const val LIFTED = "abcdefghkloqt"
+
         private const val RAISE = 610f
         private const val SLOPE = 0.66f
 
@@ -658,6 +1091,7 @@ class Calligraphy(data: ByteArray) {
         private const val CEDILLA = '\u0327'
         /** Capitals whose way out crosses the letter: nothing to go on from. */
         private const val LOOPED = "GJY"
+        private const val QUOTES = "\"\u201D\u2019'"
         private const val TALL = "bdfhklt"
 
         private val ALIKE = mapOf(

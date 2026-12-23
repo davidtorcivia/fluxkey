@@ -5,7 +5,8 @@ two typefaces: the small letters, digits and signs of Pinyon Script, and the pla
 
 A typeface knows outlines, a pen needs the way it takes. training/calligraphy/strokes.txt says in which order and direction a hand
 writes each character and roughly where. For each stroke this script finds a smooth curve (a cubic B-spline of x, y and half the
-width) whose ink matches the outline of the typeface, to about a thousandth of the size of a letter.
+width) whose ink matches the outline of the typeface, to about a thousandth of the size of a letter. Then it presses harder on the
+shades, as thin letters look thinner on a screen than on paper.
 
 The typefaces are pinned by checksum and cached in training/data/calligraphy. They and what is made of them are under the SIL Open
 Font License (assets/calligraphy/OFL.txt). It needs numpy, scipy, shapely, fonttools and brotli and takes about a minute:
@@ -77,6 +78,7 @@ OUT_X, OUT_Y, OUT_RADIUS, OUT_ANGLE = 116, 390, 13.7, math.radians(49.5)
 JOINS = "abcdefghijklmnopqrstuvwxyzACEGHJKLMNRUXYZ"
 MARKS = {0x300: "`", 0x301: "\u00b4", 0x302: "\u02c6", 0x303: "\u02dc", 0x308: "\u00a8", 0x30A: "\u02da", 0x327: "\u00b8"}
 STEP = 4.0
+HAIRLINE = 14.0
 
 
 def fetch():
@@ -188,7 +190,7 @@ class Stroke:
     def __init__(self, flags, line):
         self.starts_cut, self.ends_cut = "s" in flags, "e" in flags
         self.out, self.late = "x" in flags, "l" in flags
-        self.line, self.cuts, self.points = line, [None, None], None
+        self.line, self.cuts, self.points, self.given = line, [None, None], None, False
 
     def curve(self, count=None):
         n = len(self.points)
@@ -214,6 +216,7 @@ def read_strokes():
             stroke.points = np.array([[*(a + (b - a) * t), float(radius)] for t in (0, 1 / 3, 2 / 3, 1)])
         elif given:
             stroke.points = stroke.line
+        stroke.given = stroke.points is not None
         current.append(stroke)
     return characters
 
@@ -439,6 +442,44 @@ def lead_out(stroke):
     refit(stroke, resample(np.r_[curve, np.c_[bend, radius]], 5.0))
 
 
+def press(stroke, beside):
+    """
+    A pen presses harder than the typeface, which is made for paper: shades 1.3 times as wide, hairlines as they are. Less so in
+    dots and in the round ends of strokes, and not where a turn would swallow its own inner edge.
+    """
+    points = stroke.points
+    before = points[:, 2].copy()
+    size = np.ptp(points[:, 0]) + np.ptp(points[:, 1])
+    if size < 90:
+        points[:, :2] = np.linspace(0.75 * points[0, :2] + 0.25 * points[-1, :2], 0.25 * points[0, :2] + 0.75 * points[-1, :2], len(points))
+        points[:, 2] = 1.15 * np.median(before)
+        return
+    curve = stroke.curve(len(points) * 24)
+    way = np.gradient(curve[:, :2], axis=0)
+    speed = np.hypot(*way.T) + 1e-6
+    bend = np.abs(np.gradient(np.unwrap(np.arctan2(way[:, 1], way[:, 0])))) / speed
+    r = curve[:, 2]
+    along = np.r_[0, np.cumsum(speed[1:])]
+    gain = np.maximum(r * 1.42 - 5.7, np.minimum(r, 12)) - r
+    # Balls at the ends.
+    for end, cut, distance in ((0, stroke.starts_cut, along), (-1, stroke.ends_cut, along[-1] - along)):
+        near = distance < 160
+        if not cut and r[near].max() > 28 and r[end] > 20:
+            gain = np.where(near, np.minimum(gain, 0.1 * r), gain)
+    if along[-1] < 700:
+        gain = 0.12 * r
+    gain = np.minimum(gain, np.maximum(0.8 / (bend + 1e-6), HAIRLINE) - r)
+    steps = max(1.0, 22 / speed.mean())
+    gain = gaussian_filter1d(gain, steps, mode="nearest")
+    n = len(points)
+    weights, little = basis(n, np.linspace(0, 1, len(curve))), 1e-3 * np.eye(n)
+    change = np.linalg.solve(weights.T @ weights + little, weights.T @ gain)
+    points[:, 2] = np.clip(before + change, 3, 127)
+    if beside:
+        # Only to the right: on the left is the narrow gap to the stroke up.
+        points[:, 0] += 1.29 * np.maximum(change, 0)
+
+
 # Spacing
 
 
@@ -534,10 +575,9 @@ def kerning_of(font):
     return pairs
 
 
-def main():
-    fonts, licences = fetch()
-    characters = read_strokes()
-    advances, shapes, drawn = {}, {}, {}
+def fit_all(fonts, characters):
+    """The strokes of every character as the typeface has them."""
+    advances, shapes = {}, {}
     worst = 0
     for code, strokes in characters.items():
         char = MARKS.get(code, chr(code)) if code >= 0x300 and code < 0x370 else chr(code)
@@ -548,7 +588,12 @@ def main():
         worst = max(worst, most)
         print(f"{char} {mean:.1f} {most:.0f}", end="   ", flush=True)
     print(f"\nworst miss {worst:.0f} units")
+    return advances, shapes
 
+
+def finish(characters, advances, shapes):
+    """Makes them the strokes of a pen, joined to each other. Returns their ink."""
+    drawn = {}
     for code, strokes in characters.items():
         char = chr(code)
         if char in JOINS:
@@ -570,8 +615,24 @@ def main():
             advances[code] += round(shift)
         for stroke in strokes:
             stroke.points[:, 0] += shift
+            if stroke is strokes[0] and char in "adgq":
+                # The bowl begins inside the stem.
+                stroke.points[0, :2] += [10, -45]
+            if not stroke.given:
+                press(stroke, char in "mn" and not stroke.out)
         drawn[code] = ink_of(strokes)
+    return drawn
 
+
+def main():
+    fonts, licences = fetch()
+    characters = read_strokes()
+    advances, shapes = fit_all(fonts, characters)
+    build(characters, advances, shapes, fonts, licences)
+
+
+def build(characters, advances, shapes, fonts, licences):
+    drawn = finish(characters, advances, shapes)
     codes = sorted(characters)
     side = {code: sides(drawn[code]) for code in codes}
     known = kerning_of(fonts["pinyon"])
@@ -584,7 +645,8 @@ def main():
             if first in JOINS and second.islower():
                 continue
             if first in PLAIN and first != "z" or second in PLAIN and second != "z":
-                kern = optical(side[a], side[b], second.islower(), 130 if first in "0123456789.,:$" and second.isdigit() else 80) - advances[a]
+                clearance = 130 if first in "0123456789.,:$" and second.isdigit() else 80
+                kern = optical(side[a], side[b], second.islower(), clearance) - advances[a] + 60 * (second == "&")
             else:
                 kern = known.get((a, b), 0)
                 if first in ".,:" and second.isdigit():
@@ -593,6 +655,18 @@ def main():
                     kern -= 110
                 elif first == "e" and second == "'":
                     kern -= 60
+                elif first in ")]" and second in ".,":
+                    kern -= 170
+                elif second == "!" and first in "bdfhkl":
+                    kern += 70
+                elif first.isdigit() and second == "%" or first == "#":
+                    kern += 90
+                elif first.isdigit() and second.isdigit():
+                    kern += 30 + 40 * (second == "5") + 20 * (first == "2")
+                elif first.isdigit() and second == "/" or first == "/" and second.isdigit():
+                    kern += 70
+                elif first == "+" and second == "+":
+                    kern += 60
             kern = max(-127, min(127, round(kern / 6)))
             if kern:
                 pairs.setdefault(a, []).append((codes.index(b), kern))

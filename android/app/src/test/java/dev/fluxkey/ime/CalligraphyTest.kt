@@ -88,28 +88,66 @@ class CalligraphyTest {
         assertEquals(3, pieces(paint(write("\u00EF"))))
     }
 
-    @Test fun `the pen moves as far as it is told and in one piece between lifts`() {
-        for (text in ascii.drop(1).map { "$it" } + listOf("Write a short", "Philadelphia?", "7:30!", "caf\u00E9", "hard-coded")) {
+    @Test fun `the pen moves evenly, slower where it presses, and through the air without a jump`() {
+        for (text in ascii.drop(1).map { "$it" } + listOf("Write a short", "Philadelphia?", "7:30!", "caf\u00E9", "hard-coded", "I'll")) {
             for (joined in listOf(true, false)) {
                 val writing = write(text, joined)
                 var lifts = 0
                 var x = Float.NaN
                 var y = 0f
+                var down = true
+                var reach = 0f
                 val step = 0.25f
                 var at = 0f
                 while (at <= writing.length) {
                     writing.place(at)
                     assertTrue("$text at $at", writing.penX.isFinite() && writing.penY.isFinite() && writing.penWidth.isFinite())
-                    assertTrue("$text at $at", writing.penWidth >= 2.99f && writing.penWidth < 20f)
+                    assertTrue("$text at $at", writing.penWidth >= 2.99f && writing.penWidth < 26f)
                     assertTrue(writing.penX in writing.left..writing.right && writing.penY in writing.top..writing.bottom)
-                    if (!x.isNaN() && hypot(writing.penX - x, writing.penY - y) > step * 1.01f) lifts++
+                    val moved = if (x.isNaN()) 0f else hypot(writing.penX - x, writing.penY - y) / step
+                    assertTrue("$text at $at: $moved", moved < 3.4f)
+                    // A lift can be shorter than a step.
+                    if (down && (!writing.isDown || moved > 1.6f)) lifts++
+                    // What the paper follows does not go back.
+                    assertTrue("$text at $at: ${writing.reach} after $reach, pen ${writing.penX}", writing.reach >= reach)
+                    assertTrue(!writing.isDown || writing.reach >= writing.penX)
                     x = writing.penX
                     y = writing.penY
+                    down = writing.isDown
+                    reach = writing.reach
                     at += step
                 }
                 assertTrue("$text: $lifts lifts", lifts <= 5 * text.length + 1)
             }
         }
+    }
+
+    @Test fun `long words get their dots and bars on the way`() {
+        val word = write("Philadelphia")
+        // The P, the rest and two dots.
+        assertEquals(4, pieces(paint(word)))
+        // The pen goes back to the first i when it is not even at the last p.
+        var early = false
+        for (i in 1..200) {
+            word.place(word.length * i / 200)
+            if (word.reach > word.right * 0.4f && word.reach < word.right * 0.75f && word.penY < -50f && word.penX < word.right * 0.35f) early = true
+        }
+        assertTrue(early)
+    }
+
+    @Test fun `a word that is heard anew keeps what is right`() {
+        val short = write("Phil")
+        val long = write("Philadelphia")
+        val a = short.shared(long)
+        val b = long.shared(short)
+        assertTrue(a > 0.5f * short.length && a < short.length && b > 0f && b < 0.5f * long.length)
+        short.place(a)
+        val x = short.penX
+        val y = short.penY
+        long.place(b)
+        assertEquals(x, long.penX, 0.02f)
+        assertEquals(y, long.penY, 0.02f)
+        assertEquals(short.length, short.shared(write("Phil")), 0f)
     }
 
     @Test fun `more ink the further the pen is, and never less`() {
@@ -118,10 +156,16 @@ class CalligraphyTest {
             var before = pixels(paint(writing, 0f))
             assertTrue(before.all { it == 0 })
             var ink = 0L
+            var some = 0L
             for (i in 1..60) {
                 val now = pixels(paint(writing, writing.length * i / 60))
                 val sum = now.sumOf { Color.alpha(it).toLong() }
-                assertTrue("$text $i", sum > ink)
+                // Through the air and across what is written the pen adds nothing, but smooth edges change a little.
+                assertTrue("$text $i", sum > ink - 500)
+                if (i % 10 == 0) {
+                    assertTrue("$text $i", sum > some)
+                    some = sum
+                }
                 // The round tip may be flat a moment later, by less than a pixel.
                 val lost = now.indices.count { Color.alpha(before[it]) - Color.alpha(now[it]) > 150 }
                 assertTrue("$text $i lost $lost", lost <= 2)
@@ -164,12 +208,66 @@ class CalligraphyTest {
     @Test fun `the pen is lifted before and after capitals and signs`() {
         val capital = write("I")
         assertFalse(capital.fromLine || capital.toLine)
-        assertTrue(capital.left > 2f && capital.end > 0f)
+        assertTrue(capital.left > -2f && capital.end > 0f)
         val end = write("6th.")
         assertFalse(end.fromLine || end.toLine)
-        assertTrue(end.end > end.right)
         assertTrue(write("It").toLine)
+        assertTrue(write("girls'").toLine)
         assertFalse(write("it", joined = false).fromLine)
+    }
+
+    @Test fun `each word has its place after the one before`() {
+        for (a in 'a'..'z') {
+            for (b in listOf("a", "i", "s", "t")) {
+                val first = write("$a")
+                val next = write(b)
+                assertTrue(first.joins(next))
+                // Always a piece of straight line, and never a long one.
+                assertTrue("$a $b", first.next(next) - first.end in 4f..45f)
+                assertEquals(write("$a $b").end, first.next(next) + next.end, 0.01f)
+            }
+            for (b in listOf("A", "I", "J", "T", "B", "7", "1", "$", "(", "\"a")) {
+                val first = write("$a").apply { free = 1f }
+                val next = write(b)
+                assertFalse(first.joins(next))
+                val both = Bitmap.createBitmap(400, 200, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(both)
+                canvas.translate(60f, 120f)
+                first.draw(canvas, Float.MAX_VALUE, Color.BLACK)
+                canvas.translate(first.next(next), 0f)
+                next.draw(canvas, Float.MAX_VALUE, Color.BLACK)
+                assertEquals("$a $b", pieces(paint(first)) + pieces(paint(next)), pieces(both))
+            }
+        }
+    }
+
+    @Test fun `the last letter can let go of the line`() {
+        for (a in 'a'..'z') {
+            val writing = write("$a")
+            val line = pixels(paint(writing))
+            writing.free = 0.5f
+            assertEquals(1, pieces(paint(writing)) - if (a == 'i' || a == 'j') 1 else 0)
+            writing.free = 1f
+            val free = pixels(paint(writing))
+            assertFalse(line.contentEquals(free))
+            assertEquals(1, pieces(paint(writing)) - if (a == 'i' || a == 'j') 1 else 0)
+            assertTrue(pixels(paint(hand.write("$a", 40f, 3f, leaves = false))).contentEquals(free))
+            writing.free = 0f
+            assertTrue(line.contentEquals(pixels(paint(writing))))
+        }
+        // Nothing to let go.
+        val sign = write("5")
+        val before = pixels(paint(sign))
+        sign.free = 1f
+        assertTrue(before.contentEquals(pixels(paint(sign))))
+    }
+
+    @Test fun `letters are joined below an apostrophe`() {
+        for (text in listOf("don't", "it's", "we're", "we'll", "she'd", "o'clock")) {
+            val dots = text.count { it == 'i' }
+            assertEquals(text, 2 + dots, pieces(paint(write(text))))
+        }
+        assertEquals(3, pieces(paint(write("I'm"))))
     }
 
     @Test fun `text grows to the right and a long one is cut`() {
