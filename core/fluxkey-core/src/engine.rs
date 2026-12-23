@@ -1255,6 +1255,14 @@ impl FluxKeyEngine {
         self.brain.forget_word(word)
     }
 
+    /// Whether `word` has a capital only because it begins a sentence. False if it is unknown: it can be a name.
+    pub fn is_usually_lower_case(&self, word: &str) -> bool {
+        let key = alpha_key(word.strip_suffix("'s").unwrap_or(word));
+        let own = self.brain.learned_words.get(&key).map(|lw| lw.canonical.as_str());
+        own.or_else(|| self.lexicon.lookup_alpha(&key).map(|found| found.1))
+            .is_some_and(|usual| usual.starts_with(|c: char| c.is_lowercase()))
+    }
+
     pub fn set_snippet(&mut self, trigger: &str, expansion: &str) {
         self.brain.set_snippet(trigger, expansion);
     }

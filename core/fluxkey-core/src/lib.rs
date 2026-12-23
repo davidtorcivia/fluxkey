@@ -1683,6 +1683,20 @@ mod literal_tests {
     }
 
     #[test]
+    fn a_capital_says_nothing_about_ordinary_words() {
+        let mut e = shipped_engine();
+        for word in ["Hello", "The", "Yesterday's", "We're", "A"] {
+            assert!(e.is_usually_lower_case(word), "{word}");
+        }
+        for word in ["Monday", "Mike's", "London", "I'm", "TV", "Tadhg", ""] {
+            assert!(!e.is_usually_lower_case(word), "{word}");
+        }
+        e.learn_word_explicit("Rose");
+        e.learn_word_explicit("monday");
+        assert!(!e.is_usually_lower_case("Rose") && e.is_usually_lower_case("Monday"), "the user's own words come first");
+    }
+
+    #[test]
     fn typed_capitals_are_never_taken_away() {
         let mut e = shipped_engine();
         for word in ["MONDAY", "LONDON", "Will", "Mark", "Turkey", "NERF", "Nerf", "LoNdon", "McDonald"] {
