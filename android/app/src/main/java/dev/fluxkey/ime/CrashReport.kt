@@ -151,11 +151,12 @@ internal object CrashReport {
         val updated = CrashGuard.updated(app)
         append("\nHow earlier runs ended, newest first\n")
         for (exit in exits) {
-            append("${time(exit.timestamp)}  ${nameOf(exit.reason)}, status ${exit.status}, ${exit.pss / 1024} MB")
+            append("${time(exit.timestamp)}  ${nameOf(exit.reason)}, status ${exit.status}")
+            if (exit.pss > 0) append(", ${exit.pss / 1024} MB")
             append(if (exit.timestamp < updated) ", before the update\n" else "\n")
         }
         // Android 11 has no trace of these.
-        for (exit in exits.filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE }.take(3)) {
+        for (exit in exits.filter { it.reason == ApplicationExitInfo.REASON_CRASH_NATIVE }.distinctBy { it.pid }.take(3)) {
             append("\nNative trace, ${time(exit.timestamp)}\n")
             part { append(exit.traceInputStream?.use { nativeTrace(it.readBytes()) } ?: "none\n") }
         }
@@ -182,8 +183,8 @@ internal object CrashReport {
     // ---- The native trace ----
 
     /**
-     * The crashed thread, and those in our library, in the form that `ndk-stack` reads. [bytes] is a `Tombstone` of
-     * Android's `tombstone.proto`.
+     * The crashed thread, and those in our library. The README says how to find the functions. [bytes] is a `Tombstone`
+     * of Android's `tombstone.proto`.
      */
     fun nativeTrace(bytes: ByteArray): String = buildString {
         val dump = Message(bytes)

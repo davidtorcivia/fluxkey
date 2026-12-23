@@ -29,7 +29,6 @@ import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder
 import org.robolectric.util.ReflectionHelpers
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Duration
@@ -71,12 +70,15 @@ class CrashGuardTest {
         shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName).lastUpdateTime = time
     }
 
-    private fun ended(reason: Int, status: Int = 0, after: Long = 1000, trace: ByteArray? = null) {
+    private var pid = 100
+
+    private fun ended(reason: Int, status: Int = 0, after: Long = 1000, sameProcess: Boolean = false) {
         clock += after
-        val exit = ApplicationExitInfoBuilder.newBuilder().setReason(reason).setStatus(status).setTimestamp(clock)
-            .setProcessName(app.packageName).setDescription("typed text")
-        if (trace != null) exit.setTraceInputStream(ByteArrayInputStream(trace))
-        shadowOf(app.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(exit.build())
+        if (!sameProcess) pid++
+        shadowOf(app.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(
+            ApplicationExitInfoBuilder.newBuilder().setReason(reason).setStatus(status).setTimestamp(clock).setPid(pid)
+                .setProcessName(app.packageName).build(),
+        )
     }
 
     /** Forgets what only the memory of a process knows. */
@@ -143,7 +145,10 @@ class CrashGuardTest {
     }
 
     @Test fun `a crash the system only knows the signal of counts`() {
-        repeat(2) { ended(ApplicationExitInfo.REASON_SIGNALED, status = 11) }
+        ended(NATIVE)
+        ended(NATIVE, status = 11, sameProcess = true)
+        assertTrue("one crash, listed twice", CrashGuard.modelAllowed(app))
+        ended(ApplicationExitInfo.REASON_SIGNALED, status = 11)
         assertFalse(CrashGuard.modelAllowed(app))
     }
 

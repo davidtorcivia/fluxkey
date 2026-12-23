@@ -138,7 +138,8 @@ internal object CrashGuard {
     /** The crashes of this version, if two of them were close together. Those that had consequences no longer count. */
     private fun repeatedCrashes(app: Context): List<ApplicationExitInfo> {
         val since = maxOf(updated(app), store(app).getLong(SINCE, 0L))
-        val crashes = exits(app).filter { isCrash(it) && it.timestamp > since }.sortedBy { it.timestamp }
+        // For a while the system lists a native crash twice: once from when it heard of it, once from the end of the process.
+        val crashes = exits(app).filter { isCrash(it) && it.timestamp > since }.distinctBy { it.pid }.sortedBy { it.timestamp }
         val repeated = crashes.zipWithNext().any { (first, second) -> second.timestamp - first.timestamp <= WINDOW_MS }
         return if (repeated) crashes else emptyList()
     }
