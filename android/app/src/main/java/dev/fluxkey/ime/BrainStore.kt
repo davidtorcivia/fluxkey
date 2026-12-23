@@ -55,12 +55,14 @@ enum class BrainImport { IMPORTED, NOT_A_BRAIN, OTHER_VERSION, TOO_LARGE, SAVE_F
  * @param verify loads the bytes into a throwaway engine; true if they are a complete brain.
  * @param onImported called with an imported brain before the keyboard loads it.
  * @param forExport may change what is exported; gets null if there is no brain yet.
+ * @param onLost called when there were files but none could be loaded, so that an engine starts empty.
  */
 class BrainStore internal constructor(
     private val dir: File,
     private val verify: (ByteArray) -> Boolean,
     private val onImported: (ByteArray) -> Unit = {},
     private val forExport: (ByteArray?) -> ByteArray? = { it },
+    private val onLost: () -> Unit = {},
 ) {
     private val lock = Any()
     private val current = File(dir, FILE_NAME)
@@ -175,6 +177,7 @@ class BrainStore internal constructor(
 
     private fun loadInto(codec: BrainCodec): BrainLoad {
         var damaged = false
+        var lost = false
         // A crash between the two renames in `write` leaves no current file but a complete .tmp, which
         // is newer than the .bak.
         for (f in listOf(current, pending, previous)) {
@@ -190,9 +193,11 @@ class BrainStore internal constructor(
                 pending.delete()
             } else {
                 if (!setAside(f)) return BrainLoad.FAILED
+                lost = true
                 if (!isOtherFormat(bytes)) damaged = true
             }
         }
+        if (lost) onLost()
         return if (damaged) BrainLoad.DAMAGED else BrainLoad.NO_FILE
     }
 
@@ -263,8 +268,12 @@ class BrainStore internal constructor(
                 BrainStore(
                     app.filesDir,
                     verify = { bytes -> NativeEngine().use { it.loadBrain(bytes) } },
-                    onImported = snippets::restore,
+                    onImported = {
+                        snippets.restore(it)
+                        AutoBackup.onWordsBack(app)
+                    },
                     forExport = snippets::embed,
+                    onLost = { AutoBackup.onWordsLost(app) },
                 )
             }.also { instance = it }
         }

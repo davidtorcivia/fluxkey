@@ -287,6 +287,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        AutoBackup.onTyping()
         startField(info, sameVisit = true)
         haptics.enabled = prefs.hapticsEnabled
         autofill?.applyTheme()
@@ -470,6 +471,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // The last word has survived once the keyboard closes: learn it before saving.
         engine.flushPendingObs()
         runCatching { ioExecutor.execute { brain.save() } }
+        AutoBackup.onTypingEnded(this)
         model.onKeyboardHidden()
         super.onFinishInputView(finishingInput)
     }

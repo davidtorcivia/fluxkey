@@ -12,8 +12,8 @@ import java.util.concurrent.Executor
  */
 internal object FileWork {
     interface Listener {
-        /** Something about the model import changed. */
-        fun onImport()
+        /** Something about the model import or the automatic backup changed. */
+        fun onChange()
         fun say(text: String)
     }
 
@@ -38,6 +38,11 @@ internal object FileWork {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** On the main thread. */
+    fun changed() {
+        listener?.onChange()
+    }
+
     fun export(context: Context, uri: Uri, on: Executor) = report(on, context) { exportBackup(it, uri) }
     fun import(context: Context, uri: Uri, on: Executor) = report(on, context) { importBackup(it, uri) }
 
@@ -46,14 +51,14 @@ internal object FileWork {
         val app = context.applicationContext
         importing = true
         importStatus = "Checking the file"
-        listener?.onImport()
+        changed()
         on.execute {
             val result = attempt { readModel(app, uri) }
             main.post {
                 importing = false
                 importStatus = result
                 if (result.isEmpty()) ModelDownloader.clearError()
-                listener?.onImport()
+                changed()
             }
         }
     }

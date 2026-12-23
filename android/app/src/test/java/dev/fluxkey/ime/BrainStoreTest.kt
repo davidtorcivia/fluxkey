@@ -114,6 +114,23 @@ class BrainStoreTest {
         assertEquals("bad2", words(File(dir, "brain.flb.corrupt.1")))
     }
 
+    @Test fun `it is told when an engine starts empty although there were files`() {
+        var lost = 0
+        fun load() = BrainStore(dir, ::isComplete, onLost = { lost++ }).openSession(FakeEngine()).load()
+        load()
+        assertEquals("nothing was ever saved", 0, lost)
+        current.writeBytes("bad".toByteArray())
+        previous.writeBytes(brain("one"))
+        load()
+        assertEquals("the previous version was good", 0, lost)
+        previous.writeBytes("bad".toByteArray())
+        load()
+        assertEquals(1, lost)
+        current.writeBytes("FLB6 one,two".toByteArray())
+        load()
+        assertEquals("another version cannot read them either", 2, lost)
+    }
+
     @Test fun `files from before an update are not damaged`() {
         current.writeBytes("FLB6 one,two".toByteArray())
         previous.writeBytes("FLB6 one".toByteArray())

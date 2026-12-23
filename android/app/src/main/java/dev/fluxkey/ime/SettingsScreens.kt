@@ -115,6 +115,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private val tryOut: EditText = kit.field("Type here to try it", lines = 3)
     private val tryOutSlot = slot(14, tryOut)
     private val model = kit.largeRow("Language model") { open(Route.MODEL) }
+    private val backup = kit.largeRow("Backup") { open(Route.BACKUP) }
 
     init {
         addPicture()
@@ -128,13 +129,14 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             kit.largeRow("Shortcuts") { open(Route.SHORTCUTS) },
             kit.largeRow("Your words") { open(Route.WORDS) },
             model,
-            kit.largeRow("Backup") { open(Route.BACKUP) },
+            backup,
         )) add(row)
         add(tryOutSlot)
 
         kit.synced {
             // Only what is going on right now: the settings themselves show the rest.
             model.value(downloadProgress())
+            backup.value(if (AutoBackup.status(host).problem != null) "Not saved" else "")
             setup = host.setupState()
             turnOn.visibility = visible(setup == SetupState.OFF)
             switchTo.visibility = visible(setup == SetupState.NOT_CURRENT)
