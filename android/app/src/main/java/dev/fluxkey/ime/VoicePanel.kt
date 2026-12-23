@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
@@ -152,9 +153,20 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
             return false
         }
 
+    /** Has the hand ready before it is needed. If that [isSoon], it also gets some practice: code that never ran is slow. */
+    fun prepare(isSoon: Boolean = false) {
+        if (isBroken || (if (isSoon) isPractised else loaded != null)) return
+        if (isSoon) isPractised = true
+        Thread({
+            if (!isSoon) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            val hand = hand(kb)
+            if (isSoon && hand != null) runCatching { for (word in PRACTICE.split(' ')) hand.write(word, 40f, 2f) }
+        }, "calligraphy").apply { isDaemon = true }.start()
+    }
+
     fun open() {
         if (!isLeaving) drawnAt = AnimationUtils.currentAnimationTimeMillis()
-        load(kb)
+        prepare(isSoon = true)
         moves = ValueAnimator.areAnimatorsEnabled()
         isOpen = true
         isPlain = false
@@ -724,12 +736,15 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         private val DROP = PathInterpolator(0.15f, 0.4f, 0.25f, 1f)
         private val SINK = PathInterpolator(0.5f, 0f, 0.9f, 0.7f)
 
-        private var loaded: Calligraphy? = null
+        @Volatile private var loaded: Calligraphy? = null
 
         /** Its file cannot be read. That does not get better. */
-        private var isBroken = false
+        @Volatile private var isBroken = false
 
-        /** Takes a moment. The first word is a while away when the panel opens, so nobody waits for it. Null if there is none. */
+        @Volatile private var isPractised = false
+        private const val PRACTICE = "The quick brown fox jumps over the lazy dog. I'm so sorry, can we meet at 7:30 instead?"
+
+        /** Null if there is none. */
         @Synchronized
         private fun hand(kb: KeyboardCanvasView): Calligraphy? {
             if (loaded == null && !isBroken) {
@@ -738,10 +753,6 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
                 isBroken = loaded == null
             }
             return loaded
-        }
-
-        private fun load(kb: KeyboardCanvasView) {
-            if (loaded == null && !isBroken) Thread({ hand(kb) }, "calligraphy").apply { isDaemon = true }.start()
         }
     }
 }

@@ -79,6 +79,7 @@ class KeyboardCanvasView(
         set(value) {
             if (field == value) return
             field = value
+            if (value) voicePanel.prepare()
             renderer.invalidateCache()
             invalidate()
             accessibility.onContentChanged()

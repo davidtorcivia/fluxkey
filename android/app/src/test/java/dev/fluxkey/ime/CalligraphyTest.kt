@@ -317,6 +317,19 @@ class CalligraphyTest {
         assertTrue(gap("do", "I", 150) > 0.6f)
     }
 
+    @Test fun `two threads can write with one hand at first use`() {
+        val words = "The quick brown fox jumps over the lazy dog".split(' ')
+        val expected = words.map { write(it).length }
+        repeat(20) {
+            val fresh = Calligraphy(File(System.getProperty("fluxkey.assets")!!, "calligraphy/hand.bin").readBytes())
+            val written = List(2) { Array(words.size) { 0f } }
+            written.map { mine ->
+                Thread { for ((i, word) in words.withIndex()) mine[i] = fresh.write(word, 40f, 3f).length }.apply { start() }
+            }.forEach { it.join() }
+            for (mine in written) for (i in words.indices) assertEquals(words[i], expected[i], mine[i], 0.01f)
+        }
+    }
+
     @Test fun `the marks at the end are written last`() {
         fun ink(writing: Calligraphy.Writing, distance: Float = Float.MAX_VALUE) = pixels(paint(writing, distance)).count { it != 0 }
         for ((word, marks) in listOf("test" to ".", "it" to "?\"", "meeting" to ",")) {

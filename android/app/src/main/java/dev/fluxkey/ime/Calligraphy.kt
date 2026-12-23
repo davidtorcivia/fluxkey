@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import java.nio.ByteBuffer
 import java.text.Normalizer
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.asin
 import kotlin.math.atan2
@@ -21,18 +22,17 @@ import kotlin.math.sqrt
  * between the words.
  *
  * The strokes are made from typefaces by training/make_calligraphy.py and are under the SIL Open Font License, see
- * assets/calligraphy/OFL.txt. Making a [Writing] takes a moment and memory; drawing one allocates nothing.
+ * assets/calligraphy/OFL.txt. Making a [Writing] takes a moment and memory; drawing one allocates nothing. What a character
+ * looks like is worked out when it is first needed, on any thread.
  */
 class Calligraphy(data: ByteArray) {
-    private class Stroke(val flags: Int, points: FloatArray) {
+    private class Stroke(val flags: Int, private val points: FloatArray) {
         /** The places on the way of the pen, three numbers each, from a clamped, uniform, cubic B-spline. */
-        val places: FloatArray
-
-        init {
+        val places by lazy(LazyThreadSafetyMode.PUBLICATION) {
             val count = points.size / 3
             val degree = min(3, count - 1)
             val spans = count - degree
-            places = FloatArray(3 * (spans * STEPS + 1))
+            val places = FloatArray(3 * (spans * STEPS + 1))
             val p = FloatArray(12)
             val knots = FloatArray(count + degree + 1) { (it - degree).coerceIn(0, spans).toFloat() }
             for (i in 0..spans * STEPS) {
@@ -46,14 +46,24 @@ class Calligraphy(data: ByteArray) {
                 }
                 p.copyInto(places, 3 * i, 3 * degree, 3 * degree + 3)
             }
+            places
         }
 
         inline fun trace(put: (x: Float, y: Float, half: Float) -> Unit) {
+            val places = places
             for (i in places.indices step 3) put(places[i], places[i + 1], places[i + 2])
         }
     }
 
     private class Glyph(val index: Int, val advance: Int, val middle: Int, val joins: Boolean, val strokes: List<Stroke>) {
+        private val reach by lazy(LazyThreadSafetyMode.PUBLICATION) { Reach(strokes) }
+        val left get() = reach.left
+        val right get() = reach.right
+        val bodyLeft get() = reach.bodyLeft
+        val bodyRight get() = reach.bodyRight
+    }
+
+    private class Reach(strokes: List<Stroke>) {
         /** How far the ink reaches to both sides in each of the [BANDS], if there is any. */
         val left = FloatArray(BANDS) { Float.POSITIVE_INFINITY }
         val right = FloatArray(BANDS) { Float.NEGATIVE_INFINITY }
@@ -105,9 +115,7 @@ class Calligraphy(data: ByteArray) {
 
     private val glyphs = HashMap<Char, Glyph>()
     private val kerning: ByteArray
-
-    /** How far after its beginning each letter arrives at the line. */
-    private val exits: Map<Glyph, Float>
+    private val exits = ConcurrentHashMap<Glyph, Float>()
 
     init {
         val bytes = ByteBuffer.wrap(data)
@@ -137,8 +145,6 @@ class Calligraphy(data: ByteArray) {
                 kerning[first * count + second] = bytes.get()
             }
         }
-        val ink = Ink(1f, 1f, 1f)
-        exits = glyphs.values.filter { it.joins }.associateWith { ink.exit(it, 0f) }
     }
 
     /** Whether each character has strokes, possibly those of what it is made of. [write] leaves out the others. */
@@ -227,6 +233,9 @@ class Calligraphy(data: ByteArray) {
         return space
     }
 
+    /** How far after its beginning a letter arrives at the line. */
+    private fun exit(glyph: Glyph): Float = exits.getOrPut(glyph) { Ink(1f, 1f, 1f).exit(glyph, 0f) }
+
     /** Finds the places of the characters of a word, and what it is like at both sides. */
     private fun lay(word: String, enters: Boolean): Laid {
         val list = word.map { glyphs.getValue(it) }
@@ -282,7 +291,7 @@ class Calligraphy(data: ByteArray) {
         val top = at[last] + list[last].bodyRight + STEM * X_HEIGHT / 2
         if (high.isInfinite()) high = top else if (word[last] in QUOTES) high = max(high, top - 0.4f * X_HEIGHT)
         val toLine = list[last].joins && word[last] !in LOOPED
-        val end = if (toLine) at[last] + exits.getValue(list[last]) else right.max()
+        val end = if (toLine) at[last] + exit(list[last]) else right.max()
         return Laid(
             word, list, at,
             Side(line, 0f, at[0] + list[0].bodyLeft, if (line) 0f else low, left, kind(word[0]), (FRONT[word[0]] ?: 0f) * X_HEIGHT),
