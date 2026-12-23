@@ -459,6 +459,18 @@ class SettingsActivity : Activity() {
         REQ_EXPORT_BACKUP,
     )
 
+    internal fun pickReport() = pick(
+        Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "fluxkey-crash.txt")
+        },
+        REQ_CRASH_REPORT,
+    )
+
+    /** Tells [then] whether there is a crash to report. */
+    internal fun lookForCrash(then: (Boolean) -> Unit) = background({ CrashReport.isDue(applicationContext) }, then)
+
     private fun openDocument(request: Int) = pick(
         Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -488,6 +500,7 @@ class SettingsActivity : Activity() {
             REQ_EXPORT_BACKUP -> FileWork.export(this, uri, io)
             REQ_IMPORT_BACKUP -> FileWork.import(this, uri, io)
             REQ_IMPORT_MODEL -> FileWork.importModel(this, uri, io)
+            REQ_CRASH_REPORT -> FileWork.saveReport(this, uri, io)
         }
     }
 
@@ -527,6 +540,7 @@ class SettingsActivity : Activity() {
         private const val REQ_EXPORT_BACKUP = 101
         private const val REQ_IMPORT_BACKUP = 102
         private const val REQ_IMPORT_MODEL = 103
+        private const val REQ_CRASH_REPORT = 104
         private const val STATE_ROUTES = "routes"
         private const val STATE_ARGS = "args"
         private const val STATE_PAGE = "page"

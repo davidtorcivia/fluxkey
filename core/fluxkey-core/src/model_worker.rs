@@ -520,7 +520,7 @@ pub type Source = Box<dyn Fn() -> Option<Job> + Send>;
 
 /// The thread. Started with the first model, it lives until `quit`.
 fn run(shared: &Shared, source: &Source) {
-    let boost = boost::Boost::new();
+    boost::schedule();
     let mut runner = Runner::default();
     let mut pace = Pace::default();
     let mut seen = 0;
@@ -559,7 +559,6 @@ fn run(shared: &Shared, source: &Source) {
                 if let Some(took) = took {
                     if done.is_ok() {
                         pace.finished(took);
-                        boost.worked(took);
                     } else {
                         pace.stopped(took);
                     }

@@ -841,6 +841,8 @@ mod tests {
 
     #[test]
     fn matmul_is_the_same_everywhere() {
+        // CI reads this line, so nobody takes a machine without I8MM for proof that it works.
+        println!("kernels tested: {:?}", Isa::available());
         let mut rng = Rng(1);
         for extreme in [false, true] {
             for (rows, blocks) in [(1, 1), (3, 2), (4, 1), (7, 3), (12, 16), (5, 32)] {

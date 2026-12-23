@@ -98,6 +98,43 @@ jobs:
             } | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
+  # The phone runs none of the kernels that the job above tests.
+  rust-arm:
+    name: Rust core on ARM
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: core
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          echo "RUST_VERSION=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            core/target
+          key: rust-arm-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('core/Cargo.lock') }}
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+      - name: Kernels
+        run: |
+          kernels="$(cargo test --locked -p fluxkey-core --lib matmul_is_the_same -- --nocapture | grep -o 'kernels tested: .*')"
+          echo "$kernels" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q I8mm <<< "$kernels" || echo "::warning::This machine has no I8MM, so the kernel that recent phones use was not tested."
+
   android:
     name: Android app
     runs-on: ubuntu-24.04

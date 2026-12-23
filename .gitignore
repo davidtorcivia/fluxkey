@@ -16,6 +16,9 @@ android/app/src/main/jniLibs/
 # Rust build outputs
 core/target/
 
+# What crash reports are read with, one directory per version
+symbols/
+
 # Downloaded corpora & large models
 training/data/
 *.gguf

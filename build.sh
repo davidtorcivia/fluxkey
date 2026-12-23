@@ -140,14 +140,26 @@ echo "NDK: $ANDROID_NDK_HOME"
 echo "[1/2] Cross-compiling Rust core (${ABIS[*]})..."
 NDK_TARGET_ARGS=()
 for abi in "${ABIS[@]}"; do NDK_TARGET_ARGS+=(-t "$abi"); done
+# With symbols first: they go into symbols/, and the APK gets the library without them.
+export CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
 cargo ndk "${NDK_TARGET_ARGS[@]}" -o "$ANDROID_DIR/app/src/main/jniLibs" build --release -p fluxkey-ffi
+VERSION="$(sed -n 's/^ *versionName *= *"\([^"]*\)".*/\1/p' "$ANDROID_DIR/app/build.gradle.kts")"
+SYMBOLS="$ROOT_DIR/symbols/$VERSION"
+for abi in "${ABIS[@]}"; do
+  lib="$ANDROID_DIR/app/src/main/jniLibs/$abi/libfluxkey.so"
+  mkdir -p "$SYMBOLS/$abi"
+  cp "$lib" "$SYMBOLS/$abi/"
+  "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-all "$lib"
+done
 
 echo "[2/2] Assembling Android APKs..."
 (cd "$ANDROID_DIR" && ./gradlew assembleDebug assembleRelease)
 
 DEBUG_APK="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 RELEASE_APK="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+cp "$ANDROID_DIR/app/build/outputs/mapping/release/mapping.txt" "$SYMBOLS/"
 ls -lh "$DEBUG_APK" "$RELEASE_APK"
+echo "Keep $SYMBOLS with this release: a crash report cannot be read without it."
 
 if [[ $INSTALL -eq 1 ]]; then
   echo "Installing release APK via adb..."

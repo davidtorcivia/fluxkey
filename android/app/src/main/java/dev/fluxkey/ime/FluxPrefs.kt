@@ -341,9 +341,12 @@ object ColorPopPalettes {
     }
 }
 
-class FluxPrefs(context: Context) {
-    private val sp: SharedPreferences =
-        context.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE)
+class FluxPrefs(context: Context, private val forKeyboard: Boolean = false) {
+    private val own = context.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE)
+    private val basic by lazy { context.getSharedPreferences(CrashGuard.BASIC_PREFS, Context.MODE_PRIVATE) }
+
+    /** While the user's settings may be what crashes the keyboard, it gets the defaults. */
+    private val sp: SharedPreferences get() = if (forKeyboard && CrashGuard.basic) basic else own
 
     var keyboardHeightDp: Int
         get() = sp.getInt("height_dp", 220).coerceIn(160, 280)

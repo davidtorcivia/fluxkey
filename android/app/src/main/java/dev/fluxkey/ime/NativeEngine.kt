@@ -44,6 +44,9 @@ data class EngineStats(
     val posture: Int,
     /** How long one look of the model at the likely words usually takes on this phone, 0 if unknown. */
     val modelCallMs: Float,
+    /** How often something in the engine failed and was caught in this process, and where in its source the last time. */
+    val panics: Int = 0,
+    val panicAt: String = "",
 )
 
 data class LearnedEntry(val word: String, val count: Int, val pinned: Boolean)
@@ -402,6 +405,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
                 neuralLoaded = o.optBoolean("neuralLoaded", false),
                 posture = o.optInt("posture", 0),
                 modelCallMs = o.optDouble("modelCallMs", 0.0).toFloat(),
+                panics = o.optInt("panics", 0),
+                panicAt = o.optString("panicAt"),
             )
         }.getOrDefault(EngineStats(0, 0, 0, false, 0, 0f))
     }
