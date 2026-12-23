@@ -70,7 +70,13 @@ class SettingsActivity : Activity() {
 
     private val fileListener = object : FileWork.Listener {
         override fun onImport() = refresh()
-        override fun say(text: String) = showMessage(text)
+        override fun say(text: String) {
+            // An imported backup may have brought other settings.
+            applyTheme(animate = false)
+            preview.refresh()
+            refresh()
+            showMessage(text)
+        }
     }
     private val downloadListener: (ModelDownloader.State) -> Unit = { runOnUiThread { refresh() } }
     private val keyboardObserver = object : ContentObserver(main) {
@@ -453,8 +459,8 @@ class SettingsActivity : Activity() {
     internal fun pickExport() = pick(
         Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, "fluxkey-backup.flb")
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, "fluxkey-backup.zip")
         },
         REQ_EXPORT_BACKUP,
     )

@@ -341,9 +341,44 @@ object ColorPopPalettes {
     }
 }
 
+/**
+ * The settings that go into a backup, each with a value of its type. Not among them: what belongs to this phone, such
+ * as the model file, which fields the user typed in, and the shortcuts, which the brain in the backup holds.
+ */
+private val BACKED_UP: Map<String, Any> = mapOf(
+    "theme_id" to 0, "color_pop_id" to 0, "key_anim" to true,
+    "height_dp" to 0, "bottom_lift_dp" to 0, "minimal_3row" to true, "one_handed_mode" to 0,
+    "ghost_hud" to true, "next_word_ghost" to true, "clipboard_ghost" to true,
+    "quick_flick_nums" to true, "double_space_period" to true, "correct_everywhere" to true,
+    "haptics" to true, "swipe_dp" to 0, "debug_xray" to true,
+    "recent_emojis" to "",
+)
+
 class FluxPrefs(context: Context) {
     private val sp: SharedPreferences =
         context.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE)
+
+    /** What was never changed is null, so that restoring it brings the default back. */
+    internal fun exportSettings() = JSONObject().apply {
+        val all = sp.all
+        for (key in BACKED_UP.keys) put(key, all[key] ?: JSONObject.NULL)
+    }
+
+    /** Leaves alone what [from] does not mention or holds in another type, which would crash every later read. */
+    internal fun importSettings(from: JSONObject) {
+        val edit = sp.edit()
+        for ((key, sample) in BACKED_UP) {
+            val value = from.opt(key) ?: continue
+            when {
+                value == JSONObject.NULL -> edit.remove(key)
+                value.javaClass != sample.javaClass -> {}
+                value is Int -> edit.putInt(key, value)
+                value is Boolean -> edit.putBoolean(key, value)
+                value is String -> edit.putString(key, value)
+            }
+        }
+        edit.apply()
+    }
 
     var keyboardHeightDp: Int
         get() = sp.getInt("height_dp", 220).coerceIn(160, 280)
@@ -389,8 +424,8 @@ class FluxPrefs(context: Context) {
 
     /**
      * Fields with that flag where the user typed sentences ([FieldFacts.storageKey]), newest first. A `!` in front
-     * marks one where the user took the corrections back. Never leaves the device: the exported backup holds only
-     * the brain and the snippets.
+     * marks one where the user took the corrections back. Never leaves the device: it is not in
+     * [BACKED_UP].
      */
     val proseFields: List<String>
         get() = sp.getString("prose_fields", null)?.split('\n').orEmpty()

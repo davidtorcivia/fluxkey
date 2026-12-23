@@ -116,9 +116,9 @@ internal class BackupPage(host: SettingsActivity) : Page(host, "Backup") {
     init {
         addPicture()
         add(kit.title(title))
-        add(kit.note("Words, shortcuts and touch calibration."))
+        add(kit.note("Words, shortcuts, settings and touch calibration."))
         add(kit.largeRow("Export") { host.pickExport() })
-        add(kit.largeRow("Import", "Replaces your words, adds the shortcuts") { host.pickImport() }.apply { stacked = true })
+        add(kit.largeRow("Import", "Replaces words and settings, adds shortcuts") { host.pickImport() }.apply { stacked = true })
         if (BrainStore.get(host).hasDamagedFiles()) {
             add(kit.note("A saved file was damaged earlier and could not be read. Importing a backup brings its words back."))
         }

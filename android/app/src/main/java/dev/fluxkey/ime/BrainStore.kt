@@ -158,6 +158,9 @@ class BrainStore internal constructor(
         if (newest == null && files.isNotEmpty()) null else forExport(newest)
     }
 
+    /** True before anything was saved. */
+    fun isEmpty(): Boolean = listOf(current, previous, pending).none { it.exists() }
+
     /** Size of the current file in bytes, 0 if there is none. */
     fun sizeBytes(): Long = current.length()
 
@@ -266,7 +269,8 @@ class BrainStore internal constructor(
             }.also { instance = it }
         }
 
-        private fun readAtMost(input: InputStream, max: Int): ByteArray? {
+        /** Null if there is more. */
+        internal fun readAtMost(input: InputStream, max: Int): ByteArray? {
             val out = java.io.ByteArrayOutputStream()
             val buf = ByteArray(64 * 1024)
             while (true) {
