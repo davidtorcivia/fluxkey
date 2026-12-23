@@ -96,5 +96,8 @@ TinyASR and its models are under the GPL, version 3 or later, and were trained p
 ## Word lists
 The dictionary is merged from [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (subtitles) and Robyn Speer's [wordfreq](https://github.com/rspeer/wordfreq) and may be shared under CC BY-SA 4.0. All sources and licences are in [`word-lists.txt`](android/app/src/main/assets/word-lists.txt), which is also in the APK. To give a word a capital or to keep it out, edit [`training/words`](training/words) and run `training/setup_models.sh`.
 
+## Calligraphy
+The strokes of the hand that writes dictated words are derived from [Pinyon Script](https://github.com/SorkinType/Pinyon) and Petit Formal Script (Pablo Impallari, Brenda Gallo, Rodrigo Fuenzalida) by [`training/make_calligraphy.py`](training/make_calligraphy.py) and are under the SIL Open Font License, version 1.1. The full text is in [`OFL.txt`](android/app/src/main/assets/calligraphy/OFL.txt), which is also in the APK.
+
 ## License
-FluxKey is free software under the [GNU General Public License, version 3](LICENSE). The word lists above and the optional downloads have licences of their own.
+FluxKey is free software under the [GNU General Public License, version 3](LICENSE). The word lists and the calligraphy above and the optional downloads have licences of their own.
