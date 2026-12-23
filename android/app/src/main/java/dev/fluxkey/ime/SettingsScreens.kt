@@ -115,12 +115,15 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private val tryOut: EditText = kit.field("Type here to try it", lines = 3)
     private val tryOutSlot = slot(14, tryOut)
     private val model = kit.largeRow("Language model") { open(Route.MODEL) }
+    private val ownSettings = kit.largeRow("Use my settings again", "Off after a crash") { tryAgain() }.apply { stacked = true }
+    private val crashReport = kit.largeRow("Save crash report") { host.pickReport() }.apply { visibility = View.GONE }
 
     init {
         addPicture()
         add(firstSteps)
         add(kit.gap(12))
         for (row in listOf(
+            ownSettings,
             kit.largeRow("Theme") { open(Route.THEME) },
             kit.largeRow("Size and layout") { open(Route.SIZE) },
             kit.largeRow("Typing") { open(Route.TYPING) },
@@ -129,12 +132,15 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             kit.largeRow("Your words") { open(Route.WORDS) },
             model,
             kit.largeRow("Backup") { open(Route.BACKUP) },
+            crashReport,
         )) add(row)
         add(tryOutSlot)
 
         kit.synced {
             // Only what is going on right now: the settings themselves show the rest.
-            model.value(downloadProgress())
+            val off = CrashGuard.level(host)
+            model.value(downloadProgress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
+            ownSettings.visibility = visible(off == CrashGuard.BASIC)
             setup = host.setupState()
             turnOn.visibility = visible(setup == SetupState.OFF)
             switchTo.visibility = visible(setup == SetupState.NOT_CURRENT)
@@ -147,6 +153,17 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private fun slot(top: Int, vararg views: View) = FrameLayout(host).apply {
         setPadding(kit.dp(Kit.INSET), kit.dp(top), kit.dp(Kit.INSET), 0)
         for (v in views) addView(v, FrameLayout.LayoutParams(Kit.MATCH, Kit.WRAP))
+    }
+
+    /** Also after coming back from saving it. */
+    override fun onShown() {
+        super.onShown()
+        host.lookForCrash { crashReport.visibility = visible(it) }
+    }
+
+    private fun tryAgain() {
+        CrashGuard.tryAgain(host)
+        refresh()
     }
 
     override fun save(out: Bundle) = out.putString("try", tryOut.text.toString())

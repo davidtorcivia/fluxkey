@@ -34,6 +34,10 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     }
     private val outcome = kit.note(color = { if (FileWork.importing) it.secondary else it.warning })
         .apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val tryAgain = kit.row("Try again") {
+        CrashGuard.tryAgain(host)
+        refresh()
+    }
     private val speed = kit.row("Speed")
     private val again = kit.row("Download again") { ModelDownloader.start(host) }
     private val import = kit.row("Import a .gguf file") { host.pickModel() }
@@ -45,7 +49,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     init {
         addPicture()
         add(kit.title(title))
-        for (v in listOf(about, button, outcome, speed, again, import, remove)) add(v)
+        for (v in listOf(about, button, outcome, tryAgain, speed, again, import, remove)) add(v)
         // Fine print: at the foot, and no louder than that.
         add(kit.note("The download is an unofficial fine-tune of FUTO's English keyboard model, for non-commercial use.").apply {
             setPadding(paddingLeft, kit.dp(28), paddingRight, 0)
@@ -61,12 +65,16 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             val state = ModelDownloader.state
             val file = host.modelFile()
             val busy = state.active || FileWork.importing
+            val off = CrashGuard.level(host) != CrashGuard.NORMAL
             about.text = when {
+                off -> "Turned off because FluxKey crashed."
                 file == null -> "Improves corrections and suggests the next word. Runs on this phone."
                 host.prefs.modelBroken -> "The installed file does not work. Download it again."
                 else -> "Improves corrections and suggests the next word. Installed, %.0f MB.".format(file.length() / (1024.0 * 1024.0))
             }
-            button.visibility = visible(state.active || file == null)
+            // Any other file would be refused too, so there is one thing to do first.
+            tryAgain.visibility = visible(off)
+            button.visibility = visible(state.active || file == null && !off)
             download.visibility = visible(!state.active)
             download.isEnabled = !busy
             downloading.visibility = visible(state.active)
@@ -79,9 +87,10 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             progress.progress = state.percent.coerceAtLeast(0)
             val callMs = host.prefs.modelCallMs
             speed.value(if (callMs > TOO_SLOW_MS) "Too slow on this phone" else "${callMs.roundToInt().coerceAtLeast(1)} ms per check")
-            speed.visibility = visible(file != null && callMs > 0f)
-            for (row in listOf(again, remove)) row.visibility = visible(!busy && file != null)
-            import.visibility = visible(!busy)
+            speed.visibility = visible(file != null && callMs > 0f && !off)
+            again.visibility = visible(!busy && file != null && !off)
+            remove.visibility = visible(!busy && file != null)
+            import.visibility = visible(!busy && !off)
             val text = FileWork.importStatus.ifEmpty { state.error }
             outcome.text = text
             outcome.setTextColor(if (FileWork.importing) kit.palette.secondary else kit.palette.warning)

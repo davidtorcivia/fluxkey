@@ -41,6 +41,12 @@ internal object FileWork {
     fun export(context: Context, uri: Uri, on: Executor) = report(on, context) { exportBackup(it, uri) }
     fun import(context: Context, uri: Uri, on: Executor) = report(on, context) { importBackup(it, uri) }
 
+    fun saveReport(context: Context, uri: Uri, on: Executor) = report(on, context) {
+        if (!write(it, uri, CrashReport.text(it).toByteArray())) return@report "The file could not be written."
+        CrashReport.saved(it)
+        "Crash report saved"
+    }
+
     fun importModel(context: Context, uri: Uri, on: Executor) {
         if (ModelDownloader.state.active || importing) return
         val app = context.applicationContext
@@ -71,12 +77,16 @@ internal object FileWork {
 
     private fun exportBackup(app: Context, uri: Uri): String {
         val bytes = BrainStore.get(app).export() ?: return "There is nothing to export yet."
+        return if (write(app, uri, bytes)) "Backup saved" else "The file could not be written."
+    }
+
+    private fun write(app: Context, uri: Uri, bytes: ByteArray): Boolean {
         // "wt" because plain "w" may leave the tail of a longer file that is being replaced.
         val out = runCatching { app.contentResolver.openOutputStream(uri, "wt") }.getOrNull()
             ?: app.contentResolver.openOutputStream(uri)
-            ?: return "The file could not be written."
+            ?: return false
         out.use { it.write(bytes) }
-        return "Backup saved"
+        return true
     }
 
     private fun importBackup(app: Context, uri: Uri): String {

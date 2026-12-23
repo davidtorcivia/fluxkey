@@ -35,8 +35,10 @@ internal object ModelFile {
      * tried, so the keyboard finds it ready. [from] is gone afterwards.
      */
     fun install(app: Context, from: File): Boolean = try {
+        // A model that crashes takes the settings with it.
+        if (!CrashGuard.modelAllowed(app)) throw IOException("the language model is off after a crash")
         // Tried before it replaces a model that works.
-        NativeEngine().use { load(it, from) } && synchronized(this) {
+        CrashGuard.tryingModel(app) { NativeEngine().use { load(it, from) } } && synchronized(this) {
             val dest = File(app.filesDir, NAME)
             if (!from.renameTo(dest)) throw IOException("could not move the file into place")
             FluxPrefs(app).ggufModelPath = dest.path
@@ -59,7 +61,7 @@ internal object ModelFile {
         cleanUpOnce(app)
         // Read first: if the setting changes meanwhile, the result is out of date and not wrong.
         val gen = prefs.ggufImportGen
-        val file = installed(prefs)
+        val file = installed(prefs)?.takeIf { CrashGuard.modelAllowed(app) }
         val loaded = file != null && load(engine, file)
         if (!loaded) engine.unloadGguf()
         // A closed engine says nothing about the file.
@@ -86,7 +88,13 @@ internal object ModelFile {
  * The model in the keyboard's engine: there from the first time the keyboard is shown until the system runs short of
  * memory. Called on the main thread, and nothing here makes it wait.
  */
-internal class LanguageModel(private val app: Context, private val prefs: FluxPrefs, private val engine: NativeEngine) {
+internal class LanguageModel(
+    private val app: Context,
+    private val prefs: FluxPrefs,
+    private val engine: NativeEngine,
+    /** On the main thread, each time a model was wanted and [CrashGuard] was asked about it. */
+    private val onChecked: () -> Unit = {},
+) {
     // Not the thread that saves: loading takes long, and so does waiting for a prediction.
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -115,12 +123,15 @@ internal class LanguageModel(private val app: Context, private val prefs: FluxPr
             loaded = NOT_LOADED
         } else if (loaded != prefs.ggufImportGen) {
             loaded = ModelFile.loadInto(engine, app, prefs)
+            main.post(onChecked)
         }
     }
 
     /** Remembers for the settings how fast the model is here. */
     fun onKeyboardHidden() = execute {
-        val ms = engine.stats().modelCallMs
+        val stats = engine.stats()
+        CrashReport.notePanics(app, stats)
+        val ms = stats.modelCallMs
         if (ms > 0f && ms != prefs.modelCallMs && loaded == prefs.ggufImportGen) prefs.modelCallMs = ms
     }
 

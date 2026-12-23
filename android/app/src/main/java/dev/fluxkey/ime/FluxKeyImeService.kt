@@ -43,6 +43,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private lateinit var brain: BrainStore.Session
     private lateinit var model: LanguageModel
     private var nextWordWanted: Boolean? = null
+    private var isOpen = false
 
     private var internalEditDepth = 0
     private var lastInternalEditMs = 0L
@@ -119,11 +120,12 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onCreate() {
         super.onCreate()
-        prefs = FluxPrefs(this)
+        CrashGuard.onKeyboardCreated(applicationContext)
+        prefs = FluxPrefs(this, forKeyboard = true)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
         clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) autofill = InlineAutofill(this, prefs, ::onAutofillPicked)
-        model = LanguageModel(applicationContext, prefs, engine)
+        model = LanguageModel(applicationContext, prefs, engine, onChecked = ::sayWhatIsOff)
         brainStore = BrainStore.get(this)
         brain = brainStore.openSession(engine)
         brainStore.attachLive(brain) { loadBrainAsync() }
@@ -142,6 +144,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // This still ends the input, which calls the engine. Once closing has begun, such a call would wait for a load.
         super.onDestroy()
         model.close()
+        CrashGuard.onKeyboardDestroyed(applicationContext)
     }
 
     /**
@@ -287,6 +290,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        CrashGuard.onKeyboardShown(applicationContext)
         startField(info, sameVisit = true)
         haptics.enabled = prefs.hapticsEnabled
         autofill?.applyTheme()
@@ -342,6 +346,16 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 )
             }
         }
+        isOpen = true
+        sayWhatIsOff()
+    }
+
+    /** Once per crash. The guard may stop the model only after the keyboard has opened. */
+    private fun sayWhatIsOff() {
+        if (!isOpen) return
+        val notice = CrashGuard.notice(applicationContext) ?: return
+        currentHudAction = HudAction.None
+        keyboardView?.showGhostHud(notice, "", null, 6000L)
     }
 
     override fun onUpdateSelection(
@@ -459,6 +473,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        isOpen = false
         if (activeRawWord.isNotEmpty()) {
             withInternalEdit { currentInputConnection?.finishComposingText() }
             activeRawWord.clear()
@@ -1564,7 +1579,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     /** Runs on [ioExecutor]. An earlier queued job may already have done the work. */
     private fun loadBrainIfNeeded() {
-        if (!brain.needsLoad) return
+        // Without them nothing is saved over them either.
+        if (CrashGuard.basic || !brain.needsLoad) return
         brain.load()
         // The file has its own copy of the snippets, which can be older than the one in the settings.
         syncSnippetsToEngine()
