@@ -23,9 +23,9 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`). The strip shows such a change, and Swipe Up takes it back.
   - Zero-parse `mmap` binary assets: `FLX2` lexicon (`2.78 MB`, 89.6k words, names with their capitals) + `FLN3` bigram/trigram model (`1.04 MB`).
   - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`.
-    - It helps to choose between the likely words where the keyboard hesitates, which is about one word in six. It can correct the previous word once the next one is there, and it suggests the next word.
+    - It helps to choose between the likely words where the keyboard hesitates, which is about one word in ten with careful taps. It can correct the previous word once the next one is there, and it suggests the next word.
     - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
-    - On 83,984 simulated test words, 96.57% came out right instead of 95.48%, and 0.28% instead of 0.44% were right as typed and then changed. These are simulated taps, all left uncorrected, with the model always ready in time. Speed and battery use on real phones have not been measured yet.
+    - On 25,106 words of text that nothing was tuned on, typed with simulated careful taps and before anything is learned, 99.35% came out right instead of 98.93%, and 0.18% instead of 0.32% were right as typed and then changed. One check takes about 6 ms on a fast phone from 2023.
   - Portable local backup of learned words, shortcuts, touch calibration and settings, by hand or as a file that is kept up to date once a day, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install
@@ -52,9 +52,9 @@ Each build puts what a crash report is read with into `symbols/<version>/` (giti
 
 ```bash
 # Names the function and line of an exception
-$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.10.1/mapping.txt fluxkey-crash.txt
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.11.0/mapping.txt fluxkey-crash.txt
 # The same for the "pc" of a native frame that has the BuildId of our library
-$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.10.1/arm64-v8a/libfluxkey.so 0x4fe2a
+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.11.0/arm64-v8a/libfluxkey.so 0x4fe2a
 ```
 
 ## Tests & Benchmarks
