@@ -102,6 +102,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private var markSpacing: MarkSpacing? = null
     /** The word being typed stays as it is: it belongs to an address, an abbreviation or a smiley. */
     private var isWordLiteral = false
+    /** The word being typed began right in front of a letter. */
+    private var isInFrontOfWord = false
     // True right after committing a trailing space so Tap #1 of the next word skips all read IPCs!
     private var knownAtCleanWordBoundary: Boolean = false
     private var hasUserSnippets: Boolean = false
@@ -570,8 +572,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // reads! Otherwise use ONE single API 31+ `getSurroundingSnapshot` call (1 IPC instead of 4!).
         if (activeRawWord.isEmpty() && !midWordRawEdit && !knownAtCleanWordBoundary) {
             val snap = icBridge.getSurroundingSnapshot(ic, 96, 1)
-            val charAfter = snap?.after?.firstOrNull()
-            if (charAfter != null && (charAfter.isLetter() || charAfter == '\'') ||
+            isInFrontOfWord = snap?.after?.firstOrNull()?.let { it.isLetter() || it == '\'' } == true
+            val isBehindWord = snap?.before?.lastOrNull()?.let { it.isLetterOrDigit() || it == '\'' } == true
+            if (isInFrontOfWord && isBehindWord ||
                 snap != null && (filledText.isContinuedAfter(snap.before) || continuesAddress(snap.before))
             ) {
                 midWordRawEdit = true
@@ -838,7 +841,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return null
         // The switch in the settings can change while the keyboard is open.
         updateNextWordWanted()
-        if (isWordLiteral) {
+        if (isWordLiteral || isInFrontOfWord && trailing.isEmpty()) {
             commitAsTyped(ic, appendSpace)
             return null
         }

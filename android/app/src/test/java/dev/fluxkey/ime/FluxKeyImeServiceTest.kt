@@ -1898,6 +1898,36 @@ open class FluxKeyImeServiceTest {
 
     // --- Cursor reports
 
+    @Test fun `words inserted in front of a word are corrected`() {
+        open(text = "I like |cats")
+        type("teh bgi ")
+        assertEquals("I like the big |cats", ed.toString())
+        open(text = "|cats")
+        type("teh ")
+        assertEquals("The |cats", ed.toString())
+        // A letter that belongs to the word stays as it is, however the user goes on.
+        for (leave in listOf<() -> Unit>(
+            { report(400) { ed.ic.setSelection(5, 5) } },
+            { ime.onEnterTap() },
+            { ime.onFinishInputView(true) },
+        )) {
+            open(text = "say |ello")
+            report { type("h") }
+            later(1000)
+            leave()
+            assertEquals("say hello", ed.buffer.toString())
+            open(text = "so |thing")
+            type("sme")
+            leave()
+            assertEquals("so smething", ed.buffer.toString())
+        }
+        assertFalse(learnedWords().any { it in setOf("h", "sme") })
+        // Inside a word nothing is corrected, as before.
+        open(text = "I li|ke")
+        type("teh ")
+        assertEquals("I liteh |ke", ed.toString())
+    }
+
     @Test fun `letter goes to the cursor inside the composing word`() {
         open()
         report { type("helo") }
