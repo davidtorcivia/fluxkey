@@ -4,7 +4,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
 
 ## Highlights
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
-- **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, categorized Emoji picker with live keyword search, automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
+- **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, every emoji of Unicode 18 that the phone can draw with keyword search and skin tones (hold an emoji), automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
 - **Knows What a Field Is For:** Corrects message boxes even where the app asks for no suggestions, as Instagram does, and picks up on them in unknown apps. Usernames, codes, and program code stay as typed; passwords are never learned.
 - **Close-Up Settings:** Every settings screen is a close-up of your own keys. Seven themes plus Match system, and gestures that play on the keys.
 - **Inline Autofill:** Logins, passkeys, and addresses from any password manager that supports Android's inline suggestions, above the keys (Android 11+).
@@ -54,6 +54,9 @@ cd core && cargo test && cargo run --release -p fluxkey-bench -- bench ../androi
 
 # Rebuild FLX2/FLN3 assets from public corpora
 ./training/setup_models.sh
+
+# Rebuild the emoji list from pinned Unicode and CLDR data
+python3 training/make_emoji.py
 
 # Seed personal vocabulary offline from your own text export
 python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq training/data/en_50k.txt --base-bigrams training/data/count_2w.txt --out-dir training/data/personalized
