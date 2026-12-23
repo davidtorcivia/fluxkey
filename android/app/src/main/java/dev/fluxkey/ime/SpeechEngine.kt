@@ -33,10 +33,10 @@ internal interface SpeechEngine : AutoCloseable {
 
     companion object {
         /**
-         * How to make an engine, or null as long as there is none on this phone. Then nothing of dictation is to be seen
-         * and the microphone is never asked for. Asked on the main thread each time a field is entered, so it must be
-         * quick and load nothing. What it returns is called on the engine's thread.
+         * How to make an engine, or null as long as there is none on this phone. Then the keyboard only shows the way to
+         * [VoicePage], and the microphone is never asked for. Asked on the main thread each time a field is entered, so
+         * it must be quick and load nothing. What it returns is called on the engine's thread.
          */
-        var provider: (Context) -> (() -> SpeechEngine)? = { null }
+        var provider: (Context) -> (() -> SpeechEngine)? = VoiceModel::engine
     }
 }

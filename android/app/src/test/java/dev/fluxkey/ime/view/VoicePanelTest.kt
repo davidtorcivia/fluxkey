@@ -28,7 +28,7 @@ class VoicePanelTest {
         assertEquals(emptyList<String>(), rig.listener.edits)
         rig.view.setMode(KeyboardMode.QWERTY)
 
-        rig.view.canDictate = true
+        rig.view.hasVoiceKey = true
         holdEmoji()
         assertEquals(listOf("voice"), rig.listener.edits)
         rig.up()
@@ -40,7 +40,7 @@ class VoicePanelTest {
 
     @Test
     fun liftingTheFingerThatOpenedItDoesNothing() {
-        rig.view.canDictate = true
+        rig.view.hasVoiceKey = true
         holdEmoji()
         rig.view.openVoice()
         rig.draw()
@@ -96,7 +96,7 @@ class VoicePanelTest {
         fun labels() = (0..400).mapNotNull { node(it)?.contentDescription?.toString() }
         fun holdLabels() = (0..400).mapNotNull(::node).flatMap { it.actionList }.mapNotNull { it.label?.toString() }
         assertFalse("Cancel" in labels() || "Dictate" in holdLabels())
-        rig.view.canDictate = true
+        rig.view.hasVoiceKey = true
         val emoji = (0..400).first { node(it)?.contentDescription == "Emoji" }
         assertTrue("Dictate" in holdLabels())
         rig.view.accessibilityNodeProvider.performAction(emoji, AccessibilityNodeInfo.ACTION_LONG_CLICK, null)

@@ -1,11 +1,12 @@
 # FluxKey
 
-Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~7 MB` signed release APK).
+Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~9 MB` signed release APK).
 
 ## Highlights
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
 - **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, every emoji of Unicode 18 that the phone can draw with keyword search and skin tones (hold an emoji), automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
 - **Knows What a Field Is For:** Corrects message boxes even where the app asks for no suggestions, as Instagram does, and picks up on them in unknown apps. Usernames, codes, and program code stay as typed; passwords are never learned.
+- **Voice Typing:** Hold the emoji key and speak. Punctuation comes by itself, and the sound never leaves the phone. Needs a one-time download of 34 MB.
 - **Close-Up Settings:** Every settings screen is a close-up of your own keys. Seven themes plus Match system, and gestures that play on the keys.
 - **Inline Autofill:** Logins, passkeys, and addresses from any password manager that supports Android's inline suggestions, above the keys (Android 11+).
 - **Fleksy-Class Gestures & Hardened Incognito:**
@@ -74,6 +75,23 @@ python3 training/make_emoji.py
 # Seed personal vocabulary offline from your own text export
 python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq training/data/words.txt --base-bigrams training/data/bigrams.txt --out-dir training/data/personalized
 ```
+
+## Voice typing
+The recognizer is [TinyASR](https://github.com/dkaraush/tinyasr) in Rust, on a thread and in a crate of its own (`core/fluxkey-voice`), with a model of 38 MB and [Silero VAD](https://github.com/snakers4/silero-vad). Both come from Hugging Face at a pinned revision and are checked against a pinned SHA-256; nothing is downloaded before you ask for it. The sound is only ever in memory.
+
+On 151 recordings of people dictating mails, notes and chats, 6.1% of the words came out wrong, and 12.0% on 50 of them with noise added. 91 recordings without speech (silence, noise, coughs) gave no words. Of 60 meeting snippets of one to three seconds, 4 stayed empty. Listening took 0.22 seconds of one x86 core per second of sound, 0.08 without speech. Speed and battery use on real phones have not been measured yet.
+
+`libfluxkey.so` grows from 1.16 to 1.81 MB for arm64-v8a and from 1.35 to 2.37 MB for x86_64. While it listens the recognizer uses about 85 MB of memory (measured on x86), which it gives back a minute after the last dictation.
+
+The tests that need the model are skipped without it:
+
+```bash
+# A directory with en-ru-uk.tzf, silero_vad.onnx and clips: x.wav (16 kHz mono, 16 bit) with its text in x.txt
+export FLUXKEY_VOICE_MODEL=~/voice
+cd core && cargo test --release -p fluxkey-voice -- --include-ignored
+```
+
+TinyASR and its models are under the GPL, version 3 or later, and were trained primarily on [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (ESPnet, CC BY 3.0). Silero VAD is under the MIT license. The full texts are in [`voice.txt`](android/app/src/main/assets/voice.txt) and [`gpl-3.0.txt`](android/app/src/main/assets/gpl-3.0.txt), which are also in the APK.
 
 ## Word lists
 The dictionary is merged from [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (subtitles) and Robyn Speer's [wordfreq](https://github.com/rspeer/wordfreq) and may be shared under CC BY-SA 4.0. All sources and licences are in [`word-lists.txt`](android/app/src/main/assets/word-lists.txt), which is also in the APK. To give a word a capital or to keep it out, edit [`training/words`](training/words) and run `training/setup_models.sh`.

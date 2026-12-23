@@ -312,7 +312,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         icBridge.onStartInput(info, prefs.correctEverywhere, sameVisit, currentInputConnection, prefs::wantsCorrections)
         if (icBridge.recheckLearnedProse(currentInputConnection)) rememberField(null)
         updateNextWordWanted()
-        keyboardView?.canDictate = speechEngine() != null
+        keyboardView?.hasVoiceKey = mayDictate
+        keyboardView?.canDictate = mayDictate && SpeechEngine.provider(applicationContext) != null
     }
 
     private fun mayShowNextWord() =
@@ -1699,16 +1700,19 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     // ---- Dictation ----
 
-    /** Null if there is nothing to dictate with, or nowhere to: not in password fields, and not after a row of crashes. */
-    private fun speechEngine(): (() -> SpeechEngine)? =
-        if (icBridge.isPasswordField || CrashGuard.basic) null else SpeechEngine.provider(applicationContext)
+    /** Not in password fields, and not after a row of crashes. */
+    private val mayDictate get() = !icBridge.isPasswordField && !CrashGuard.basic
 
     override fun onVoiceKey() {
         val ic = currentInputConnection ?: return
         val kv = keyboardView ?: return
-        val create = speechEngine() ?: return
-        if (dictation != null) return
+        if (!mayDictate || dictation != null) return
         haptics.learnOrUndo()
+        val create = SpeechEngine.provider(applicationContext)
+        if (create == null) {
+            SettingsActivity.showVoice(this)
+            return
+        }
         if (!MicPermissionActivity.isAllowed(this)) {
             if (!MicPermissionActivity.ask(this)) kv.showGhostHud(MicPermissionActivity.ALLOW, "", null, 2400L)
             return
@@ -1727,6 +1731,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // Not announced: the microphone would hear it. The buzz says it.
         kv.openVoice()
         voice.start(create)
+        CrashGuard.onKeyboardUsed(applicationContext)
     }
 
     override fun onVoiceDone() = voice.finish()

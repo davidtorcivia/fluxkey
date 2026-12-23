@@ -78,7 +78,8 @@ class SettingsActivity : Activity() {
             showMessage(text)
         }
     }
-    private val downloadListener: (ModelDownloader.State) -> Unit = { runOnUiThread { refresh() } }
+    private val downloads = listOf(ModelDownloader, VoiceDownloader)
+    private val downloadListener: (Downloader.State) -> Unit = { runOnUiThread { refresh() } }
     private val keyboardObserver = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) = refresh()
     }
@@ -115,6 +116,7 @@ class SettingsActivity : Activity() {
         val routes = savedInstanceState?.getStringArray(STATE_ROUTES)
         if (routes == null) {
             stack.add(Entry(Route.MAIN, null))
+            if (intent.action == ACTION_VOICE) stack.add(Entry(Route.VOICE, null))
         } else {
             val args = savedInstanceState.getStringArray(STATE_ARGS).orEmpty()
             routes.forEachIndexed { i, r ->
@@ -122,6 +124,12 @@ class SettingsActivity : Activity() {
             }
         }
         show(animate = false)
+    }
+
+    /** From the keyboard, with the settings open somewhere already. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_VOICE && stack.last().route != Route.VOICE) open(Route.VOICE)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -138,7 +146,7 @@ class SettingsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        ModelDownloader.listener = downloadListener
+        for (d in downloads) d.listener = downloadListener
         FileWork.listener = fileListener
         runCatching {
             contentResolver.registerContentObserver(Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD), false, keyboardObserver)
@@ -158,7 +166,7 @@ class SettingsActivity : Activity() {
         hideMessage()
         current().onPaused()
         // The next instance may already have registered its own.
-        if (ModelDownloader.listener === downloadListener) ModelDownloader.listener = null
+        for (d in downloads) if (d.listener === downloadListener) d.listener = null
         if (FileWork.listener === fileListener) FileWork.listener = null
         contentResolver.unregisterContentObserver(keyboardObserver)
         super.onPause()
@@ -453,6 +461,12 @@ class SettingsActivity : Activity() {
         ModelDownloader.clearError()
     }
 
+    internal fun removeVoice() {
+        VoiceDownloader.clearError()
+        // The keyboard may be loading it right now, and that takes a while.
+        background({ VoiceModel.remove(applicationContext) }) { refresh() }
+    }
+
     internal fun pickModel() = openDocument(REQ_IMPORT_MODEL)
     internal fun pickImport() = openDocument(REQ_IMPORT_BACKUP)
 
@@ -550,6 +564,15 @@ class SettingsActivity : Activity() {
     }
 
     companion object {
+        private const val ACTION_VOICE = "dev.fluxkey.ime.VOICE"
+
+        /** From outside the settings. */
+        fun showVoice(context: Context) {
+            val intent = Intent(ACTION_VOICE, null, context, SettingsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            runCatching { context.startActivity(intent) }
+        }
+
         private const val REQ_EXPORT_BACKUP = 101
         private const val REQ_IMPORT_BACKUP = 102
         private const val REQ_IMPORT_MODEL = 103

@@ -141,6 +141,7 @@ internal object CrashReport {
         return "Crash guard: $guard\n" +
             "Model: " + (if (model == null) "none" else "${model.length()} bytes, ${prefs.modelCallMs} ms per check") +
             (if (prefs.modelBroken) ", broken" else "") + "\n" +
+            "Voice typing: " + (if (!VoiceModel.isInstalled(app)) "none" else if (CrashGuard.speechAllowed(app)) "on" else "off") + "\n" +
             "Keyboard: height ${prefs.keyboardHeightDp}, lift ${prefs.bottomLiftDp}, theme ${prefs.themeId}, " +
             "pop ${prefs.colorPopId}, three rows ${prefs.minimal3Row}, hand ${prefs.oneHandedMode}\n"
     }

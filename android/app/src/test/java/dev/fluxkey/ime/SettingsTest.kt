@@ -1,6 +1,7 @@
 package dev.fluxkey.ime
 
 import android.animation.ValueAnimator
+import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
@@ -83,7 +84,7 @@ class SettingsTest {
 
     @Test fun `every screen opens from the main one and goes back to it`() {
         start()
-        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")) {
+        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
             a.tap(name)
             assertEquals(name, title())
             a.tap("Back")
@@ -276,9 +277,9 @@ class SettingsTest {
     // ---- Model ----
 
     @Test fun `a running download shows its progress and only cancel`() {
-        val state = ModelDownloader::class.java.getDeclaredField("state").apply { isAccessible = true }
+        val state = Downloader::class.java.getDeclaredField("state").apply { isAccessible = true }
         try {
-            state.set(ModelDownloader, ModelDownloader.State(active = true, percent = 42))
+            state.set(ModelDownloader, Downloader.State(active = true, percent = 42))
             start()
             assertTrue("42%" in a.shownText())
             a.tap("Language model")
@@ -287,32 +288,105 @@ class SettingsTest {
             assertNotNull(a.find("Cancel"))
             assertNull(a.find("Import a .gguf file"))
 
-            state.set(ModelDownloader, ModelDownloader.State(active = true, percent = 100))
+            state.set(ModelDownloader, Downloader.State(active = true, percent = 100))
             a.refresh()
             assertTrue("Installing" in a.shownText())
             assertNull(a.find("Cancel"))
 
-            state.set(ModelDownloader, ModelDownloader.State(error = "Download failed"))
+            state.set(ModelDownloader, Downloader.State(error = "Download failed"))
             a.refresh()
             assertNull(a.find("Cancel"))
             assertNotNull(a.find("Download failed"))
             assertNotNull(a.find("Download, 38 MB"))
         } finally {
-            state.set(ModelDownloader, ModelDownloader.State())
+            state.set(ModelDownloader, Downloader.State())
         }
     }
 
-    @Test fun `what went wrong with a download is not told twice`() {
-        val state = ModelDownloader::class.java.getDeclaredField("state").apply { isAccessible = true }
+    // ---- Voice typing ----
+
+    @Test fun `the speech model is downloaded and removed on its page`() {
+        val state = Downloader::class.java.getDeclaredField("state").apply { isAccessible = true }
         try {
-            state.set(ModelDownloader, ModelDownloader.State(error = "Download failed"))
+            start("Voice typing")
+            assertNotNull(a.find("Download, 34 MB"))
+            assertNull(a.find("Remove"))
+            state.set(VoiceDownloader, Downloader.State(active = true, percent = 42))
+            a.refresh()
+            assertTrue("Downloading, 42%" in a.shownText())
+            assertNotNull(a.find("Cancel"))
+            a.tap("Back")
+            assertTrue("42%" in a.shownText())
+            a.tap("Language model")
+            assertNotNull("the other one is not running", a.find("Download, 38 MB"))
+            a.tap("Back")
+            state.set(VoiceDownloader, Downloader.State(error = "Download failed"))
+            a.tap("Voice typing")
+            assertNotNull(a.find("Download failed"))
+            assertNotNull(a.find("Download, 34 MB"))
+            a.tap("Back")
+            a.tap("Voice typing")
+            assertNull(a.find("Download failed"))
+        } finally {
+            state.set(VoiceDownloader, Downloader.State())
+        }
+        putVoice(app)
+        a.refresh()
+        assertNull(a.find("Download, 34 MB"))
+        a.tap("Remove")
+        await("the files to go") { !VoiceModel.home(app).exists() }
+        a.settle()
+        assertNotNull(a.find("Download, 34 MB"))
+    }
+
+    @Test fun `after crashes voice typing says so and can be tried again`() {
+        putVoice(app)
+        shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName).lastUpdateTime = 1000L
+        app.getSharedPreferences("crash_guard", 0).edit().putLong("speech_off", 1000L).commit()
+        start()
+        assertTrue(a.shownText(), "Off" in a.shownText())
+        a.tap("Voice typing")
+        assertNotNull(a.find("Turned off because FluxKey crashed."))
+        assertNull(VoiceModel.engine(app))
+        a.tap("Try again")
+        assertNull(a.find("Turned off because FluxKey crashed."))
+        assertNotNull(VoiceModel.engine(app))
+    }
+
+    @Test fun `the keyboard opens the page on top of the main one, or what is open`() {
+        fun intent(): Intent {
+            SettingsActivity.showVoice(app)
+            return shadowOf(app).nextStartedActivity
+        }
+        controller = Robolectric.buildActivity(SettingsActivity::class.java, intent()).setup()
+        a.settle()
+        assertEquals("Voice typing", title())
+        a.tap("Back")
+        assertEquals("FluxKey", title())
+        a.tap("Theme")
+        controller.newIntent(intent())
+        a.settle()
+        assertEquals("Voice typing", title())
+        controller.newIntent(intent())
+        a.settle()
+        a.tap("Back")
+        assertEquals("Theme", title())
+        controller.recreate()
+        a.settle()
+        assertEquals("Theme", title())
+    }
+
+    @Test fun `what went wrong with a download is not told twice`() {
+        val state = Downloader::class.java.getDeclaredField("state").apply { isAccessible = true }
+        try {
+            state.set(ModelDownloader, Downloader.State(error = "Download failed"))
             start("Language model")
             assertNotNull(a.find("Download failed"))
             a.tap("Back")
             a.tap("Language model")
             assertNull(a.find("Download failed"))
         } finally {
-            state.set(ModelDownloader, ModelDownloader.State())
+            state.set(ModelDownloader, Downloader.State())
         }
     }
 
@@ -424,7 +498,7 @@ class SettingsTest {
             }
         }
         check("FluxKey")
-        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")) {
+        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
             a.tap(name)
             check(name)
             a.tap("Back")
@@ -438,7 +512,7 @@ class SettingsTest {
             prefs.minimal3Row = threeRows
             prefs.oneHandedMode = hand
             start()
-            for (name in listOf("FluxKey", "Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")) {
+            for (name in listOf("FluxKey", "Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
                 if (name != "FluxKey") a.tap(name)
                 val p = a.preview
                 val bottom = minOf(a.stage.destination().ground, a.stage.height.toFloat())

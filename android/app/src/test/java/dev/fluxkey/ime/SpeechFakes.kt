@@ -34,6 +34,9 @@ internal class FakeMicrophone : Microphone {
 
     fun speak(ms: Int, loudness: Int = 8000) = add(ms) { (loudness * sin(2 * PI * 220 * phase++ / 16000)).toInt() }
 
+    /** A recording. */
+    fun play(recording: ShortArray) = add(recording.size / 16) { recording[it].toInt() }
+
     /** A quiet room. */
     fun silence(ms: Int) = add(ms) { it % 7 - 3 }
 
@@ -113,8 +116,8 @@ internal class FakeSpeechEngine : SpeechEngine {
 }
 
 /** Lets the other threads work until [condition] holds. */
-internal fun await(what: String, condition: () -> Boolean) {
-    val until = System.nanoTime() + 10_000_000_000L
+internal fun await(what: String, seconds: Int = 10, condition: () -> Boolean) {
+    val until = System.nanoTime() + seconds * 1_000_000_000L
     while (true) {
         shadowOf(Looper.getMainLooper()).idle()
         if (condition()) return

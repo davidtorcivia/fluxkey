@@ -9,4 +9,5 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 fluxkey-core = { path = "../fluxkey-core" }
+fluxkey-voice = { path = "../fluxkey-voice" }
 jni-sys = "0.4.1"

@@ -12,27 +12,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     override val crop = Crops::model
 
     private val about = kit.note()
-    private val download = kit.primary("Download, 38 MB") { ModelDownloader.start(host) }
-    private val progress = kit.slab()
-    private val progressText = kit.text(Kit.BODY, medium = true).apply { setPadding(kit.dp(18), 0, 0, 0) }
-
-    private val cancel = kit.textButton("Cancel") { ModelDownloader.cancel() }
-
-    /** The button itself fills up, where it was. */
-    private val downloading = FrameLayout(host).apply {
-        addView(progress, FrameLayout.LayoutParams(Kit.MATCH, Kit.MATCH))
-        addView(LinearLayout(host).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, kit.dp(6), 0)
-            addView(progressText, LinearLayout.LayoutParams(0, Kit.WRAP, 1f))
-            addView(cancel)
-        }, FrameLayout.LayoutParams(Kit.MATCH, Kit.MATCH))
-    }
-    private val button = FrameLayout(host).apply {
-        setPadding(kit.dp(Kit.INSET), kit.dp(4), kit.dp(Kit.INSET), kit.dp(12))
-        addView(download, FrameLayout.LayoutParams(Kit.MATCH, Kit.WRAP))
-        addView(downloading, FrameLayout.LayoutParams(Kit.MATCH, kit.dp(Kit.BAR)))
-    }
+    private val button = DownloadButton(kit, ModelDownloader, "Download, 38 MB") { ModelDownloader.start(host) }
     private val outcome = kit.note(color = { if (FileWork.importing) it.secondary else it.warning })
         .apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
     private val tryAgain = kit.row("Try again") {
@@ -55,12 +35,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
         add(kit.note("The download is an unofficial fine-tune of FUTO's English keyboard model, for non-commercial use.").apply {
             setPadding(paddingLeft, kit.dp(28), paddingRight, 0)
         })
-        add(LinearLayout(host).apply {
-            setPadding(kit.dp(Kit.INSET - 12), 0, kit.dp(Kit.INSET - 12), 0)
-            for ((name, page) in listOf("License" to PinnedModel.FUTO_LICENSE_PAGE, "Model page" to PinnedModel.FUTO_ENGLISH_TAP_PAGE)) {
-                addView(kit.textButton(name) { host.openLink(page) }.apply { textSize = 15f })
-            }
-        })
+        add(links("License" to PinnedModel.FUTO_LICENSE_PAGE, "Model page" to PinnedModel.FUTO_ENGLISH_TAP_PAGE))
 
         kit.synced {
             val state = ModelDownloader.state
@@ -76,16 +51,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
             // Any other file would be refused too, so there is one thing to do first.
             tryAgain.visibility = visible(off)
             button.visibility = visible(state.active || file == null && !off)
-            download.visibility = visible(!state.active)
-            download.isEnabled = !busy
-            downloading.visibility = visible(state.active)
-            progressText.text = when (state.percent) {
-                -1 -> "Connecting"
-                100 -> "Installing"
-                else -> "Downloading, ${state.percent}%"
-            }
-            cancel.visibility = visible(state.percent < 100)
-            progress.progress = state.percent.coerceAtLeast(0)
+            button.sync(!busy)
             val callMs = host.prefs.modelCallMs
             speed.value(if (callMs > TOO_SLOW_MS) "Too slow on this phone" else "${callMs.roundToInt().coerceAtLeast(1)} ms per check")
             speed.visibility = visible(file != null && callMs > 0f && !off)
@@ -111,11 +77,93 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     }
 }
 
-/** What the main screen says about the model while something is going on. */
-internal fun downloadProgress(): String {
-    val download = ModelDownloader.state
-    return if (!download.active) "" else if (download.percent < 0) "Connecting" else "${download.percent}%"
+/** Holding the emoji key to dictate, and the two files that needs. */
+internal class VoicePage(host: SettingsActivity) : Page(host, "Voice typing") {
+    override val crop = Crops::voice
+
+    private val about = kit.note()
+    private val button = DownloadButton(kit, VoiceDownloader, "Download, 34 MB") { VoiceDownloader.start(host) }
+    private val outcome = kit.note(color = Palette::warning).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val tryAgain = kit.row("Try again") {
+        CrashGuard.trySpeechAgain(host)
+        refresh()
+    }
+    private val remove = kit.row("Remove") { host.removeVoice() }
+
+    init {
+        // What a killed process left behind.
+        if (!VoiceDownloader.state.active) VoiceModel.incoming(host).deleteRecursively()
+        addPicture()
+        add(kit.title(title))
+        for (v in listOf(about, button, outcome, tryAgain, remove)) add(v)
+        add(kit.note("Speech recognition by TinyASR (GPL-3.0) and Silero VAD (MIT).").apply {
+            setPadding(paddingLeft, kit.dp(28), paddingRight, 0)
+        })
+        add(links("TinyASR" to VoiceModel.ASR_PAGE, "Silero VAD" to VoiceModel.VAD_PAGE))
+
+        kit.synced {
+            val state = VoiceDownloader.state
+            val installed = VoiceModel.isInstalled(host)
+            val off = !CrashGuard.speechAllowed(host)
+            host.preview.keyboard.canDictate = installed && !off
+            about.text = when {
+                off -> "Turned off because FluxKey crashed."
+                installed -> "Hold the emoji key and speak. The sound stays on this phone. Installed, 39 MB."
+                else -> "Hold the emoji key and speak. The sound stays on this phone."
+            }
+            tryAgain.visibility = visible(off)
+            button.visibility = visible(state.active || !installed && !off)
+            button.sync(true)
+            remove.visibility = visible(!state.active && installed)
+            outcome.text = state.error
+            outcome.visibility = visible(state.error.isNotEmpty())
+        }
+    }
+
+    /** What went wrong has been read by now. */
+    override fun onHidden() = VoiceDownloader.clearError()
 }
+
+/** Starts [downloader] and then fills up, where it was. */
+private class DownloadButton(kit: Kit, private val downloader: Downloader, label: String, start: () -> Unit) : FrameLayout(kit.context) {
+    private val download = kit.primary(label, start)
+    private val progress = kit.slab()
+    private val progressText = kit.text(Kit.BODY, medium = true).apply { setPadding(kit.dp(18), 0, 0, 0) }
+    private val cancel = kit.textButton("Cancel") { downloader.cancel() }
+    private val downloading = FrameLayout(context).apply {
+        addView(progress, LayoutParams(Kit.MATCH, Kit.MATCH))
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, kit.dp(6), 0)
+            addView(progressText, LinearLayout.LayoutParams(0, Kit.WRAP, 1f))
+            addView(cancel)
+        }, LayoutParams(Kit.MATCH, Kit.MATCH))
+    }
+
+    init {
+        setPadding(kit.dp(Kit.INSET), kit.dp(4), kit.dp(Kit.INSET), kit.dp(12))
+        addView(download, LayoutParams(Kit.MATCH, Kit.WRAP))
+        addView(downloading, LayoutParams(Kit.MATCH, kit.dp(Kit.BAR)))
+    }
+
+    fun sync(mayStart: Boolean) {
+        val state = downloader.state
+        download.visibility = visible(!state.active)
+        download.isEnabled = mayStart
+        downloading.visibility = visible(state.active)
+        progressText.text = when (state.percent) {
+            -1 -> "Connecting"
+            100 -> "Installing"
+            else -> "Downloading, ${state.percent}%"
+        }
+        cancel.visibility = visible(state.percent < 100)
+        progress.progress = state.percent.coerceAtLeast(0)
+    }
+}
+
+/** What the main screen says about a model while something is going on. */
+internal fun Downloader.progress(): String =
+    if (!state.active) "" else if (state.percent < 0) "Connecting" else "${state.percent}%"
 
 internal class BackupPage(host: SettingsActivity) : Page(host, "Backup") {
     override val crop = Crops::backup

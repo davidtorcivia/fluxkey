@@ -72,7 +72,7 @@ open class DictationTest {
         blocked.countDown()
         if (::controller.isInitialized && !destroyed) controller.destroy()
         mic.isOn = false
-        SpeechEngine.provider = { null }
+        SpeechEngine.provider = VoiceModel::engine
     }
 
     private val engine: NativeEngine
@@ -480,14 +480,19 @@ open class DictationTest {
 
     // --- Where it is to be had
 
-    @Test fun `without an engine there is nothing`() {
+    @Test fun `without an engine the key leads to where it is to be had`() {
         SpeechEngine.provider = { null }
-        open("")
+        open("some text")
         assertFalse(kv.canDictate)
+        assertTrue(kv.hasVoiceKey)
         ime.onVoiceKey()
         assertFalse(isListening)
-        assertNull(shadowOf(app).nextStartedActivity)
+        assertEquals("some text|", ed.toString())
         assertEquals(0, mic.starts)
+        val page = shadowOf(app).nextStartedActivity
+        assertEquals(SettingsActivity::class.java.name, page.component!!.className)
+        assertEquals("dev.fluxkey.ime.VOICE", page.action)
+        assertNull(shadowOf(app).nextStartedActivity)
     }
 
     @Test fun `not in password fields`() {
@@ -496,7 +501,7 @@ open class DictationTest {
             InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
         )) {
             open("", type = TEXT or variation)
-            assertFalse(kv.canDictate)
+            assertFalse(kv.canDictate || kv.hasVoiceKey)
             ime.onVoiceKey()
             assertFalse(isListening)
             assertEquals(0, mic.starts)

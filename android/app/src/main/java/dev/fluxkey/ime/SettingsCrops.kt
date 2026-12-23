@@ -55,6 +55,15 @@ internal object Crops {
         return print(s, s.key(KeyAction.MODE_SYMBOLS_1), 1.22f * s.paneWidth, -0.07f * s.paneWidth, clear(s) + 12f * s.density)
     }
 
+    /** The key to hold: from the microphone in its corner down to where the face smiles. */
+    fun voice(s: KeyStage): Frame {
+        val key = s.key(KeyAction.MODE_EMOJI)
+        val tall = key.rect.height() / key.rect.width()
+        val width = min(1.15f * s.paneWidth, s.horizon / (0.57f * tall))
+        val top = if (s.beside) clear(s) else s.horizon - 0.6f * tall * width
+        return print(s, key, width, s.paneWidth - 0.95f * width, top)
+    }
+
     /** Down to where the bowl closes, without which it could be an h. */
     fun backup(s: KeyStage) = standing(s, 'b', 0.93f, 0.35f)
 
