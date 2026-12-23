@@ -43,6 +43,8 @@ class KeyboardCanvasView(
     internal val voicePanel = VoicePanel(this)
     /** The touch going on was meant for [voicePanel], which has just closed. */
     private var isLateForVoice = false
+    /** But if it holds the key it is on, that is not what it was meant for. */
+    private var mayHold = false
     internal val accessibility = KeyboardAccessibility(this)
 
     var mode: KeyboardMode = KeyboardMode.QWERTY
@@ -317,9 +319,25 @@ class KeyboardCanvasView(
         }
         val isLate = voicePanel.isLateTap(event)
         // The rest of this touch as well.
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) isLateForVoice = isLate
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            isLateForVoice = isLate
+            mayHold = isLate && voicePanel.isLateForCancel && mode != KeyboardMode.EMOJI
+        }
+        if (isLateForVoice && mayHold) holdOnly(event)
         if (isLate || isLateForVoice) return true
         return if (mode == KeyboardMode.EMOJI) emojiPanel.onTouch(event) else touch.onTouch(event)
+    }
+
+    /** A touch that can become a long press, but not a tap. */
+    private fun holdOnly(event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
+            touch.onTouch(event)
+            return
+        }
+        val end = MotionEvent.obtain(event)
+        end.action = MotionEvent.ACTION_CANCEL
+        touch.onTouch(end)
+        end.recycle()
     }
 
     /** Shows [voicePanel] and keeps the screen on, which nobody touches while they speak. */

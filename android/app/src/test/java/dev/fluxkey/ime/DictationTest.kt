@@ -635,6 +635,25 @@ open class DictationTest {
         isMicrophoneOff()
     }
 
+    @Test fun `the live text is not written twice if the keyboard is hidden right after Done`() {
+        for (isReported in listOf(false, true)) for (isShownAgain in listOf(false, true)) {
+            open("so ")
+            say("hello")
+            val gate = CountDownLatch(1)
+            speech.final = "Hello."
+            speech.onFinish = { gate.await() }
+            ime.onVoiceDone()
+            mic.silence(300)
+            await("the last call") { speech.calls.last() == "finish" }
+            // The app may take its time to say that the text is not composing any more.
+            if (isReported) report(5) { ime.onFinishInputView(false) } else ime.onFinishInputView(false)
+            if (isShownAgain) ime.onStartInputView(ime.currentInputEditorInfo, true)
+            gate.countDown()
+            await("the end") { !isListening }
+            assertEquals("so hello.|", ed.toString())
+        }
+    }
+
     @Test fun `the field is left right after Done`() {
         finishSlowly()
         val old = ed
@@ -790,6 +809,36 @@ open class DictationTest {
             tap(x, done.centerY())
             assertTrue("then the keys are back", ed.keys.isNotEmpty() || ed.toString() != "See you.|")
         }
+    }
+
+    private fun frames(ms: Int) = repeat(ms / 16) {
+        later(16)
+        draw()
+    }
+
+    @Test fun `the keys are back when the keyboard is shown again`() {
+        for (hide in listOf<() -> Unit>({}, { app.sendBroadcast(Intent(Intent.ACTION_SCREEN_OFF)) })) {
+            open("")
+            say("hello there")
+            frames(1000)
+            hide()
+            ime.onFinishInputView(false)
+            later(3000)
+            ime.onStartInputView(ime.currentInputEditorInfo, true)
+            frames(600)
+            assertFalse(kv.voicePanel.isOpen || kv.voicePanel.isLeaving)
+        }
+    }
+
+    @Test fun `who has moved the cursor can type there at once`() {
+        open("one two")
+        say("hello there")
+        frames(1000)
+        report(300) { ed.ic.setSelection(3, 3) }
+        assertFalse(isListening)
+        frames(100)
+        for (c in "thy") kv.keyLayout.keys.first { it.label.equals("$c", true) }.rect.let { tap(it.centerX(), it.centerY()) }
+        assertTrue(ed.toString(), ed.toString().startsWith("onethy|"))
     }
 
     @Test fun `an engine that throws leaves what there is and a keyboard that works`() {

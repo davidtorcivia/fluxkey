@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.animation.AnimationUtils
 import android.view.animation.LinearInterpolator
@@ -32,7 +33,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
             field = value
             finishingFor = 0f
             level = 0f
-            if (value) page.settle(clock, moves)
+            if (value) onPage { page.settle(clock, moves) }
             finished.go(if (value) 1f else 0f, 120)
             kb.invalidate()
         }
@@ -51,7 +52,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         set(value) {
             if (field == value) return
             field = value
-            page.hear(value, clock, isFinishing || !isOpen, moves && kb.width > 0)
+            onPage { page.hear(value, clock, isFinishing || !isOpen, moves && kb.width > 0) }
             kb.invalidate()
         }
 
@@ -68,12 +69,22 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var tapped: RectF? = null
     private var closedAt = -LATE_MS
 
+    /** The same for all but Done, which is seen for longer and has Enter under it. Long ago once somebody types. */
+    private var endedAt = -LATE_MS
+
+    /** The late tap was on Cancel, where keys are that do something if they are held. */
+    var isLateForCancel = false
+        private set
+
     /** Closed with the words in the text field, not thrown away. */
     private var isKept = true
 
     private val type = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
     val page = SpokenPage({ hand(kb) }, type)
     private val line = VoiceLine()
+
+    /** Something is wrong with the page. Until the dictation ends its words are set in type. */
+    private var isPlain = false
     private val pose = VoiceLine.Pose()
     private var moves = true
 
@@ -146,6 +157,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         load(kb)
         moves = ValueAnimator.areAnimatorsEnabled()
         isOpen = true
+        isPlain = false
         text = ""
         page.clear()
         line.clear()
@@ -181,10 +193,15 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         pressed = null
         level = 0f
         closedAt = SystemClock.uptimeMillis()
-        if (isKept && moves && kb.width > 0 && !page.isEmpty) {
-            page.settle(clock, true)
-            page.hurry(CATCH_UP_MS)
-            page.end()
+        endedAt = closedAt
+        val isShown = isKept && moves && kb.width > 0
+        // It is in the text field now, also if it was heard only once.
+        if (isShown) onPage { page.hear(text, clock, final = true, moves = true) }
+        if (isShown && !page.isEmpty) {
+            onPage {
+                page.hurry(CATCH_UP_MS)
+                page.end()
+            }
             drawnIn.go(1f, 200, 0, DROP)
             staysAtMostUntil = clock + MOST_MS
             staysUntil = clock + if (page.isDone) READ_MS / 2 else READ_MS
@@ -193,6 +210,12 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         }
         if (kb.width == 0) settle()
         kb.invalidate()
+    }
+
+    /** The user is somewhere else already: there is nothing to read any more, and no tap is meant for this. */
+    fun leaveNow() {
+        endedAt = -LATE_MS
+        if (staysUntil != 0L) leave(isKept = true)
     }
 
     private fun leave(isKept: Boolean) {
@@ -217,7 +240,11 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     }
 
     private fun settle() {
-        if (!isOpen) staysUntil = 0L
+        if (staysUntil != 0L) {
+            // Its way out has yet to begin.
+            leave(isKept = true)
+            if (!moves) return
+        }
         for (g in glides) g.settle()
         finished.settle()
         flat.settle()
@@ -225,6 +252,18 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         above.settle()
         whisper.settle()
         drawnIn.settle()
+    }
+
+    /** Whatever goes wrong with the page, the dictation goes on. */
+    private inline fun onPage(act: () -> Unit) {
+        if (isPlain) return
+        try {
+            act()
+        } catch (e: Throwable) {
+            Log.e("VoicePanel", "The page has failed", e)
+            isPlain = true
+            page.clear()
+        }
     }
 
     // ---- Where everything is ----
@@ -270,16 +309,16 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         val high = floor - (TOP_DP + BOTTOM_DP) * density
         rows = MOST_ROWS
         while (rows > 1 && high / heights(rows) < SMALLEST_DP * density) rows--
-        tall = min(min(high / heights(rows), LARGEST_DP * density), (layout.dockWidth - 2 * margin) / 17f)
+        tall = max(1f, min(min(high / heights(rows), LARGEST_DP * density), (layout.dockWidth - 2 * margin) / 17f))
         // A little more air between the lines if there is some to spare.
         pitch = min((high - (UP + DOWN) * tall) / max(1, rows - 1), 3.9f * tall)
-        width = min(layout.dockWidth - 2 * margin, WIDEST * tall)
+        width = max(1f, min(layout.dockWidth - 2 * margin, WIDEST * tall))
         left = layout.dockLeft + (layout.dockWidth - width) * 0.5f
         hair = max(1f, Math.round(1.14f * density).toFloat())
         // The middle of the writing is a little higher than half of the way: what hangs weighs less than what stands.
         middle = TOP_DP * density + high * 0.5f + (UP - DOWN) * 0.5f * tall
         type.typeface = kb.paints.text.typeface
-        page.resize(width, tall, pitch, rows, hair)
+        onPage { page.resize(width, tall, pitch, rows, hair) }
     }
 
     private fun heights(rows: Int) = UP + DOWN + PITCH * (rows - 1)
@@ -299,6 +338,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         clock += millis
         place()
         if (moves && !isLate) advance(millis) else settle()
+        if (!moves) drop = if (page.isBlank) 1f else 0f
         if (!isOpen && !isLeaving) {
             kb.renderer.draw(canvas)
             return
@@ -310,16 +350,44 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         }
         drawButtons(canvas)
         val theme = kb.paints.theme
-        canvas.save()
+        val saves = canvas.save()
         canvas.clipRect(0f, 0f, kb.width.toFloat(), cancelRect.top - PAD * kb.density + (kb.height - cancelRect.top) * max(1f - rise.at, flat.at))
-        page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, above.at, kb.paints.fill)
-        drawLines(canvas)
-        canvas.restore()
+        onPage {
+            page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, above.at, kb.paints.fill)
+            drawLines(canvas)
+        }
+        canvas.restoreToCount(saves)
+        if (isPlain) drawPlain(canvas)
         if (moves && (isOpen || isLeaving)) kb.postInvalidateOnAnimation()
     }
 
     /** Pulled straight, the letters become the line, which is there already. */
     private fun seenOfPage() = (1f - lost.at) * (1f - VoiceLine.smooth((flat.at - 0.7f) / 0.3f))
+
+    /** The last lines of the text, without the page, and one below them that gets thicker with the voice. */
+    private fun drawPlain(canvas: Canvas) {
+        val theme = kb.paints.theme
+        type.textSize = 1.8f * tall
+        type.color = VoiceLine.blend(theme.bgColor, theme.keyTextColor, seenOfPage() * stretch.at)
+        val lines = ArrayList<StringBuilder>()
+        var x = 0f
+        val words = SpokenWords.split(text)
+        // Not from the beginning if there is much, but from the same word for a while, or the lines would break anew every time.
+        for (word in words.drop(max(0, words.size / 100 - 1) * 100)) {
+            val wide = type.measureText("$word ")
+            if (lines.isEmpty() || x + wide > width) {
+                lines += StringBuilder()
+                x = 0f
+            }
+            lines.last().append(word).append(' ')
+            x += wide
+        }
+        val shown = lines.takeLast(rows)
+        val first = middle - 0.5f * pitch * max(0, shown.size - 1)
+        for (i in shown.indices) canvas.drawText(shown[i].toString(), left, first + i * pitch, type)
+        val y = first + pitch * max(0, shown.size - 1) + 1.1f * tall
+        canvas.drawRect(left, y, left + width, y + hair + LOUD_DP * kb.density * level, type)
+    }
 
     private fun drawLines(canvas: Canvas) {
         val layout = kb.keyLayout
@@ -363,6 +431,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         pose.reached = room * rest
         pose.right = bar.right - round + (left + start + (if (isTurning) room else pose.reached) - bar.right + round) * stretch.at
         pose.thick = VoiceLine.BARE_DP * density + (hair - VoiceLine.BARE_DP * density) * stretch.at
+        // Without motion this is what shows the voice.
+        if (!moves) pose.thick += LOUD_DP * density * level
         val from = level() + page.below(if (isTurning) page.line - 1f else if (isOpen) page.line.toFloat() else page.lastLine.toFloat())
         var y = bar.centerY() + (from - bar.centerY()) * rise.at
         if (rise.at == 1f && !isTurning) y = Math.round(y - 0.5f * hair) + 0.5f * hair
@@ -382,8 +452,13 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
             isInLetters -> VoiceLine.smooth(1.5f * flat.at - 0.2f)
             else -> 1f
         }
-        pose.color = VoiceLine.blend(kb.paints.theme.bgColor, color, min(seen, if (isHome) left else min(left, VoiceLine.smooth(1.8f * stretch.at - 0.7f))))
-        line.draw(canvas, pose)
+        val part = min(seen, left)
+        pose.color = if (isHome) VoiceLine.blend(kb.paints.theme.bgColor, color, part) else {
+            // It comes from where the keys are, and must let them through.
+            val shown = min(part, VoiceLine.smooth((rise.at - 0.35f) / 0.5f))
+            color and 0x00FFFFFF or ((shown * 255f).toInt() shl 24)
+        }
+        if (pose.color ushr 24 != 0) line.draw(canvas, pose)
         pose.color = color
         drawDrop(canvas)
     }
@@ -417,10 +492,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         whisper.move(millis)
         drawnIn.move(millis)
         if (!isOpen && covered.at == 0f) finished.set(0f)
-        if (!isLeavingScreen()) page.step(millis, clock, level > HEARD)
+        if (!isLeavingScreen()) onPage { page.step(millis, clock, level > HEARD) }
         // It becomes the first letter, or a letter grows out of the line where it was.
         drop = if (page.isBlank) 1f else if (page.penX != 0f) 0f else max(0f, drop - seconds / 0.1f)
-        line.move(seconds, if (isOpen) level else 0f, whisper.at, isFinishing && isOpen && finishingFor > 0.35f && page.rest > 0.8f)
+        onPage { line.move(seconds, if (isOpen) level else 0f, whisper.at, isFinishing && isOpen && finishingFor > 0.35f && page.rest > 0.8f) }
         if (staysUntil != 0L) {
             if (!page.isDone && clock < staysAtMostUntil) staysUntil = max(staysUntil, clock + READ_MS)
             else if (clock >= staysUntil) {
@@ -543,7 +618,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         if (staysUntil == 0L && event.eventTime - closedAt > LATE_MS) return false
         val target = targetAt(event.getX(event.actionIndex), event.getY(event.actionIndex))
         // After a button only a double tap can be meant for it.
-        val isLate = target != null && (tapped == null || target === tapped)
+        val isLate = target != null && (tapped == null || target === tapped) && (target === doneRect || event.eventTime - endedAt <= LATE_MS)
+        isLateForCancel = isLate && target === cancelRect && tapped == null
+        // Whoever types does not look for a button.
+        if (!isLate) endedAt = -LATE_MS
         // Whoever types has read enough.
         if ((!isLate || tapped == null) && staysUntil != 0L) leave(isKept = true)
         return isLate
@@ -616,6 +694,9 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         /** How large the drop at the beginning is. */
         private const val DROP_DP = 3f
 
+        /** How much thicker a line gets that shows the voice without moving. */
+        private const val LOUD_DP = 3f
+
         /** Louder than a quiet room. */
         private const val HEARD = 0.12f
 
@@ -635,7 +716,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         // By the height of a small letter: how far others reach above and below the line, from one line to the next, and across.
         private const val UP = 2.32f
         private const val DOWN = 1.2f
-        private const val PITCH = 3.45f
+        private const val PITCH = 3.6f
         private const val WIDEST = 36f
 
         private val LINEAR: TimeInterpolator = LinearInterpolator()
@@ -645,13 +726,22 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
         private var loaded: Calligraphy? = null
 
-        /** Takes a moment. The first word is a while away when the panel opens, so nobody waits for it. */
+        /** Its file cannot be read. That does not get better. */
+        private var isBroken = false
+
+        /** Takes a moment. The first word is a while away when the panel opens, so nobody waits for it. Null if there is none. */
         @Synchronized
-        private fun hand(kb: KeyboardCanvasView): Calligraphy =
-            loaded ?: Calligraphy.load(kb.context.applicationContext ?: kb.context).also { loaded = it }
+        private fun hand(kb: KeyboardCanvasView): Calligraphy? {
+            if (loaded == null && !isBroken) {
+                loaded = runCatching { Calligraphy.load(kb.context.applicationContext ?: kb.context) }
+                    .onFailure { Log.e("VoicePanel", "There is no hand", it) }.getOrNull()
+                isBroken = loaded == null
+            }
+            return loaded
+        }
 
         private fun load(kb: KeyboardCanvasView) {
-            if (loaded == null) Thread({ runCatching { hand(kb) } }, "calligraphy").apply { isDaemon = true }.start()
+            if (loaded == null && !isBroken) Thread({ hand(kb) }, "calligraphy").apply { isDaemon = true }.start()
         }
     }
 }

@@ -136,4 +136,19 @@ class SpokenWordsTest {
         now += SpokenWords.WORD_MS
         assertEquals("it is written by now", null, said.guess("a", now))
     }
+
+    @Test
+    fun `that nobody speaks any more makes no correction certain`() {
+        hear("the dock string is here now", final = true)
+        assertEquals("", hear("the dockstring is here now"))
+        said.settle()
+        assertEquals("", write())
+        said.settle()
+        assertEquals("", write())
+        assertEquals("1-3 dockstring", hear("the dockstring is here now", final = true))
+        // After the final text there is nothing to settle.
+        said.settle()
+        written[0] = "a"
+        assertEquals("0-1 the", write())
+    }
 }

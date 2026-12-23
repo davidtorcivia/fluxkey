@@ -146,6 +146,8 @@ internal class VoiceLine {
         canvas.drawVertices(
             Canvas.VertexMode.TRIANGLES, POINTS * 8, corners, 0, null, 0, colors, 0, triangles, 0, (POINTS - 1) * 18, plain,
         )
+        // Where the line lets through what is behind it, its ends would be seen twice.
+        if (pose.color ushr 24 != 0xFF) return
         round.color = pose.color
         canvas.drawCircle(x[0], y[0], half[0], round)
         canvas.drawCircle(x[POINTS - 1], y[POINTS - 1], half[POINTS - 1], round)

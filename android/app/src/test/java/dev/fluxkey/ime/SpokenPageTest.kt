@@ -39,7 +39,9 @@ class SpokenPageTest {
         page.draw(Canvas(it), 60f, 420f, Color.BLACK, Color.WHITE, 1f, 0f, 1f, Paint())
     }
 
-    private fun ink() = IntArray(1080 * 480).also { draw().getPixels(it, 0, 1080, 0, 0, 1080, 480) }.count { it != 0 }
+    private fun pixels() = IntArray(1080 * 480).also { draw().getPixels(it, 0, 1080, 0, 0, 1080, 480) }
+    private fun alpha(pixel: Int) = pixel ushr 24
+    private fun ink() = pixels().count { it != 0 }
 
     /** What the engine said to a real recording, and when. */
     private val live = listOf(
@@ -268,5 +270,65 @@ class SpokenPageTest {
         page.resize(2000f, 44f, 152f, 2, 3f)
         assertEquals(listOf("Write a short out of office message"), page.lines())
         assertTrue(page.isDone)
+    }
+
+    @Test
+    fun `a full stop leaves the dots and bars of the word where they are`() {
+        for (word in listOf("urgent", "test", "until", "it")) {
+            page.clear()
+            hear("One more $word", 3000)
+            // What reaches above the small letters.
+            fun top() = pixels().copyOf(1080 * (420 - 48))
+            val before = top()
+            page.hear("One more $word.", now, final = true, moves = true)
+            var lost = 0
+            repeat(40) {
+                frames(16)
+                val pixels = top()
+                lost = maxOf(lost, before.indices.count { alpha(before[it]) == 255 && alpha(pixels[it]) < 60 })
+            }
+            assertTrue(page.isDone)
+            assertEquals(word, 0, lost)
+        }
+    }
+
+    @Test
+    fun `fewer words than before do not all go to the first line`() {
+        val words = "We are on a date with them now and there is one more thing to say about it and we can see how that goes in the end"
+        hear(words, 6000, final = true)
+        val lines = page.lines()
+        // The last words of one line that is finished, and most of the next.
+        val from = words.split(" ").size - lines.drop(2).sumOf { it.split(" ").size } - lines[1].split(" ").size - 2
+        val until = from + lines[1].split(" ").size
+        val text = (words.split(" ").take(from) + listOf("I", "do") + words.split(" ").drop(until)).joinToString(" ")
+        hear(text, 1500, final = true)
+        assertTrue(text.endsWith(page.lines().joinToString(" ")))
+        assertEquals("$lines ${page.lines()}", 3, page.lines()[1].split(" ").size)
+    }
+
+    @Test
+    fun `of a long text that comes at once only the end is written`() {
+        var written = 0
+        val page = SpokenPage({ hand.also { written++ } }, Paint()).also { it.resize(955f, 44f, 152f, 3, 3f) }
+        val words = List(400) { "word$it" }.joinToString(" ")
+        page.hear(words, now, final = true, moves = true)
+        page.hurry(420)
+        page.end()
+        repeat(60) { page.step(16, now + 16 * it, false) }
+        assertTrue(page.isDone)
+        assertTrue("$written", written < 40)
+        assertTrue(words.endsWith(page.lines().joinToString(" ")))
+    }
+
+    @Test
+    fun `the loop of a j stays on the page`() {
+        for (word in listOf("jumping", "just", "job")) {
+            page.clear()
+            hear(word, 2000, final = true)
+            val pixels = pixels()
+            // The margin is never less than 1.33 small letters.
+            val edge = 60 - (1.33f * 44f).toInt()
+            assertTrue(word, (0 until 480).none { y -> alpha(pixels[y * 1080 + edge]) != 0 })
+        }
     }
 }

@@ -287,4 +287,46 @@ class CalligraphyTest {
         val all = pixels(paint(large)).sumOf { Color.alpha(it).toLong() }
         assertEquals(1.0, all.toDouble() / letter / many, 0.05)
     }
+
+    @Test fun `words stand apart whatever they begin with`() {
+        /** The widest strip without ink between two words, seen along the slant, from the top to [bottom]. */
+        fun gap(a: String, b: String, bottom: Int): Float {
+            val bitmap = Bitmap.createBitmap(600, 200, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            val first = write(a).apply { free = 1f }
+            val next = write(b)
+            canvas.translate(20f, 120f)
+            first.draw(canvas, Float.MAX_VALUE, Color.BLACK)
+            canvas.translate(first.next(next), 0f)
+            next.draw(canvas, Float.MAX_VALUE, Color.BLACK)
+            val pixels = pixels(bitmap)
+            var most = 0
+            var wide = 0
+            var isInside = false
+            for (x in 20 until (60 + first.next(next)).toInt()) {
+                val isFree = (70 until bottom).all { y -> Color.alpha(pixels[y * 600 + x + (0.82f * (120 - y)).toInt()]) < 60 }
+                if (!isFree) isInside = true
+                wide = if (isFree && isInside) wide + 1 else 0
+                most = maxOf(most, wide)
+            }
+            return most / 40f
+        }
+        for (b in listOf("it", "at", "every", "returns", "zone", "xray", "me", "no")) assertTrue("$b ${gap("it", b, 108)}", gap("it", b, 108) > 0.7f)
+        assertTrue(gap("until", "January", 150) > 0.4f)
+        assertTrue(gap("the", "31st", 150) > 0.2f)
+        assertTrue(gap("do", "I", 150) > 0.6f)
+    }
+
+    @Test fun `the marks at the end are written last`() {
+        fun ink(writing: Calligraphy.Writing, distance: Float = Float.MAX_VALUE) = pixels(paint(writing, distance)).count { it != 0 }
+        for ((word, marks) in listOf("test" to ".", "it" to "?\"", "meeting" to ",")) {
+            val writing = write(word + marks)
+            assertTrue(word, writing.beforeStop in 0.6f * writing.length..0.99f * writing.length)
+            // All of the word is there by then, with its dots and bars, and nothing else.
+            val whole = ink(write(word).apply { free = 1f })
+            assertEquals(word, whole.toFloat(), ink(writing, writing.beforeStop).toFloat(), 0.05f * whole)
+            assertTrue(word, ink(writing) > whole + 50)
+        }
+        for (text in listOf("test", "...", "3.5", "")) assertEquals(text, 0f, write(text).beforeStop)
+    }
 }

@@ -26,11 +26,15 @@ internal class SpokenWords {
     var isFinal = false
         private set
 
+    /** That is only so because nobody waits any longer: what was written stays until the final text says otherwise. */
+    private var isSettled = false
+
     fun clear() {
         before = emptyList()
         now = emptyList()
         doubtSince = 0L
         isFinal = false
+        isSettled = false
     }
 
     fun hear(text: String, at: Long, final: Boolean) {
@@ -39,12 +43,15 @@ internal class SpokenWords {
         if (now.size != before.size || letters(now.lastOrNull()) != letters(before.lastOrNull())) lastSince = at
         heardAt = at
         isFinal = final
+        isSettled = false
         guessedAfter = null
     }
 
     /** Nothing more will be heard but the final text, and nothing better than this for a while. */
     fun settle() {
+        if (isFinal) return
         isFinal = true
+        isSettled = true
     }
 
     /** When there will be more to write than now, if nothing else is heard until then. 0 if there is nothing left. */
@@ -96,12 +103,15 @@ internal class SpokenWords {
         val next = all.subList(skipped, all.size)
         val n = written.size
         val m = next.size
+        val a = Array(n) { letters(written[it]).orEmpty() }
+        val b = Array(m) { letters(next[it]).orEmpty() }
+        fun unlike(i: Int, j: Int) = if (written[i] == next[j]) 0 else unlike(a[i], b[j])
         val cost = Array(n + 1) { IntArray(m + 1) }
         for (i in 0..n) for (j in 0..m) {
             cost[i][j] = when {
                 i == 0 -> if (areFirstsMissing) 0 else j * GAP
                 j == 0 -> i * GAP
-                else -> minOf(cost[i - 1][j - 1] + unlike(written[i - 1], next[j - 1]), cost[i - 1][j] + GAP, cost[i][j - 1] + GAP)
+                else -> minOf(cost[i - 1][j - 1] + unlike(i - 1, j - 1), cost[i - 1][j] + GAP, cost[i][j - 1] + GAP)
             }
         }
         val out = ArrayList<Change>()
@@ -120,7 +130,7 @@ internal class SpokenWords {
             val end = j
             while (i > 0 || j > 0) {
                 if (i == 0 && areFirstsMissing) break
-                val isLike = i > 0 && j > 0 && cost[i][j] == cost[i - 1][j - 1] + unlike(written[i - 1], next[j - 1])
+                val isLike = i > 0 && j > 0 && cost[i][j] == cost[i - 1][j - 1] + unlike(i - 1, j - 1)
                 if (isLike && written[i - 1] == next[j - 1]) break
                 // What is said last is new rather than another word for what is there.
                 if (j > 0 && cost[i][j] == cost[i][j - 1] + GAP) j-- else {
@@ -134,7 +144,7 @@ internal class SpokenWords {
             // A last word that is wrong stays until it is known what it is instead.
             if (isAtEnd && j == end && isLastHeldBack(at)) continue
             val isUnderPen = i >= open && (isAtEnd || until >= begun)
-            val isSure = isFinal || at >= heardAt + MARK_MS || isAtEnd && doubtSince != 0L && at >= doubtSince + DOUBT_MS
+            val isSure = isFinal && !isSettled || at >= heardAt + MARK_MS || isAtEnd && doubtSince != 0L && at >= doubtSince + DOUBT_MS
             if (isUnderPen || i >= begun || isSure || isSaidTwice(next, j, end, isOnlySpelling(written, i, until, next, j, end))) out += Change(i, until, next.subList(j, end).toList())
             else if (isAtEnd) isDoubted = true
         }
@@ -160,13 +170,11 @@ internal class SpokenWords {
         return false
     }
 
-    /** The less, the more likely it is the same word, heard better. */
+    /** For the letters of two words: the less, the more likely it is the same word, heard better. */
     private fun unlike(a: String, b: String): Int {
-        if (a == b) return 0
-        val first = letters(a).orEmpty()
-        val second = letters(b).orEmpty()
-        val same = first.commonPrefixWith(second).length
-        return if (first == second) 1 else if (2 * same >= minOf(first.length, second.length)) 4 else 7
+        var same = 0
+        while (same < minOf(a.length, b.length) && a[same] == b[same]) same++
+        return if (a == b) 1 else if (2 * same >= minOf(a.length, b.length)) 4 else 7
     }
 
     companion object {
@@ -185,6 +193,7 @@ internal class SpokenWords {
 
         fun split(text: String): List<String> = text.split(' ').filter { it.isNotEmpty() }
 
-        private fun letters(word: String?): String? = word?.filter { it.isLetterOrDigit() }?.lowercase()?.ifEmpty { word }
+        /** Without marks and capitals. */
+        fun letters(word: String?): String? = word?.filter { it.isLetterOrDigit() }?.lowercase()?.ifEmpty { word }
     }
 }

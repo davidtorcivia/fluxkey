@@ -589,6 +589,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         AutoBackup.onTypingEnded(this)
         model.onKeyboardHidden()
         super.onFinishInputView(finishingInput)
+        // That has ended the composing text. The app may not say so before the final text is there.
+        if (!finishingInput) dictation?.composingLost = true
     }
 
     override fun onModeChanged(newMode: KeyboardMode) {
@@ -1848,6 +1850,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (dictation == null) return
         voice.stop()
         closeDictation()
+        keyboardView?.voicePanel?.leaveNow()
         withInternalEdit { currentInputConnection?.finishComposingText() }
     }
 

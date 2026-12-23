@@ -24,13 +24,15 @@ import kotlin.math.sqrt
  * assets/calligraphy/OFL.txt. Making a [Writing] takes a moment and memory; drawing one allocates nothing.
  */
 class Calligraphy(data: ByteArray) {
-    private class Stroke(val flags: Int, val points: FloatArray) {
-        val count get() = points.size / 3
+    private class Stroke(val flags: Int, points: FloatArray) {
+        /** The places on the way of the pen, three numbers each, from a clamped, uniform, cubic B-spline. */
+        val places: FloatArray
 
-        /** The places on the way of the pen, from a clamped, uniform, cubic B-spline. */
-        inline fun trace(put: (x: Float, y: Float, half: Float) -> Unit) {
+        init {
+            val count = points.size / 3
             val degree = min(3, count - 1)
             val spans = count - degree
+            places = FloatArray(3 * (spans * STEPS + 1))
             val p = FloatArray(12)
             val knots = FloatArray(count + degree + 1) { (it - degree).coerceIn(0, spans).toFloat() }
             for (i in 0..spans * STEPS) {
@@ -42,8 +44,12 @@ class Calligraphy(data: ByteArray) {
                     val t = (u - low) / (knots[j + 1 + span + degree - r] - low)
                     for (d in 0..2) p[3 * j + d] = p[3 * j - 3 + d] * (1 - t) + p[3 * j + d] * t
                 }
-                put(p[3 * degree], p[3 * degree + 1], p[3 * degree + 2])
+                p.copyInto(places, 3 * i, 3 * degree, 3 * degree + 3)
             }
+        }
+
+        inline fun trace(put: (x: Float, y: Float, half: Float) -> Unit) {
+            for (i in places.indices step 3) put(places[i], places[i + 1], places[i + 2])
         }
     }
 
@@ -88,9 +94,11 @@ class Calligraphy(data: ByteArray) {
 
     /**
      * One side of a written word, in units from where it begins. [line]: whether it grows out of or into the line, at [end].
-     * [near] is how far it reaches where small letters are.
+     * [near] is how far it reaches where small letters are, and [front] what a stroke in front of the [body] needs.
      */
-    internal class Side(val line: Boolean, val end: Float, val body: Float, val near: Float, val bands: FloatArray, val kind: Int)
+    internal class Side(
+        val line: Boolean, val end: Float, val body: Float, val near: Float, val bands: FloatArray, val kind: Int, val front: Float = 0f,
+    )
 
     /** A word whose characters have their places. */
     private class Laid(val text: String, val glyphs: List<Glyph>, val at: FloatArray, val left: Side, val right: Side)
@@ -197,12 +205,12 @@ class Calligraphy(data: ByteArray) {
         val apart: Float
         if (a.line && b.line) {
             // As much from stem to stem for all letters, and always a piece of the line.
-            space = max(a.end + 0.12f * X_HEIGHT, a.body + WORD * X_HEIGHT - b.body)
+            space = max(a.end + 0.12f * X_HEIGHT, a.body + WORD * X_HEIGHT + b.front - b.body)
             apart = 90f
         } else {
             val clear = when {
                 b.line -> if (a.kind == STOP) 0.6f else 0.4f
-                b.kind == CAPITAL -> if (a.kind == STOP) 0.9f else if (a.line) 0.55f else 0.7f
+                b.kind == CAPITAL -> if (a.kind == STOP) 0.9f else 0.7f
                 else -> 0.8f
             }
             space = a.near + clear * X_HEIGHT - b.near
@@ -211,7 +219,8 @@ class Calligraphy(data: ByteArray) {
         for (i in a.bands.indices) {
             if (a.line && b.line && i in SMALL) continue
             for (j in max(0, i - 1)..min(BANDS - 1, i + 1)) {
-                val gap = a.bands[i] + apart - b.bands[j]
+                // A loop below the line must not get under the letter before.
+                val gap = a.bands[i] + (if (a.line && !b.line && j <= LOW) 400f else apart) - b.bands[j]
                 if (gap > space && gap.isFinite()) space = gap
             }
         }
@@ -276,7 +285,7 @@ class Calligraphy(data: ByteArray) {
         val end = if (toLine) at[last] + exits.getValue(list[last]) else right.max()
         return Laid(
             word, list, at,
-            Side(line, 0f, at[0] + list[0].bodyLeft, if (line) 0f else low, left, kind(word[0])),
+            Side(line, 0f, at[0] + list[0].bodyLeft, if (line) 0f else low, left, kind(word[0]), (FRONT[word[0]] ?: 0f) * X_HEIGHT),
             Side(toLine, end, at[last] + list[last].bodyRight, high, right, kind(word[last])),
         )
     }
@@ -302,6 +311,8 @@ class Calligraphy(data: ByteArray) {
         val waiting = ArrayList<Late>()
         var letter = 0
         val last = word.indices.lastOrNull { !isMark(word[it]) && !isApostrophe(word, it) } ?: -1
+        val stop = word.indexOfLast { it !in STOPS } + 1
+        ink.stop = 0
         fun putDown() {
             for (late in waiting) ink.stroke(late.stroke, late.x, late.y, late.size, true)
             waiting.clear()
@@ -326,6 +337,11 @@ class Calligraphy(data: ByteArray) {
                 continue
             }
             letter++
+            if (i == stop && i > 0) {
+                // The word is finished before them, as if they were not there.
+                putDown()
+                ink.stop = ink.rows
+            }
             if (i == 0 && laid.left.line) ink.enter(x, at, after)
             if (waiting.isNotEmpty()) {
                 // Dots and bars do not wait for the end of a long word, but for a moment when the pen is up anyway.
@@ -362,7 +378,11 @@ class Calligraphy(data: ByteArray) {
         private var middle = FloatArray(3 * 1024)
         private var joined = BooleanArray(1024)
         private var room = FloatArray(1024)
-        private var rows = 0
+        var rows = 0
+            private set
+
+        /** The row at which the marks at the end begin, 0 if there are none. */
+        var stop = 0
 
         /** Where late strokes begin and end, in rows. */
         private val late = ArrayList<IntArray>()
@@ -775,7 +795,7 @@ class Calligraphy(data: ByteArray) {
 
         fun dry(left: Side, right: Side, x: Float) = Writing(
             this@Calligraphy, corners.copyOf(8 * rows), solid.copyOf(rows), middle.copyOf(3 * rows), pace(), joined.copyOf(rows),
-            room.copyOf(rows), tailRow, freeCorners, freeMiddle, scale, left, right, x * scale, (x + right.end) * scale, -LEVEL * scale,
+            room.copyOf(rows), tailRow, freeCorners, freeMiddle, scale, left, right, x * scale, (x + right.end) * scale, -LEVEL * scale, stop,
         )
     }
 
@@ -802,6 +822,7 @@ class Calligraphy(data: ByteArray) {
         val end: Float,
         /** The height of the line between words, a little above the baseline. */
         val level: Float,
+        stop: Int,
     ) {
         private val rows = along.size
         /** Batches of rows, in arrays of their own: Canvas.drawVertices crashes with an offset and without a texture. */
@@ -831,6 +852,9 @@ class Calligraphy(data: ByteArray) {
          * letters are high 5.5 times. It changes a little with [free].
          */
         val length get() = if (rows == 0) 0f else along[rows - 1]
+
+        /** How far the pen has come before the marks at the end. 0 if there are none. */
+        val beforeStop = if (stop > 0) along[stop - 1] else 0f
 
         /** Whether the first letter grows out of the line, and the last one can grow into it. If not, they stand free. */
         val fromLine get() = before.line
@@ -1059,6 +1083,8 @@ class Calligraphy(data: ByteArray) {
         private const val BAND = 100f
         private const val BANDS = 25
         private val SMALL = 8..12
+        /** The last one below the line. */
+        private const val LOW = 6
 
         private const val CAPITAL = 0
         private const val STOP = 1
@@ -1069,6 +1095,8 @@ class Calligraphy(data: ByteArray) {
         private const val ENTRY = 397f
         /** From the last stem of a word to the first one of the next, if the line runs between them, in heights of a small letter. */
         private const val WORD = 1.45f
+        /** What letters need in addition that begin with a stroke in front of the stem, in heights of a small letter. */
+        private val FRONT = mapOf('m' to 0.25f, 'n' to 0.25f, 'r' to 0.33f, 'x' to 0.4f, 'z' to 0.34f)
         /** What an apostrophe adds between two letters. */
         private const val ROOM = 81f
 
@@ -1096,6 +1124,8 @@ class Calligraphy(data: ByteArray) {
         private const val LOOPED = "GJY"
         private const val QUOTES = "\"\u201D\u2019'"
         private const val TALL = "bdfhklt"
+        /** Marks that are added to a word when it is heard to be the last one. */
+        const val STOPS = ".,;:!?\"\u201D\u2026"
 
         private val ALIKE = mapOf(
             '\u2026' to "...", '\u201A' to ",", '\u201E' to "\u201D", '\u2032' to "'", '\u2033' to "\"", '\u00AB' to "\u201C",

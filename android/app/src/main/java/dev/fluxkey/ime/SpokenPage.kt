@@ -16,9 +16,9 @@ import kotlin.math.min
  *
  * What has left the page is forgotten. All lengths are in pixels, from the left margin and the line of the first words.
  */
-internal class SpokenPage(private val hand: () -> Calligraphy, private val type: Paint) {
+internal class SpokenPage(private val hand: () -> Calligraphy?, private val type: Paint) {
     private class Word(val text: String) {
-        /** Null if there is a character in it that the hand does not know. Then it is set in type. */
+        /** Null if there is no hand, or a character in it that the hand does not know. Then it is set in type. */
         var writing: Calligraphy.Writing? = null
         var isLaid = false
         var width = 0f
@@ -80,8 +80,11 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             way = WHOLE
         }
 
-        /** From 0 to 1 as it comes or goes. */
-        fun part(now: Long) = VoiceLine.smooth((now - since).toFloat() / takes)
+        /** From 0 to 1 as it comes. What was there before is gone by then: two words in one place cannot be read. */
+        fun come(now: Long) = VoiceLine.smooth((now - since - COME_AFTER_MS) / (CHANGE_MS - COME_AFTER_MS))
+
+        /** From 0 to 1 as it goes. */
+        fun gone(now: Long) = VoiceLine.smooth((now - since) / if (takes == CHANGE_MS) GONE_MS else takes.toFloat())
     }
 
     /** What is on the page and what the pen has yet to write, up to [at]. */
@@ -186,12 +189,12 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     val isBlank: Boolean get() = isEmpty || at == 0 && fading.isEmpty() && undone.isEmpty() && words[0].ink == 0f
 
     fun resize(newWidth: Float, newTall: Float, newPitch: Float, newRows: Int, newHair: Float) {
+        pitch = newPitch
+        hair = newHair
         if (width == newWidth && tall == newTall && rows == newRows) return
         width = newWidth
         tall = newTall
-        pitch = newPitch
         rows = newRows
-        hair = newHair
         type.textSize = newTall / 0.53f
         val all = said.words(Long.MAX_VALUE / 2)
         if (all.isNotEmpty()) stand(all)
@@ -255,6 +258,10 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
 
     /** More than one hand can do: what is missing is there all at once. */
     private fun writeRest() {
+        if (words.size - at > mostWords()) {
+            stand(said.words(Long.MAX_VALUE / 2))
+            return
+        }
         for (word in undone) fade(word, CHANGE_MS)
         undone.clear()
         for (i in at until words.size) {
@@ -310,9 +317,21 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             return
         }
         isDue = false
+        // All that was left on the page has been taken back: what comes now is its beginning.
+        if (words.isEmpty()) areFirstsMissing = false
         val written = begun()
         val first = firstInLine()
         val changes = said.changes(words.map { it.text }, written, first, areFirstsMissing, now)
+        if (areFirstsMissing && changes.isNotEmpty()) {
+            // Little of the page would be left, because the new words seem to belong to what has gone from it before.
+            val all = said.words(now)
+            val left = words.size + changes.sumOf { it.words.size - (it.until - it.from) }
+            if (2 * left < min(all.size, words.size)) {
+                stand(all)
+                for (word in words) word.since = now
+                return
+            }
+        }
         // Whatever the pen has to do with comes first. That is the last one, or two.
         var n = 0
         while (n < changes.size && changes[n].until >= written) {
@@ -439,8 +458,11 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             write(word)
             word.isLaid = true
             val before = old.getOrNull(i)
-            word.line = if (before != null && i < stay) before.line else NOWHERE
-            word.standAt(if (word.line == NOWHERE) Float.NaN else before!!.xAt(now))
+            // Into the line of the same word, or of the one that is as far on: a few words must not all go to the first line.
+            val like = old.find { SpokenWords.letters(it.text) == SpokenWords.letters(text) }
+                ?: if (old.size > change.words.size) old[(2 * i + 1) * old.size / (2 * change.words.size)] else before
+            word.line = if (like != null && i < stay) max(like.line, if (i > 0) words[change.from + i - 1].line else 0) else NOWHERE
+            word.standAt(if (word.line == NOWHERE) Float.NaN else (before?.takeIf { it.line == word.line } ?: like!!).xAt(now))
             word.appear(now, if (i == 0) before?.writing?.let { word.writing?.shared(it) } ?: 0f else 0f)
             word.isLinkKept = isLinked && i == 0
             words.add(change.from + i, word)
@@ -459,6 +481,17 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         val before = old.writing ?: return
         val after = word?.writing ?: return
         if (word.line != old.line) return
+        val added = word.text.removePrefix(old.text)
+        if (undone.size == 1 && abs(word.x - old.x) < 0.5f && old.ink >= before.length - 0.01f && after.beforeStop > 0f &&
+            old.text.last() !in Calligraphy.STOPS && added != word.text && added.all { it in Calligraphy.STOPS }
+        ) {
+            // Only a mark behind it: the word stays as it is.
+            undone.clear()
+            reach = 0f
+            word.ink = after.beforeStop
+            word.way = WHOLE
+            return
+        }
         val all = before.shared(after)
         // Too little to begin with.
         if (all < tall) return
@@ -580,7 +613,7 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private fun stand(all: List<String>) {
         empty()
         isDue = false
-        val seen = (rows * width / (1.6f * tall) / 3f).toInt() + 4
+        val seen = mostWords()
         areFirstsMissing = all.size > seen
         for (text in all.takeLast(seen)) words += Word(text)
         while (at < words.size) {
@@ -597,12 +630,15 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         forget()
     }
 
+    /** No more than that can be on the page. */
+    private fun mostWords() = (rows * width / (1.6f * tall) / 3f).toInt() + 4
+
     // ---- Where it is ----
 
     private fun write(word: Word) {
         if (word.writing != null || word.width > 0f) return
         val hand = hand()
-        if (hand.knows(word.text) && word.text.length <= Calligraphy.LONGEST) {
+        if (hand != null && hand.knows(word.text) && word.text.length <= Calligraphy.LONGEST) {
             word.writing = hand.write(word.text, tall, hair)
             // Longer than the page, it gets smaller.
             val wide = word.writing!!.right
@@ -617,7 +653,9 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     /** At the margin the line that leads to a small letter hangs out a little: the letters are what stands in a row. */
     private fun hang(word: Word): Float {
         val writing = word.writing ?: return 0f
-        return if (writing.fromLine) -0.3f * tall else -min(writing.margin, 0.8f * tall)
+        val out = if (writing.fromLine) -0.3f * tall else -min(writing.margin, 0.8f * tall)
+        // The loop of a j must not reach the edge of the screen.
+        return max(out, -1.25f * tall - writing.left)
     }
 
     private fun next(a: Word, b: Word): Float {
@@ -864,7 +902,8 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         // Without room for the next word there is nothing left to do in this line.
         if (!isResting || isOver || isDue || words.isEmpty() || now < waitsUntil) return
         val last = words[words.size - 1]
-        if (last.line == line && (isHeard && width - start < ROOM * tall || !fitsGuess(last))) {
+        val room = if (said.isFinal) ROOM else ROOM_TO_HEAR
+        if (last.line == line && (isHeard && width - start < room * tall || !fitsGuess(last))) {
             last.isFree = true
             turnTo(line + 1)
         }
@@ -935,7 +974,7 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             val isLast = word.line == last
             // The line to the next word comes with it.
             val next = if (i + 1 < at) words[i + 1] else null
-            val linkSeen = if (next == null || next.isLinkKept) 1f else next.part(now)
+            val linkSeen = if (next == null || next.isLinkKept) 1f else next.come(now)
             draw(canvas, word, if (word.isDone) WHOLE else word.ink, left, level, seen * if (isLast) 1f else above, if (isLast) flat else 0f, link(i), linkSeen)
         }
         for (i in undone.indices) {
@@ -957,7 +996,7 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private fun drawFading(canvas: Canvas, left: Float, level: Float, seen: Float, isFaint: Boolean) {
         for (i in fading.indices) {
             val word = fading[i]
-            val part = word.part(now)
+            val part = word.gone(now)
             if (part > 0.5f == isFaint) draw(canvas, word, word.ink, left, level, seen * (1f - part), 0f, word.tail)
         }
     }
@@ -969,7 +1008,7 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         // The oldest line fades as it goes.
         val most = seen * (rows - (scrolled - word.line)).coerceIn(0f, 1f)
         if (most <= 0f) return
-        val comes = if (word.isDone && !isWhole) word.part(now) else 1f
+        val comes = if (word.isDone && !isWhole) word.come(now) else 1f
         val color = shade(most * comes)
         val writing = word.writing
         val narrow = narrow[word.line and 15]
@@ -1020,7 +1059,9 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         private const val DUE_MS = 620L
 
         /** One word gives way to another, and those behind it to them. */
-        private const val CHANGE_MS = 160L
+        private const val CHANGE_MS = 180L
+        private const val GONE_MS = 80f
+        private const val COME_AFTER_MS = 60f
         private const val MOVE_MS = 200f
 
         // Words are taken away, the line grows, and then the voice is there again.
@@ -1054,8 +1095,9 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         private const val AIR = 0.3f
         private const val LEAN = 0.82f
 
-        /** Less than any word needs. */
+        /** Less than any word needs, and less than there has to be for the voice to be seen. */
         private const val ROOM = 1.5f
+        private const val ROOM_TO_HEAR = 4.2f
         private const val AHEAD = 0.8f
     }
 }
