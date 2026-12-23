@@ -16,6 +16,9 @@ enum class FieldKind {
     EMAIL,
 }
 
+/** What [InputConnectionBridge.commitSmartPunctuation] did: the text [before] the mark, and the spaces it changed. */
+data class PunctSpaces(val before: String, val tookBefore: Boolean, val addedAfter: Boolean)
+
 /** Single-IPC snapshot of text surrounding the cursor (before, after, selection flag). */
 data class SurroundingSnapshot(
     val before: String,
@@ -384,54 +387,95 @@ class InputConnectionBridge {
     }
 
     /**
-     * Replaces the previous word and the composing word with [mergedWord]. Returns false with the
-     * composing word removed if the editor does not have [oldPrevWord] there (something else was
-     * inserted since); the caller then commits the unmerged word.
+     * Replaces the previous word and the composing word [composing] with [mergedWord]. Returns false and changes nothing
+     * if the editor does not have [oldPrevWord] there (something else was inserted since); the caller then commits the
+     * unmerged word.
      */
     fun commitMergeWithPrev(
         ic: InputConnection?,
+        composing: String,
         oldPrevWord: String,
         mergedWord: String,
         appendSpace: Boolean,
     ): Boolean {
         ic ?: return false
+        val before = readBeforeWord(ic, composing, oldPrevWord.length + 4) ?: return false
+        val replaced = when {
+            endsWithWord(before, "$oldPrevWord ") -> oldPrevWord.length + 1
+            endsWithWord(before, oldPrevWord) -> oldPrevWord.length
+            else -> return false
+        }
         ic.beginBatchEdit()
         try {
             ic.setComposingText("", 1)
-            val before = ic.getTextBeforeCursor(oldPrevWord.length + 4, 0)?.toString() ?: ""
-            val replaced = when {
-                endsWithWord(before, "$oldPrevWord ") -> oldPrevWord.length + 1
-                endsWithWord(before, oldPrevWord) -> oldPrevWord.length
-                else -> return false
-            }
             ic.deleteSurroundingText(replaced, 0)
-            val out = if (appendSpace) "$mergedWord " else mergedWord
-            ic.commitText(out, 1)
-            return true
+            commitWord(ic, mergedWord, appendSpace)
         } finally {
             ic.endBatchEdit()
         }
+        return true
     }
 
     /**
-     * Commits [word] and changes the word before it from [oldPrevWord] to [newPrevWord], as one step for the app.
-     * Returns whether [oldPrevWord] was there; [word] is committed in any case.
+     * Commits [word] in place of the composing word [composing] and changes the word before it from [oldPrevWord] to
+     * [newPrevWord], as one step for the app. Returns whether [oldPrevWord] was there; [word] is committed in any case.
      */
     fun commitWordAndChangePrev(
         ic: InputConnection?,
+        composing: String,
         word: String,
         appendSpace: Boolean,
         oldPrevWord: String,
         newPrevWord: String,
     ): Boolean {
         ic ?: return false
+        val before = readBeforeWord(ic, composing, oldPrevWord.length + 4)
+        val now = before?.takeLast(oldPrevWord.length + 1)
+        // With other capitals the user has edited it since.
+        if (now == null || !now.startsWith(oldPrevWord) || !endsWithWord(before, "$oldPrevWord ")) {
+            commitWord(ic, word, appendSpace)
+            return false
+        }
         ic.beginBatchEdit()
         try {
-            commitWord(ic, word, appendSpace)
-            return changePrevWord(ic, oldPrevWord, newPrevWord, word, if (appendSpace) " " else "")
+            ic.setComposingText("", 1)
+            ic.deleteSurroundingText(now.length, 0)
+            // The space as it is in the text, which can be another one.
+            commitWord(ic, newPrevWord + now.last() + word, appendSpace)
         } finally {
             ic.endBatchEdit()
         }
+        return true
+    }
+
+    /**
+     * Up to [length] characters before the composing word, or null if the text does not end with it. To be read before
+     * an edit: inside a batch, Compose still has the text from before the batch.
+     */
+    private fun readBeforeWord(ic: InputConnection, composing: String, length: Int): String? {
+        val snap = getSurroundingSnapshot(ic, length + composing.length, 0) ?: return null
+        if (snap.hasSelection || !snap.before.endsWith(composing)) return null
+        return snap.before.dropLast(composing.length)
+    }
+
+    /**
+     * Replaces [old], which ends with the composing word if there is one, with [new] and the composing word [composing].
+     * Returns false and changes nothing if the text is another.
+     */
+    fun replaceBeforeCursor(ic: InputConnection?, old: String, new: String, composing: String): Boolean {
+        ic ?: return false
+        val snap = getSurroundingSnapshot(ic, old.length, 0) ?: return false
+        if (snap.hasSelection || !endsWithSpaceAware(snap.before, old)) return false
+        ic.beginBatchEdit()
+        try {
+            ic.finishComposingText()
+            ic.deleteSurroundingText(old.length, 0)
+            ic.commitText(new, 1)
+            if (composing.isNotEmpty()) ic.setComposingText(composing, 1)
+        } finally {
+            ic.endBatchEdit()
+        }
+        return true
     }
 
     /**
@@ -643,7 +687,7 @@ class InputConnectionBridge {
             if (before.length < 2 || !isSpaceOrNbsp(before[before.length - 1])) return false
             val charBeforeSpace = before[before.length - 2]
             val blocked = isWhitespaceOrNbsp(charBeforeSpace) ||
-                charBeforeSpace in ".?!,:;-/\\([{"
+                charBeforeSpace in ".?!,:;-/\\([{" || endsWithSmiley(before.dropLast(1))
             if (blocked) return false
             ic.deleteSurroundingText(1, 0)
             ic.commitText(". ", 1)
@@ -690,10 +734,16 @@ class InputConnectionBridge {
      *   closing brackets (`) ] }`), percent (`%`), and closing quotes (`"`).
      * - Preserves numeric formats (`3.14`, `1,000`, `10:30`) without inserting unwanted spaces.
      *
-     * Returns whether it put a space after [punct].
+     * @param afterOwnSpace the keyboard put the space before the cursor there after another mark, and the user did not
+     * press Space since. Then a closing quote goes to that mark: `"hello," they said`.
      */
-    fun commitSmartPunctuation(ic: InputConnection?, punct: String, autoSpaceAfter: Boolean): Boolean {
-        ic ?: return false
+    fun commitSmartPunctuation(
+        ic: InputConnection?,
+        punct: String,
+        autoSpaceAfter: Boolean,
+        afterOwnSpace: Boolean = false,
+    ): PunctSpaces {
+        ic ?: return PunctSpaces("", tookBefore = false, addedAfter = false)
         ic.beginBatchEdit()
         try {
             ic.finishComposingText()
@@ -703,7 +753,8 @@ class InputConnectionBridge {
             val precededByDigit = before.isNotEmpty() && before.last().isDigit()
             val endsWithAttachableSpace = before.length >= 2 &&
                 isSpaceOrNbsp(before[before.length - 1]) &&
-                (before[before.length - 2].isLetterOrDigit() || before[before.length - 2] in ")]}\"'%.?!")
+                (before[before.length - 2].isLetterOrDigit() || before[before.length - 2] in ")]}\"'%.?!" ||
+                    afterOwnSpace && before[before.length - 2] in ",;:")
 
             var retractedSpace = false
             val isClausePunct = punct in setOf(".", ",", "!", "?", ";", ":", "...")
@@ -719,6 +770,7 @@ class InputConnectionBridge {
             val suppressNumericSpace = precededByDigit && (punct == "." || punct == ":" || punct == ",")
             val addTrailingSpace = when {
                 isRawField -> false
+                punct == "." && !retractedSpace && isUnfinishedAddress(before) -> false
                 isClausePunct -> autoSpaceAfter && !suppressNumericSpace
                 isCloserOrPercent || isClosingQuote -> autoSpaceAfter && retractedSpace
                 else -> false
@@ -729,7 +781,7 @@ class InputConnectionBridge {
             }
             val out = if (addTrailingSpace) "$punct " else punct
             ic.commitText(out, 1)
-            return addTrailingSpace
+            return PunctSpaces(if (retractedSpace) before.dropLast(1) else before, retractedSpace, addTrailingSpace)
         } finally {
             ic.endBatchEdit()
         }
@@ -787,8 +839,8 @@ class InputConnectionBridge {
         }
         val trimmedEnd = before.trimEnd { isSpaceOrNbsp(it) }
         if (trimmedEnd.isEmpty()) return true
-        // No smart space follows a period here, so `foo.bar` must not become `foo.Bar`.
-        if (isRawField && trimmedEnd.length == before.length && trimmedEnd.last() != '\n') return false
+        // `foo.bar` must not become `foo.Bar`, and `p.m.` ends no sentence.
+        if (trimmedEnd.length == before.length && trimmedEnd.last() != '\n' || endsWithInitials(trimmedEnd)) return false
         val last = trimmedEnd.last()
         return last == '.' || last == '!' || last == '?' || last == '\n'
     }

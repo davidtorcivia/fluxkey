@@ -43,7 +43,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private lateinit var brain: BrainStore.Session
     private lateinit var model: LanguageModel
     private var nextWordWanted: Boolean? = null
-    private var isOpen = false
+    private var isKeyboardOpen = false
 
     private var internalEditDepth = 0
     private var lastInternalEditMs = 0L
@@ -73,6 +73,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             /** What the word before was and is, if this commit changed it and that has not been undone. */
             val retroOld: String? = null,
             val retroNew: String? = null,
+            /** The word before was joined to this one. */
+            val merged: Boolean = false,
         ) : LastAction()
         data class Punctuation(
             var currentPunct: String,
@@ -89,11 +91,21 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         data object LiteralSpace : LastAction()
         /** The keyboard put a space after this closing bracket, quote or percent sign by itself. */
         data class OwnSpace(val place: String) : LastAction()
+        /** The keyboard took back the space after a period. The text ends with [now] and a space, and would have been [split]. */
+        data class JoinedWord(val now: String, val split: String) : LastAction()
     }
 
     private var lastAction: LastAction = LastAction.None
     // Editor-truth Double Space guard: suppressed ONLY right after reverting `. ` or an external cursor move.
     private var suppressDoubleSpaceOnce: Boolean = false
+    /** The last mark with a space from the keyboard after it. Only [currentMark] knows if it still counts. */
+    private var markSpacing: MarkSpacing? = null
+    /** The word being typed stays as it is: it belongs to an address, an abbreviation or a smiley. */
+    private var isWordLiteral = false
+    /** The word being typed began right in front of a letter. */
+    private var isInFrontOfWord = false
+    /** Where the word being typed begins, if the app has told. */
+    private var composingStart = -1
     // True right after committing a trailing space so Tap #1 of the next word skips all read IPCs!
     private var knownAtCleanWordBoundary: Boolean = false
     private var hasUserSnippets: Boolean = false
@@ -123,7 +135,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         CrashGuard.onKeyboardCreated(applicationContext)
         prefs = FluxPrefs(this, forKeyboard = true)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
-        clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
+        clipboardMonitor = SmartClipboardMonitor(this, onCopied = { mainHandler.post(::onCopied) }) { prefs.clipboardGhost }.apply { start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) autofill = InlineAutofill(this, prefs, ::onAutofillPicked)
         model = LanguageModel(applicationContext, prefs, engine, onChecked = ::sayWhatIsOff)
         brainStore = BrainStore.get(this)
@@ -334,25 +346,30 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             if (prefs.debugXray) updateXrayGaussians(engine.debugGaussians())
         }
 
-        // Surface zero-clutter Smart Clipboard Ghost Chip if user copied an OTP or text in last 60s!
-        if (prefs.clipboardGhost && !icBridge.isIncognitoField) {
-            clipboardMonitor.getFreshChip()?.let { chip ->
-                currentHudAction = HudAction.PasteClipboard(chip.pasteText)
-                keyboardView?.showGhostHud(
-                    chip.displayLabel,
-                    if (chip.isOtp) "OTP" else "tap to paste",
-                    null,
-                    5000L,
-                )
-            }
-        }
-        isOpen = true
+        isKeyboardOpen = true
+        offerPaste()
         sayWhatIsOff()
+    }
+
+    /** A chip for an OTP or text that was copied in the last 60 seconds. */
+    private fun offerPaste() {
+        if (!prefs.clipboardGhost || icBridge.isIncognitoField) return
+        val chip = clipboardMonitor.getFreshChip() ?: return
+        currentHudAction = HudAction.PasteClipboard(chip.pasteText)
+        keyboardView?.showGhostHud(chip.displayLabel, if (chip.isOtp) "OTP" else "tap to paste", null, 5000L)
+    }
+
+    /** Something was copied, maybe from the message above the field. */
+    private fun onCopied() {
+        val hud = keyboardView?.hud ?: return
+        if (!isKeyboardOpen || activeRawWord.isNotEmpty()) return
+        // A correction that can still be undone comes first.
+        if (!hud.isVisible || currentHudAction is HudAction.PasteClipboard) offerPaste()
     }
 
     /** Once per crash. The guard may stop the model only after the keyboard has opened. */
     private fun sayWhatIsOff() {
-        if (!isOpen) return
+        if (!isKeyboardOpen) return
         val notice = CrashGuard.notice(applicationContext) ?: return
         currentHudAction = HudAction.None
         keyboardView?.showGhostHud(notice, "", null, 6000L)
@@ -383,7 +400,13 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             // Swipe Left deleted the first word: keep it on the undo stack.
             else -> !(mayBeOurEdit && deletedWordStack.isNotEmpty())
         }
-        if (!fieldClearedToStart && mayBeOurEdit) {
+        // The app changed the word under the keyboard's hands, for example its capitals. A late report of an older edit has
+        // another place.
+        val wordTakenOver = composingLost && newSelStart == newSelEnd && composingStart >= 0 &&
+            newSelStart == composingStart + activeRawWord.length &&
+            icBridge.readContextBeforeCursor(currentInputConnection, activeRawWord.length).equals(activeRawWord.toString(), true)
+        if (activeRawWord.isEmpty()) composingStart = -1 else if (candidatesStart >= 0) composingStart = candidatesStart
+        if (!fieldClearedToStart && !wordTakenOver && mayBeOurEdit) {
             lastTrackedCursor = newSelStart
             return
         }
@@ -454,6 +477,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 icBridge.endsWithSpaceAware(before, "${act.currentPunct} ") ||
                     icBridge.endsWithSpaceAware(before, act.currentPunct)
             LastAction.LiteralSpace -> icBridge.endsWithSpaceAware(before, " ")
+            is LastAction.JoinedWord -> icBridge.endsWithSpaceAware(before, "${act.now} ")
             else -> false
         }
     }
@@ -473,7 +497,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        isOpen = false
+        isKeyboardOpen = false
         if (activeRawWord.isNotEmpty()) {
             withInternalEdit { currentInputConnection?.finishComposingText() }
             activeRawWord.clear()
@@ -504,7 +528,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             currentHudAction = HudAction.None
             knownAtCleanWordBoundary = false
         }
+        // The next sign can be on another page than the mark before it.
+        val mark = currentMark()?.takeIf { newMode != KeyboardMode.EMOJI }
         contextEpoch++
+        mark?.epoch = contextEpoch
         if (newMode == KeyboardMode.QWERTY && activeRawWord.isEmpty() && !knownAtCleanWordBoundary) {
             refreshAutoShift()
         }
@@ -533,6 +560,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val kv = keyboardView ?: return
         // Two capitalized words can be a name.
         if (lastAction == LastAction.LiteralSpace && kv.shiftMode == ShiftMode.LOWER) startCorrectingProse(ic)
+        val mark = currentMark()
         lastAction = LastAction.None
         deletedWordStack.clear()
         suppressDoubleSpaceOnce = false
@@ -555,14 +583,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             else -> LetterCase.SHIFT
         }
         consumeOneShotShift(kv)
+        if (activeRawWord.isEmpty()) {
+            isWordLiteral = false
+            composingStart = -1
+            mark?.isAutoCapital = letterCase == LetterCase.AUTO
+        }
 
         // Zero-IPC continuous typing fast path: right after a Space/commit, skip all surrounding-text
         // reads! Otherwise use ONE single API 31+ `getSurroundingSnapshot` call (1 IPC instead of 4!).
         if (activeRawWord.isEmpty() && !midWordRawEdit && !knownAtCleanWordBoundary) {
             val snap = icBridge.getSurroundingSnapshot(ic, 96, 1)
-            val charAfter = snap?.after?.firstOrNull()
-            if (charAfter != null && (charAfter.isLetter() || charAfter == '\'') ||
-                snap != null && filledText.isContinuedAfter(snap.before)
+            isInFrontOfWord = snap?.after?.firstOrNull()?.let { it.isLetter() || it == '\'' } == true
+            val isBehindWord = snap?.before?.lastOrNull()?.let { it.isLetterOrDigit() || it == '\'' } == true
+            if (isInFrontOfWord && isBehindWord ||
+                snap != null && (filledText.isContinuedAfter(snap.before) || continuesAddress(snap.before))
             ) {
                 midWordRawEdit = true
                 engine.discardPendingObs()
@@ -599,10 +633,43 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
             return
         }
-        activeRawWord.setLength(0)
-        activeRawWord.append(raw)
-        withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+        showTypedWord(ic, mark, raw)
     }
+
+    /** [mark] is from before this key, see [currentMark]. */
+    private fun showTypedWord(ic: InputConnection, mark: MarkSpacing?, raw: String) {
+        val shown = when {
+            mark == null || !respace(ic, mark, mark.useWith(raw), raw) -> raw
+            else -> mark.shown(raw, mark.use)
+        }
+        activeRawWord.setLength(0)
+        activeRawWord.append(shown)
+        withInternalEdit { icBridge.setComposing(ic, shown) }
+    }
+
+    /**
+     * Changes the spaces around [mark] if it turns out to be something else. The word being typed becomes [raw]. Returns
+     * false if the text is not what the keyboard thinks.
+     */
+    private fun respace(ic: InputConnection, mark: MarkSpacing, use: MarkUse, raw: String): Boolean {
+        mark.epoch = contextEpoch
+        if (use != mark.use) {
+            val done = withInternalEdit {
+                icBridge.replaceBeforeCursor(ic, mark.textFor(mark.use) + activeRawWord, mark.textFor(use), mark.shown(raw, use))
+            }
+            if (!done) {
+                markSpacing = null
+                isWordLiteral = false
+                return false
+            }
+            mark.use = use
+        }
+        isWordLiteral = use != MarkUse.PUNCTUATION
+        return true
+    }
+
+    /** The mark right before what is being typed, if the space after it is still only the keyboard's idea. */
+    private fun currentMark(): MarkSpacing? = markSpacing?.takeIf { it.epoch == contextEpoch }
 
     /** The next letter goes to [prefix], which was in the text already and is composing now. */
     private fun continueWord(prefix: String, precedingContext: String, nowMs: Long) {
@@ -611,6 +678,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         engine.seedPrefix(prefix, precedingContext, nowMs)
         activeRawWord.setLength(0)
         activeRawWord.append(prefix)
+        isWordLiteral = false
     }
 
     /** Turns correction on in a literal field once the user is clearly writing a sentence, and remembers that. */
@@ -701,6 +769,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return
 
         if (swallowHabitSpace(ic)) {
+            markSpacing = null
             suppressDoubleSpaceOnce = false
             returnToQwertyIfInSymbols()
             return
@@ -793,6 +862,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return null
         // The switch in the settings can change while the keyboard is open.
         updateNextWordWanted()
+        if (isWordLiteral || isInFrontOfWord && trailing.isEmpty()) {
+            commitAsTyped(ic, appendSpace)
+            return null
+        }
+        val composing = activeRawWord.toString()
         val res = engine.commitWord(nowMs)
         activeRawWord.clear()
         deletedWordStack.clear()
@@ -810,7 +884,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         var appliedRetroNew: String? = null
         if (res.merged && res.mergedOld.isNotEmpty()) {
             val merged = withInternalEdit {
-                icBridge.commitMergeWithPrev(ic, res.mergedOld, res.committed, appendSpace)
+                icBridge.commitMergeWithPrev(ic, composing, res.mergedOld, res.committed, appendSpace)
             }
             if (!merged) {
                 commitUnmerged(ic, res, appendSpace)
@@ -818,7 +892,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
         } else if (res.retroOld != null && res.retroNew != null && !filledText.startsToken(res.retroOld)) {
             val changed = withInternalEdit {
-                icBridge.commitWordAndChangePrev(ic, res.committed, appendSpace, res.retroOld, res.retroNew)
+                icBridge.commitWordAndChangePrev(ic, composing, res.committed, appendSpace, res.retroOld, res.retroNew)
             }
             if (changed) {
                 appliedRetroOld = res.retroOld
@@ -845,6 +919,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             trailing = trailing,
             retroOld = appliedRetroOld,
             retroNew = appliedRetroNew,
+            merged = res.merged,
         )
         lastAction = if (res.snippet) LastAction.None else committedAction
 
@@ -892,6 +967,31 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         return if (res.snippet) null else committedAction
     }
 
+    /** Ends the word being typed without a correction, and nothing is learned from it. */
+    private fun commitAsTyped(ic: InputConnection, appendSpace: Boolean) {
+        val word = activeRawWord.toString()
+        activeRawWord.clear()
+        deletedWordStack.clear()
+        engine.clearWord()
+        engine.discardPendingObs()
+        withInternalEdit {
+            ic.finishComposingText()
+            if (appendSpace) ic.commitText(" ", 1)
+        }
+        rereadContext()
+        val mark = markSpacing.takeIf { isWordLiteral && it?.use == MarkUse.IN_WORD }
+        lastAction = if (mark != null && appendSpace) {
+            LastAction.JoinedWord(mark.textFor(MarkUse.IN_WORD) + word, mark.textFor(MarkUse.PUNCTUATION) + mark.shownAfterSpace(word))
+        } else {
+            LastAction.None
+        }
+        markSpacing = null
+        currentHudAction = HudAction.None
+        contextEpoch++
+        knownAtCleanWordBoundary = appendSpace
+        if (appendSpace) setAutoShiftKnown(false)
+    }
+
     /**
      * The engine merged this word into the previous one, but something it did not see (a number, a paste)
      * stands between them. Commits the word alone and tells the engine what the text really is.
@@ -911,6 +1011,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onSymbolTap(text: String) {
         val ic = currentInputConnection ?: return
+        val mark = currentMark()
+        val afterOwnSpace = ownSpace() != null && (lastAction as? LastAction.Punctuation)?.spaceSwallowed != true
         suppressDoubleSpaceOnce = false
         deletedWordStack.clear()
         contextEpoch++
@@ -936,9 +1038,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             if (activeRawWord.isNotEmpty() && !activeRawWord.endsWith('\'')) {
                 knownAtCleanWordBoundary = false
                 val (raw, _) = engine.pushApostrophe()
-                activeRawWord.setLength(0)
-                activeRawWord.append(raw)
-                withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+                // "example.com's"
+                mark?.settleJoined()
+                showTypedWord(ic, mark, raw)
                 lastAction = LastAction.None
                 currentHudAction = HudAction.None
                 returnToQwertyIfInSymbols()
@@ -951,9 +1053,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val prevWasDigit = activeRawWord.isEmpty() && !knownAtCleanWordBoundary && icBridge.isPrecededByDigit(ic)
         val isSentenceEnd = text in SENTENCE_ENDS
         val isClausePunct = text in setOf(".", ",", "!", "?", ";", ":")
-        val isSmartSpaceSymbol = isClausePunct || text in setOf(")", "]", "}", "%", "\"")
+        val isSmiley = mark != null && isPartOfSmiley(ic, mark, text)
+        if (mark != null && !isWordLiteral && activeRawWord.isNotEmpty()) {
+            // The word may show only now that it is one: "p.m." and "john.smith@".
+            val word = activeRawWord.toString()
+            if (respace(ic, mark, mark.useWith(word + text), word) && isWordLiteral) {
+                activeRawWord.setLength(0)
+                activeRawWord.append(mark.shown(word, mark.use))
+            }
+        }
+        val isSmartSpaceSymbol = !isSmiley && (isClausePunct || text in setOf(")", "]", "}", "%", "\""))
 
         val keepsWord = activeRawWord.isNotEmpty() && !isSmartSpaceSymbol
+        if (!isSmiley) markSpacing = null
+        val typedWord = activeRawWord.toString()
         val priorCommitted = if (activeRawWord.isNotEmpty()) {
             if (isSmartSpaceSymbol) {
                 val trailStr = if (isClausePunct && !icBridge.isRawField) "$text " else text
@@ -971,10 +1084,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         noteTextBefore(text)
         if (isSmartSpaceSymbol) {
-            val addedSpace = withInternalEdit {
-                icBridge.commitSmartPunctuation(ic, text, autoSpaceAfter = !icBridge.isRawField)
+            val spaces = withInternalEdit {
+                icBridge.commitSmartPunctuation(ic, text, autoSpaceAfter = !icBridge.isRawField, afterOwnSpace)
             }
-            val ownSpace = if (addedSpace) icBridge.readPlace(ic) else null
+            val ownSpace = if (spaces.addedAfter) icBridge.readPlace(ic) else null
             if (isClausePunct) {
                 val idx = PUNCT_CYCLE.indexOf(text).coerceAtLeast(0)
                 lastAction = LastAction.Punctuation(
@@ -987,12 +1100,13 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     ownSpace = ownSpace,
                 )
                 currentHudAction = if (priorCommitted?.retroNew != null) HudAction.Undo else HudAction.CycleCandidate
-                val endsSentence = isSentenceEnd && !prevWasDigit && !icBridge.isRawField
+                val endsSentence = isSentenceEnd && spaces.addedAfter && !endsWithInitials(spaces.before + text)
                 if (endsSentence) {
                     engine.resetSentence()
                 }
-                knownAtCleanWordBoundary = !wasMidWordEdit && !icBridge.isRawField && !(prevWasDigit && text in setOf(".", ":", ","))
+                knownAtCleanWordBoundary = !wasMidWordEdit && spaces.addedAfter
                 setAutoShiftKnown(endsSentence) // Zero-IPC!
+                if (spaces.addedAfter) watchMark(text, spaces, typedWord, priorCommitted)
             } else {
                 lastAction = ownSpace?.let(LastAction::OwnSpace) ?: LastAction.None
                 currentHudAction = HudAction.None
@@ -1001,10 +1115,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
         } else {
             withInternalEdit { ic.commitText(text, 1) }
-            if (keepsWord) rereadContext()
+            if (keepsWord || isSmiley) rereadContext()
             lastAction = LastAction.None
             currentHudAction = HudAction.None
             knownAtCleanWordBoundary = false
+            if (isSmiley) mark!!.signs += text
         }
 
         val shouldReturnToLetters = when {
@@ -1017,9 +1132,31 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
     }
 
+    /**
+     * True if [text] is or may become a part of the smiley that [mark] began. It then follows as it is, but if the mark
+     * was only punctuation after all, its spaces come back.
+     */
+    private fun isPartOfSmiley(ic: InputConnection, mark: MarkSpacing, text: String): Boolean {
+        if (mark.mark == '.' || activeRawWord.isNotEmpty() || text in PUNCT_CYCLE && text != "-") return false
+        val use = mark.useWith(text)
+        return respace(ic, mark, use, "") && (use != MarkUse.PUNCTUATION || MarkSpacing.isNose(mark.signs + text))
+    }
+
+    /** The keyboard has put a space after [text]. What is typed next may show that it does not belong there. */
+    private fun watchMark(text: String, spaces: PunctSpaces, typedWord: String, committed: LastAction.CommittedWord?) {
+        val token = spaces.before.takeLastWhile { !it.isWhitespace() && it != '\u00A0' }
+        // Addresses and abbreviations are no words, so there the correction of the word before goes as well.
+        val word = committed?.takeIf { !it.merged && !spaces.tookBefore && token.endsWith(it.currentWord) }?.currentWord.orEmpty()
+        val typed = if (word.isEmpty()) "" else typedWord
+        markSpacing = MarkSpacing(text.first(), token.dropLast(word.length) + typed, word, typed, spaces.tookBefore)
+            .takeIf { text == "." || text == ":" || text == ";" }
+            ?.also { it.epoch = contextEpoch }
+    }
+
     override fun onBackspaceTap(fromRepeat: Boolean) {
         if (fromRepeat) haptics.tap()
         val ic = currentInputConnection ?: return
+        val mark = currentMark()
         suppressDoubleSpaceOnce = false
         knownAtCleanWordBoundary = false
         lastAction = LastAction.None
@@ -1029,9 +1166,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         if (activeRawWord.isNotEmpty()) {
             val (raw, _) = engine.popTap()
-            activeRawWord.setLength(0)
-            activeRawWord.append(raw)
-            withInternalEdit { icBridge.setComposing(ic, activeRawWord.toString()) }
+            // "example.com" loses its last letter, and not more.
+            mark?.settleJoined()
+            showTypedWord(ic, mark, raw)
+            if (activeRawWord.isEmpty() && mark?.use == MarkUse.IN_WORD) markSpacing = null
             if (activeRawWord.isEmpty()) {
                 val before = icBridge.readContextBeforeCursor(ic, 96)
                 syncLastActionFromText(before, showHud = true)
@@ -1151,6 +1289,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (activeRawWord.isNotEmpty()) {
             commitCurrentWord(appendSpace = true, trailing = " ", nowMs = SystemClock.uptimeMillis())
         }
+        markSpacing = null
 
         if (lastAction == LastAction.None) {
             syncLastActionFromLattice(ic, showHud = false)
@@ -1195,6 +1334,18 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     override fun onSwipeUpUndoOrLearn(topRowDigit: String?) {
         val ic = currentInputConnection ?: return
         suppressDoubleSpaceOnce = false
+        val mark = currentMark()?.takeIf { it.use == MarkUse.IN_WORD && activeRawWord.isNotEmpty() }
+        if (mark != null) {
+            // The period did end a sentence.
+            mark.isSettled = true
+            val word = mark.shownAfterSpace(activeRawWord.toString())
+            respace(ic, mark, MarkUse.PUNCTUATION, word)
+            activeRawWord.setLength(0)
+            activeRawWord.append(word)
+            haptics.learnOrUndo()
+            return
+        }
+        markSpacing = null
 
         // 1. Mid-word Swipe Up -> commit literal word and learn it!
         if (activeRawWord.isNotEmpty()) {
@@ -1308,6 +1459,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     keyboardView?.showGhostHud("Reverted period", "", null, 1200L)
                     return
                 }
+            }
+            is LastAction.JoinedWord -> {
+                if (withInternalEdit { icBridge.replaceLastCommittedWord(ic, act.now, act.split) }) {
+                    haptics.learnOrUndo()
+                    rereadContext()
+                    contextEpoch++
+                }
+                lastAction = LastAction.None
+                return
             }
             else -> {}
         }

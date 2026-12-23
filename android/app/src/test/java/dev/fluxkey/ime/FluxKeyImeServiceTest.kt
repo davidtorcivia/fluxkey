@@ -1,6 +1,8 @@
 package dev.fluxkey.ime
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.inputmethodservice.InputMethodService
@@ -46,7 +48,9 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w411dp-h891dp-xxhdpi")
-class FluxKeyImeServiceTest {
+open class FluxKeyImeServiceTest {
+    /** The kind of [FakeEditor] to type into. */
+    protected open val queued get() = false
     private val app: Application = RuntimeEnvironment.getApplication()
     private lateinit var controller: ServiceController<FluxKeyImeService>
     private lateinit var ime: FluxKeyImeService
@@ -134,7 +138,7 @@ class FluxKeyImeServiceTest {
         open(field(type, pkg).apply { fieldId = id }, text)
 
     private fun open(info: EditorInfo, text: String = "") {
-        ed = FakeEditor(app, text)
+        ed = FakeEditor(app, text, queued)
         info.initialSelStart = ed.selStart
         info.initialSelEnd = ed.selEnd
         ime.onCreateInputMethodInterface().startInput(ed.ic, info)
@@ -906,6 +910,219 @@ class FluxKeyImeServiceTest {
         assertTrue(ed.toString(), ed.toString().endsWith(" the |"))
     }
 
+    // --- Marks that are no punctuation
+
+    /** Types keys in three ways and compares with the text that belongs to them. Marks are typed on the page where they are. */
+    private fun checkTyped(vararg table: Pair<String, String>) {
+        val wrong = LinkedHashSet<String>()
+        for ((keys, want) in table) for (way in listOf("quietly", "with reports", "with late reports")) {
+            open()
+            for (c in keys) {
+                val key = {
+                    if (c !in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.,'\n ") kv.setMode(KeyboardMode.SYMBOLS_1)
+                    type(c.toString())
+                    if (c.isLetter() || c == ' ') kv.setMode(KeyboardMode.QWERTY)
+                }
+                when (way) {
+                    "quietly" -> key()
+                    "with reports" -> report { key() }
+                    else -> report(200) { key() }
+                }
+            }
+            if (ed.toString() != want) wrong += "$keys-> $ed"
+        }
+        assertEquals("", wrong.joinToString("; "))
+    }
+
+    @Test fun `smileys, addresses and abbreviations stay in one piece, sentences do not`() {
+        checkTyped(
+            // Smileys
+            "hello :)" to "Hello :)|",
+            "hello :) " to "Hello :) |",
+            "hello:) ok " to "Hello:) ok |",
+            "hello ;) ok " to "Hello ;) ok |",
+            "hello :( " to "Hello :( |",
+            "hello :-) " to "Hello :-) |",
+            "hello ;-) " to "Hello ;-) |",
+            "hello :'( " to "Hello :'( |",
+            "hello :/ " to "Hello :/ |",
+            "hello :| " to "Hello :| |",
+            "hello :* " to "Hello :* |",
+            "hello :)) " to "Hello :)) |",
+            "hello :D" to "Hello :D|",
+            "hello :D " to "Hello :D |",
+            "hello :P " to "Hello :P |",
+            "hello :p " to "Hello :p |",
+            "hello ;D " to "Hello ;D |",
+            "hello :-D " to "Hello :-D |",
+            "hello :O " to "Hello :O |",
+            "hello :D! ok " to "Hello :D! Ok |",
+            "hello <3 " to "Hello <3 |",
+            "ok! :) " to "Ok! :) |",
+            "ok. :) thanks " to "Ok. :) thanks |",
+            "really?:) " to "Really? :) |",
+            "at 5 :) " to "At 5 :) |",
+            "so (sure ;)) " to "So (sure ;)) |",
+            ":) hello " to ":) hello |",
+            "sad :(. ok " to "Sad :(. Ok |",
+            "teh :) " to "The :) |",
+            // Addresses and files
+            "example.com" to "Example.com|",
+            "example.com " to "Example.com |",
+            "see www.google.com now " to "See www.google.com now |",
+            "see www.guardian.co.uk now " to "See www.guardian.co.uk now |",
+            "see github.com/foo now " to "See github.com/foo now |",
+            "see github.io/foo now " to "See github.io/foo now |",
+            "see https://example.org/teh now " to "See https://example.org/teh now |",
+            "mail me@example.com now " to "Mail me@example.com now |",
+            "mail john.smith@example.com now " to "Mail john.smith@example.com now |",
+            "mail me@example.com. thanks " to "Mail me@example.com. Thanks |",
+            "see www.google.com. thanks " to "See www.google.com. Thanks |",
+            "see example.com, ok " to "See example.com, ok |",
+            "open file.txt now " to "Open file.txt now |",
+            "open song.mp3 now " to "Open song.mp3 now |",
+            "open index.html now " to "Open index.html now |",
+            "example.com's page " to "Example.com's page |",
+            "the .com bubble " to "The .com bubble |",
+            // Abbreviations
+            "at 5 p.m. today " to "At 5 p.m. today |",
+            "at 5 p.m today " to "At 5 p.m today |",
+            "at 5p.m. today " to "At 5p.m. today |",
+            "3 a.m. ok " to "3 a.m. ok |",
+            "e.g. this " to "E.g. this |",
+            "so e.g. this " to "So e.g. this |",
+            "so i.e. this " to "So i.e. this |",
+            "the U.S. is " to "The U.S. is |",
+            "the U.K. is " to "The U.K. is |",
+            "John a.k.a. teh " to "John a.k.a. the |",
+            "J.K.Smith " to "J.K. Smith |",
+            "Ph.D. student " to "Ph.D. Student |",
+            "J.K. Smith " to "J.K. Smith |",
+            // Quotes
+            "\"hello,\" they said " to "\"hello,\" they said |",
+            "\"hello;\" they said " to "\"hello;\" they said |",
+            "\"hello:\" they said " to "\"hello:\" they said |",
+            "\"hello.\" they said " to "\"hello.\" they said |",
+            "they said, \"hello\" " to "They said, \"hello\" |",
+            "they said:\"hello\" " to "They said: \"hello\" |",
+            // Numbers
+            "its 5:30 now " to "It's 5:30 now |",
+            "its 5.30 now " to "It's 5.30 now |",
+            "it is 3.14 or 1,000 or 1,234.50 " to "It is 3.14 or 1,000 or 1,234.50 |",
+            "costs $5.50 each " to "Costs $5.50 each |",
+            // Ordinary sentences
+            "hello.how are you " to "Hello. How are you |",
+            "hello. how are you " to "Hello. How are you |",
+            "hello , ok " to "Hello, ok |",
+            "teh wolrd,ok " to "The world, ok |",
+            "note: (optional) ok " to "Note: (optional) ok |",
+            "note:(optional) ok " to "Note: (optional) ok |",
+            "note :(optional) ok " to "Note: (optional) ok |",
+            "note:(3 things) " to "Note: (3 things) |",
+            "note: *bold* " to "Note: *bold* |",
+            "time: dinner " to "Time: dinner |",
+            "time:dinner " to "Time: dinner |",
+            "time :dinner " to "Time: dinner |",
+            "time:Dinner " to "Time: Dinner |",
+            "time :Dinner " to "Time: Dinner |",
+            "answer:D " to "Answer: D |",
+            "ok. net result " to "Ok. Net result |",
+            "ok.net result " to "Ok. Net result |",
+            "ok.come here " to "Ok. Come here |",
+            "ok.organize it " to "Ok. Organize it |",
+            "ok. com " to "Ok. Com |",
+            "got it.PDF attached " to "Got it. PDF attached |",
+            "plan b.then we go " to "Plan b. Then we go |",
+            "plan b.i agree " to "Plan b. I agree |",
+            "plan a.maybe later " to "Plan a. Maybe later |",
+            "i like it.a lot " to "I like it. A lot |",
+            "yes... ok " to "Yes... Ok |",
+            "what?! ok " to "What?! Ok |",
+            "at 10! ok " to "At 10! Ok |",
+            "hello - there " to "Hello - there |",
+            "and/or " to "And/or |",
+            "hello  " to "Hello. |",
+            "hello :)  " to "Hello :)  |",
+            "at 5 p.m. " to "At 5 p.m. |",
+            "hello :)\n" to "Hello :)|",
+            "example.com\n" to "Example.com|",
+        )
+    }
+
+    @Test fun `what the app gets when it sends the text itself`() {
+        for ((keys, want) in listOf("see example.com" to "See example.com|", "ok :D" to "Ok :D|", "till 5 p.m" to "Till 5 p.m|")) {
+            checkTyped(keys to want)
+            ed.ic.finishComposingText()
+            assertEquals(want, ed.toString())
+        }
+    }
+
+    @Test fun `backspace after a mark was joined takes one letter`() {
+        for ((keys, deletes, more, want) in listOf(
+            listOf("example.con", "1", "m ", "Example.com |"),
+            listOf("example.com", "1", "", "Example.co|"),
+            listOf("example.com", "1", "m ", "Example.com |"),
+            listOf("example.com", "3", "", "Example.|"),
+            listOf("example.com", "3", "org ", "Example.org |"),
+            listOf("example.com ", "1", "", "Example.com|"),
+            listOf("example.com ", "3", "m ", "Example.cm |"),
+            listOf("example.", "1", "teh ", "Example.teh |"),
+            listOf("hello :)", "1", "", "Hello :|"),
+            listOf("hello :)", "1", "( ", "Hello :( |"),
+            listOf("hello :D", "1", ") ", "Hello :) |"),
+            listOf("p.m.", "1", " ok ", "P.m. ok |"),
+        )) {
+            open()
+            type(keys)
+            repeat(deletes.toInt()) { ime.onBackspaceTap(false) }
+            type(more)
+            assertEquals("$keys -$deletes +$more", want, ed.toString())
+        }
+    }
+
+    @Test fun `swipe up brings the space after the period back`() {
+        open()
+        type("ok.com")
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("Ok. Com|", ed.toString())
+        type("e in ")
+        assertEquals("Ok. Come in |", ed.toString())
+        open()
+        type("ok.com ")
+        assertEquals("Ok.com |", ed.toString())
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("Ok. Com |", ed.toString())
+        // Swipe Right ends a word like Space.
+        open()
+        type("see example.org")
+        ime.onSwipeRightSpace(SystemClock.uptimeMillis())
+        type("now ")
+        assertEquals("See example.org now |", ed.toString())
+    }
+
+    @Test fun `an address is not corrected, not learned and no context for corrections`() {
+        startClean()
+        open()
+        type("see fluxkey.com and teh@wolrd.org now ")
+        assertEquals("See fluxkey.com and teh@wolrd.org now |", ed.toString())
+        assertFalse(learnedWords().any { it.lowercase() in setOf("fluxkey", "com", "wolrd", "org") })
+    }
+
+    @Test fun `other fields keep marks as they were`() {
+        for (type in listOf(
+            TEXT or InputType.TYPE_TEXT_VARIATION_URI, TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, TEXT or NO_SUGGESTIONS,
+        )) for (keys in listOf("www.google.com", "me@example.com", "a :) b", "p.m. x", "note:(x)")) {
+            open(type)
+            type(keys)
+            assertEquals("$keys|", ed.toString())
+        }
+        // Search boxes are corrected, so addresses matter there.
+        open(field(TEXT or InputType.TYPE_TEXT_FLAG_AUTO_COMPLETE, options = EditorInfo.IME_ACTION_SEARCH))
+        type("example.com\n")
+        assertEquals("Example.com|", ed.toString())
+    }
+
     // --- The space the keyboard adds after punctuation
 
     @Test fun `a space pressed out of habit after punctuation is not doubled`() {
@@ -946,7 +1163,7 @@ class FluxKeyImeServiceTest {
         }
         check("at 10. |", "at 10", ".") {}
         check("at 10.30 |", "at 10", ".30") {}
-        check("Hello.X |", keys = "hello.") { ime.onBackspaceTap(); type("x") }
+        check("Hello.x |", keys = "hello.") { ime.onBackspaceTap(); type("x") }
         check("Hello. |", keys = "hello.") { ime.onBackspaceTap() }
         // The user looked elsewhere and came back.
         check("Hello.  |", keys = "hello.") {
@@ -1598,6 +1815,38 @@ class FluxKeyImeServiceTest {
         assertEquals("me@example.com 482913|", ed.toString())
     }
 
+    private fun copy(text: String) {
+        (app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("", text))
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test fun `what is copied while the keyboard is open can be pasted`() {
+        // Clip timestamps come from Robolectric's clock, which starts near 0.
+        later(System.currentTimeMillis() - SystemClock.uptimeMillis() - 5000)
+        open()
+        type("to ")
+        copy("123 Main Street")
+        assertTrue(hud(), hud().startsWith("Paste \"123 Main Street\""))
+        ime.onHudPillTap()
+        assertEquals("To 123 Main Street|", ed.toString())
+        // Not in the middle of a word, not over a correction, not in private fields and not once the keyboard is closed.
+        type(" hel")
+        copy("one")
+        assertFalse(hud(), "Paste" in hud())
+        type("lo teh ")
+        copy("two")
+        assertTrue(hud(), hud().startsWith("the"))
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        kv.clearGhostHud()
+        copy("three")
+        assertEquals(" | ", hud())
+        open()
+        kv.clearGhostHud()
+        ime.onFinishInputView(false)
+        copy("four")
+        assertEquals(" | ", hud())
+    }
+
     @Test fun `a hint about the last word goes when the cursor moves away`() {
         open()
         report { type("hello teh ") }
@@ -1672,6 +1921,46 @@ class FluxKeyImeServiceTest {
     }
 
     // --- Cursor reports
+
+    @Test fun `words inserted in front of a word are corrected`() {
+        open(text = "I like |cats")
+        type("teh bgi ")
+        assertEquals("I like the big |cats", ed.toString())
+        open(text = "|cats")
+        type("teh ")
+        assertEquals("The |cats", ed.toString())
+        // A letter that belongs to the word stays as it is, however the user goes on.
+        for (leave in listOf<() -> Unit>(
+            { report(400) { ed.ic.setSelection(5, 5) } },
+            { ime.onEnterTap() },
+            { ime.onFinishInputView(true) },
+        )) {
+            open(text = "say |ello")
+            report { type("h") }
+            later(1000)
+            leave()
+            assertEquals("say hello", ed.buffer.toString())
+            open(text = "so |thing")
+            type("sme")
+            leave()
+            assertEquals("so smething", ed.buffer.toString())
+        }
+        assertFalse(learnedWords().any { it in setOf("h", "sme") })
+        // Inside a word nothing is corrected, as before.
+        open(text = "I li|ke")
+        type("teh ")
+        assertEquals("I liteh |ke", ed.toString())
+    }
+
+    @Test fun `a word that the app changes while it is typed is not doubled`() {
+        for (delay in listOf(5L, 50L, 400L)) {
+            open()
+            report { type("hel") }
+            report(delay) { ed.set("Hel|") }
+            type("lo ")
+            assertEquals("changed after $delay ms", "Hello |", ed.toString())
+        }
+    }
 
     @Test fun `letter goes to the cursor inside the composing word`() {
         open()

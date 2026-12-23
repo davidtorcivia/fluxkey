@@ -18,8 +18,10 @@ private const val MULTI_LINE = InputType.TYPE_TEXT_FLAG_MULTI_LINE
 private const val WEB = InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT
 
 @RunWith(RobolectricTestRunner::class)
-class InputConnectionBridgeTest {
-    private val ed = FakeEditor(RuntimeEnvironment.getApplication())
+open class InputConnectionBridgeTest {
+    /** The kind of [FakeEditor] to run against. */
+    protected open val queued get() = false
+    private val ed by lazy { FakeEditor(RuntimeEnvironment.getApplication(), queued = queued) }
     private val ic get() = ed.ic
     private val bridge = InputConnectionBridge().apply { onStartInput(field(TEXT)) }
 
@@ -320,6 +322,10 @@ class InputConnectionBridgeTest {
             assertTrue(caps(type, "really? "))
             assertTrue(caps(type, "one\n"))
             assertFalse(caps(type, "hello    "))
+            // Without a space, or after an abbreviation, no sentence has ended.
+            assertFalse(caps(type, "example."))
+            assertFalse(caps(type, "at 5 p.m. "))
+            assertTrue(caps(type, "at 5 pm. "))
         }
     }
 
@@ -419,7 +425,7 @@ class InputConnectionBridgeTest {
             ed.set(start)
             ic.setComposingText("gp", 1)
             ed.batches.clear()
-            assertEquals(changed, bridge.commitWordAndChangePrev(ic, "go", appendSpace = true, "too", "to"))
+            assertEquals(changed, bridge.commitWordAndChangePrev(ic, "gp", "go", appendSpace = true, "too", "to"))
             assertEquals(want, ed.toString())
             assertEquals(listOf(want), ed.batches)
         }
@@ -428,15 +434,15 @@ class InputConnectionBridgeTest {
     @Test fun `merge replaces both words`() {
         ed.set("please for |")
         ic.setComposingText("get", 1)
-        assertTrue(bridge.commitMergeWithPrev(ic, "for", "forget", appendSpace = true))
+        assertTrue(bridge.commitMergeWithPrev(ic, "get", "for", "forget", appendSpace = true))
         assertEquals("please forget |", ed.toString())
     }
 
     @Test fun `merge is refused if the previous word is not there`() {
         ed.set("for 5 |")
         ic.setComposingText("get", 1)
-        assertFalse(bridge.commitMergeWithPrev(ic, "for", "forget", appendSpace = true))
-        assertEquals("for 5 |", ed.toString())
+        assertFalse(bridge.commitMergeWithPrev(ic, "get", "for", "forget", appendSpace = true))
+        assertEquals("for 5 get|", ed.toString())
     }
 
     @Test fun `replace last word keeps the trailing text`() {
@@ -451,7 +457,7 @@ class InputConnectionBridgeTest {
 
     @Test fun `punctuation at the end of the text`() {
         ed.set("hello |")
-        assertTrue(bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true))
+        assertEquals(PunctSpaces("hello", tookBefore = true, addedAfter = true), bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true))
         assertEquals("hello, |", ed.toString())
         val place = bridge.readPlace(ic)
         assertTrue(bridge.isAtPlace(ic, place))
@@ -475,7 +481,7 @@ class InputConnectionBridgeTest {
 
     @Test fun `punctuation in numbers and raw fields adds no space`() {
         ed.set("3|")
-        assertFalse(bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true))
+        assertEquals(PunctSpaces("3", tookBefore = false, addedAfter = false), bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true))
         assertEquals("3.|", ed.toString())
         val literal = on(TEXT or NO_SUGGESTIONS)
         ed.set("foo |")
