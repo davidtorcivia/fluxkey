@@ -77,3 +77,6 @@ python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq t
 
 ## Word lists
 The dictionary is merged from [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (subtitles) and Robyn Speer's [wordfreq](https://github.com/rspeer/wordfreq) and may be shared under CC BY-SA 4.0. All sources and licences are in [`word-lists.txt`](android/app/src/main/assets/word-lists.txt), which is also in the APK. To give a word a capital or to keep it out, edit [`training/words`](training/words) and run `training/setup_models.sh`.
+
+## License
+FluxKey is free software under the [GNU General Public License, version 3](LICENSE). The word lists above and the optional downloads have licences of their own.
