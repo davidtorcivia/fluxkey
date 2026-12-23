@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 #[cfg(target_os = "android")]
-use android::Session;
+use hint::Session;
 
 /// Only Android has more to offer.
 #[cfg(not(target_os = "android"))]
@@ -64,44 +64,59 @@ fn schedule() {
     }
 }
 
-#[cfg(target_os = "android")]
-mod android {
-    use std::ffi::{c_char, c_int, c_void};
+#[cfg(any(target_os = "android", test))]
+mod hint {
+    use std::ffi::{c_int, c_void};
+    use std::ptr::NonNull;
     use std::time::Duration;
 
-    /// How long a burst of work should take. The system raises the clock when it takes longer and may lower it
-    /// when it takes much less. A call is one pass of a few milliseconds, so this asks for all there is: every
-    /// millisecond counts between the last letter and Space, and there are only a few calls per word.
-    const TARGET: Duration = Duration::from_millis(2);
-
-    const RTLD_NOW: c_int = 2;
-
-    extern "C" {
-        fn gettid() -> i32;
-        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
-        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
-    }
-
     // android/performance_hint.h, API 33. Looked up by name because the app also runs on API 29.
-    type GetManager = unsafe extern "C" fn() -> *mut c_void;
-    type CreateSession = unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
     type Report = unsafe extern "C" fn(*mut c_void, i64) -> c_int;
     type Close = unsafe extern "C" fn(*mut c_void);
 
+    /// Always a real one: reporting to or closing a null session ends the process.
     pub struct Session {
-        session: *mut c_void,
+        session: NonNull<c_void>,
         report: Report,
         close: Close,
     }
 
     impl Session {
+        /// `None` if the system refused, which it does on phones without support for this.
+        ///
+        /// # Safety
+        /// `session` is null or open, and the functions are those of the header.
+        pub unsafe fn new(session: *mut c_void, report: Report, close: Close) -> Option<Self> {
+            // Not `then_some`: it would make a session even of null, and closing that is what `drop` does.
+            NonNull::new(session).map(|session| Self { session, report, close })
+        }
+
         pub fn report(&self, time: Duration) {
             let nanos = i64::try_from(time.as_nanos()).unwrap_or(i64::MAX).max(1);
             // SAFETY: the session is open until `drop`.
-            unsafe { (self.report)(self.session, nanos) };
+            unsafe { (self.report)(self.session.as_ptr(), nanos) };
         }
 
+        #[cfg(target_os = "android")]
         pub fn open() -> Option<Self> {
+            use std::ffi::c_char;
+
+            /// How long a burst of work should take. The system raises the clock when it takes longer and may lower it
+            /// when it takes much less. A call is one pass of a few milliseconds, so this asks for all there is: every
+            /// millisecond counts between the last letter and Space, and there are only a few calls per word.
+            const TARGET: Duration = Duration::from_millis(2);
+
+            const RTLD_NOW: c_int = 2;
+
+            extern "C" {
+                fn gettid() -> i32;
+                fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+                fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+            }
+
+            type GetManager = unsafe extern "C" fn() -> *mut c_void;
+            type CreateSession = unsafe extern "C" fn(*mut c_void, *const i32, usize, i64) -> *mut c_void;
+
             // SAFETY: the types above are those of the header, and each pointer is checked for null. The
             // library is never closed, so the functions stay valid.
             unsafe {
@@ -122,7 +137,7 @@ mod android {
                     return None;
                 }
                 let session = create(manager, &gettid(), 1, TARGET.as_nanos() as i64);
-                (!session.is_null()).then_some(Self { session, report, close })
+                Self::new(session, report, close)
             }
         }
     }
@@ -130,7 +145,43 @@ mod android {
     impl Drop for Session {
         fn drop(&mut self) {
             // SAFETY: opened in `open`, closed once.
-            unsafe { (self.close)(self.session) };
+            unsafe { (self.close)(self.session.as_ptr()) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hint::Session;
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Duration;
+
+    static REPORTS: AtomicU32 = AtomicU32::new(0);
+    static CLOSES: AtomicU32 = AtomicU32::new(0);
+
+    // As in Android, null is fatal.
+    unsafe extern "C" fn report(session: *mut c_void, _: i64) -> c_int {
+        assert!(!session.is_null());
+        REPORTS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    unsafe extern "C" fn close(session: *mut c_void) {
+        assert!(!session.is_null());
+        CLOSES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_refused_session_is_never_touched() {
+        assert!(unsafe { Session::new(std::ptr::null_mut(), report, close) }.is_none());
+        assert_eq!(CLOSES.load(Ordering::Relaxed), 0);
+
+        let mut open = 0u8;
+        let session = unsafe { Session::new((&raw mut open).cast(), report, close) }.expect("granted");
+        session.report(Duration::from_millis(3));
+        assert_eq!((REPORTS.load(Ordering::Relaxed), CLOSES.load(Ordering::Relaxed)), (1, 0));
+        drop(session);
+        assert_eq!(CLOSES.load(Ordering::Relaxed), 1);
     }
 }
