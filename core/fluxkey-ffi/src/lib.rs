@@ -6,6 +6,7 @@
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use jni_sys::{
@@ -15,6 +16,29 @@ use jni_sys::{
 
 use fluxkey_core::shared::SharedEngine;
 use fluxkey_core::{CommitAction, FluxKeyEngine, KeyGeom, LetterCase, TapPoint};
+
+/// How many panics there were in this process, on any thread, and where the last one was. Each of them is
+/// caught, so without this nobody would hear of them.
+static PANICS: Mutex<(u32, String)> = Mutex::new((0, String::new()));
+
+/// The message is left out on purpose: it can quote the text that was being worked on.
+fn count_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let mut panics = PANICS.lock().unwrap_or_else(|e| e.into_inner());
+            panics.0 += 1;
+            if let Some(at) = info.location() {
+                // Only the end of the path: the rest is about the machine it was built on.
+                let parts: Vec<&str> = at.file().split(['/', '\\']).collect();
+                panics.1 = format!("{}:{}", parts[parts.len().saturating_sub(4)..].join("/"), at.line());
+            }
+            drop(panics);
+            before(info);
+        }));
+    });
+}
 
 /// Commit the current word and return the wire record. If the engine panics, the letters the user
 /// typed are committed unchanged rather than lost.
@@ -120,6 +144,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCreate(
     _env: *mut JNIEnv,
     _cls: jclass,
 ) -> jlong {
+    count_panics();
     Box::into_raw(Box::new(SharedEngine::new())) as *mut c_void as jlong
 }
 
@@ -342,16 +367,6 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeBrainNeeds
     handle: jlong,
 ) -> jboolean {
     if with_engine(handle, false, |eng| eng.brain_needs_save()) { JNI_TRUE } else { JNI_FALSE }
-}
-
-/// Number of engine panics caught and recovered from since `nativeCreate`.
-#[no_mangle]
-pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePanicCount(
-    _env: *mut JNIEnv,
-    _cls: jclass,
-    handle: jlong,
-) -> jint {
-    shared(handle).map_or(0, SharedEngine::panics) as jint
 }
 
 #[no_mangle]
@@ -977,11 +992,13 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeStatsJson(
     _cls: jclass,
     handle: jlong,
 ) -> jstring {
+    let (panics, panic_at) = PANICS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let json = with_engine(handle, "{}".to_string(), |eng| {
         let (lex_n, learned_n, anti_n, neural, posture) = eng.stats_summary();
         let call_ms = safe_f32(eng.model.call_ms());
         format!(
-            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelCallMs\":{call_ms:.1},\"posture\":{posture}}}"
+            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelCallMs\":{call_ms:.1},\"posture\":{posture},\"panics\":{panics},\"panicAt\":\"{}\"}}",
+            escape_json(&panic_at)
         )
     });
     to_jstring(env, &json)
@@ -998,6 +1015,18 @@ mod tests {
             let g = layout[(b - b'a') as usize];
             h.run(|eng| eng.push_tap(TapPoint::simple(g.x, g.y, (i as u64 + 1) * 70)));
         }
+    }
+
+    #[test]
+    fn a_panic_is_counted_by_its_place_and_not_by_its_words() {
+        count_panics();
+        count_panics();
+        let h = SharedEngine::new();
+        assert!(h.run(|_| -> () { panic!("typed text") }).is_none());
+        let (count, at) = PANICS.lock().unwrap().clone();
+        assert_eq!(count, 1);
+        assert!(at.starts_with("fluxkey-ffi/src/lib.rs:"), "{at}");
+        assert!(!at.contains("typed"));
     }
 
     fn committed(wire: &str) -> &str {
