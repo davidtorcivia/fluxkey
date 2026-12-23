@@ -709,7 +709,10 @@ impl Lexicon {
         }
         out.extend_from_slice(&word_pool);
 
-        for (k, list) in &self.variants {
+        // Sorted, so that the same words always give the same file.
+        let mut variants: Vec<_> = self.variants.iter().collect();
+        variants.sort_unstable_by_key(|(k, _)| k.as_str());
+        for (k, list) in variants {
             let kb = k.as_bytes();
             out.push(kb.len() as u8);
             out.extend_from_slice(kb);
@@ -1155,8 +1158,8 @@ const EVERYDAY_WORDS: &[(f32, &str)] = &[
         -10.3,
         "y plz ofc fb insta yt gif meme memes thru fav gf bf legit perf convo vid vids omfg wth \
          stfu lmfao rofl imho tbf idc ikr rly tryna imma lemme sorta tmrw ttyl abt hahah hahahaha \
-         hahahah heh aww awww hmmm meh covid spotify tiktok netflix instagram snapchat reddit \
-         airbnb chatgpt selfie crypto macbook airpods email emails that'd who'd must've there'll \
+         hahahah heh aww awww hmmm meh covid Spotify TikTok Netflix Instagram Snapchat Reddit \
+         Airbnb ChatGPT selfie crypto MacBook AirPods email emails that'd who'd must've there'll \
          ma'am nobody's everything's how'd women's men's yesterday's tomorrow's tonight's",
     ),
     (
@@ -1169,7 +1172,7 @@ const EVERYDAY_WORDS: &[(f32, &str)] = &[
          umm ahh ohh ooh oooh eww phew grats appt apt hrs mins secs wk wks yr yrs uni docs intro \
          sesh gifs selfies lowkey highkey ghosted ghosting catfished simp slay delulu rizz \
          situationship vax vaxxed wfh pto ooo eod nsfw btc nft gpu cpu ssd html css json http \
-         https www jpg png xoxo totes adulting hangry doordash venmo zoom facetime discord twitch \
+         https www jpg png xoxo totes adulting hangry DoorDash Venmo zoom FaceTime discord twitch \
          might've who've when's why's what're who'll there'd where'd why'd what'd mustn't \
          something's anyone's children's",
     ),

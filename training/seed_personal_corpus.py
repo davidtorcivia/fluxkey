@@ -9,8 +9,8 @@ frequency lists before compiling `lexicon.flx` and `ngram.fln`.
 Usage:
   python3 training/seed_personal_corpus.py \
       --personal ~/Desktop/my_messages.txt \
-      --base-freq training/data/en_50k.txt \
-      --base-bigrams training/data/count_2w.txt \
+      --base-freq training/data/words.txt \
+      --base-bigrams training/data/bigrams.txt \
       --out-dir training/data/personalized
 """
 

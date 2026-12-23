@@ -1,0 +1,43 @@
+Where the words of FluxKey come from
+
+lexicon.flx is made from the lists below by training/setup_models.sh in
+https://github.com/davidtorcivia/fluxkey and may be shared under CC BY-SA 4.0,
+https://creativecommons.org/licenses/by-sa/4.0/. The same goes for the lists in
+training/words. Lists were merged, filtered and given capitals.
+
+FrequencyWords by Hermit Dave, CC BY-SA 4.0
+  https://github.com/hermitdave/FrequencyWords
+  Counted in OpenSubtitles 2018, http://www.opensubtitles.org/, by way of OPUS,
+  http://opus.nlpl.eu/OpenSubtitles.php
+
+wordfreq by Robyn Speer, data CC BY-SA 4.0
+  https://github.com/rspeer/wordfreq, https://doi.org/10.5281/zenodo.7199437
+  With data from Google Books Ngrams, http://books.google.com/ngrams
+  the Leeds Internet Corpus, http://corpus.leeds.ac.uk/list.html
+  Wikipedia, http://www.wikipedia.org
+  ParaCrawl, https://paracrawl.eu
+  OpenSubtitles 2018, as above
+  the SUBTLEX lists by Marc Brysbaert et al., which are freely available at
+  http://crr.ugent.be/programs-data/subtitle-frequencies
+  and word statistics from Twitter
+
+codespell, dictionary CC BY-SA 3.0, for known misspellings
+  https://github.com/codespell-project/codespell
+
+WikiText-103, text of Wikipedia, CC BY-SA 3.0, for the use of capitals
+  https://www.wikipedia.org
+
+SCOWL and its spelling dictionaries, for the use of capitals
+  http://wordlist.aspell.net
+  Copyright 2000-2018 by Kevin Atkinson
+  Permission to use, copy, modify, distribute and sell these word lists, the
+  associated scripts, the output created from the scripts, and its
+  documentation for any purpose is hereby granted without fee, provided that
+  the above copyright notice appears in all copies and that both that copyright
+  notice and this permission notice appear in supporting documentation. Kevin
+  Atkinson makes no representations about the suitability of this array for any
+  purpose. It is provided "as is" without express or implied warranty.
+
+ngram.fln is made from the word pairs that Peter Norvig, https://norvig.com/ngrams/,
+took from the Google Web Trillion Word Corpus, as packed in wordsegment by Grant Jenks,
+Apache License 2.0, https://github.com/grantjenks/python-wordsegment

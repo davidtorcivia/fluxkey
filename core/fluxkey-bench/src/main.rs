@@ -94,9 +94,10 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
     // Ensure essential modern tech/chat/English words & everyday abbreviations have strong priors.
     let modern_extras: &[(&str, f64)] = &[
         ("Android", 65_000.0), ("iPhone", 70_000.0), ("macOS", 18_000.0),
-        ("Linux", 32_000.0), ("Rust", 28_000.0), ("Kotlin", 16_000.0),
-        ("Python", 40_000.0), ("GitHub", 35_000.0), ("Slack", 28_000.0),
-        ("WhatsApp", 32_000.0), ("Fleksy", 12_000.0), ("FluxKey", 12_000.0),
+        ("Linux", 32_000.0), ("rust", 28_000.0), ("Kotlin", 16_000.0),
+        ("Python", 40_000.0), ("GitHub", 35_000.0), ("slack", 28_000.0),
+        ("WhatsApp", 32_000.0), ("ChatGPT", 40_000.0), ("OpenAI", 12_000.0),
+        ("Fleksy", 12_000.0), ("FluxKey", 12_000.0),
         ("autocorrect", 32_000.0), ("autocorrected", 24_000.0),
         ("autocorrecting", 18_000.0), ("autocorrects", 22_000.0),
         ("swipe", 42_000.0), ("swiped", 24_000.0), ("swiping", 24_000.0),
@@ -152,9 +153,7 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
         }
     }
 
-    // Keep top 55,000 English words for optimal balance of coverage & tiny APK size (~1.5 MB).
-    entries.sort_by(|a, b| b.1.total_cmp(&a.1));
-    entries.truncate(55_000);
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let lex = Lexicon::build_from_entries(entries);
     let flx_bytes = lex.to_bytes();
@@ -176,7 +175,7 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
     let mut ngram = NgramLm::built_in_conversational();
     if bigram_path != "-" && Path::new(bigram_path).exists() {
         let bi_text = fs::read_to_string(bigram_path).expect("read bigram file");
-        let mut bi_agg: HashMap<(String, String), f64> = HashMap::with_capacity(140_000);
+        let mut bi_rows: Vec<(&str, &str, f64)> = Vec::with_capacity(300_000);
         for line in bi_text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() < 3 {
@@ -191,15 +190,12 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
             }
             let w1 = fluxkey_core::lexicon::normalize_unambiguous_contraction(raw_w1);
             let w2 = fluxkey_core::lexicon::normalize_unambiguous_contraction(raw_w2);
-            *bi_agg.entry((w1.to_string(), w2.to_string())).or_insert(0.0) += cnt;
+            bi_rows.push((w1, w2, cnt));
         }
-        let mut bi_rows: Vec<(String, String, f64)> = bi_agg
-            .into_iter()
-            .map(|((w1, w2), cnt)| (w1, w2, cnt))
-            .collect();
         let max_cnt = bi_rows.iter().map(|r| r.2).fold(1.0_f64, f64::max);
         // Keep top 120,000 English bigrams (~2.3 MB binary) normalized to [0.6, 4.0] log bonus.
-        bi_rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+        // A pair that is listed more than once counts with its highest row (see `insert_bigram`).
+        bi_rows.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
         bi_rows.truncate(120_000);
         let log_max = max_cnt.ln().max(1.0);
         let log_min = bi_rows.last().map(|r| r.2.ln()).unwrap_or(1.0);
@@ -207,7 +203,7 @@ fn compile_assets(freq_path: &str, bigram_path: &str, out_dir: &str) {
         for (w1, w2, cnt) in bi_rows {
             let norm = ((cnt.ln() - log_min) / span).clamp(0.0, 1.0);
             let bonus = 0.65 + (norm as f32) * 3.15;
-            ngram.insert_bigram(&w1, &w2, bonus);
+            ngram.insert_bigram(w1, w2, bonus);
         }
     }
     ngram.finalize_sorted();
