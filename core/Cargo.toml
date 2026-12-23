@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "fluxkey-core",
+    "fluxkey-voice",
     "fluxkey-ffi",
     "fluxkey-bench",
 ]
@@ -12,3 +13,7 @@ lto = true
 codegen-units = 1
 panic = "unwind"
 strip = true
+
+# Without this a test would take minutes for a few seconds of speech.
+[profile.dev.package.tinyasr]
+opt-level = 3

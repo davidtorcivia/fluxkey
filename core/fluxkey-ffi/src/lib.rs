@@ -3,6 +3,8 @@
 
 #![allow(non_snake_case)]
 
+mod voice;
+
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
