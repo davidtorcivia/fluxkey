@@ -54,6 +54,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private val voice = VoiceInput({ microphone() }, VoiceEvents())
     /** Null unless the user is dictating. */
     private var dictation: DictatedText? = null
+
+    /** What [dictation] says so far, for a view that comes later. */
+    private var spoken = ""
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = onHiddenWhileDictating()
     }
@@ -205,6 +208,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         // The phone was turned meanwhile.
         if (dictation != null) {
             view.openVoice()
+            view.voicePanel.text = spoken
             view.voicePanel.isFinishing = voice.state == VoiceInput.State.FINISHING
         }
         return view
@@ -1773,11 +1777,17 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onVoiceCancel() {
         voice.stop()
-        val dictated = closeDictation() ?: return
+        val dictated = closeDictation(isKept = false) ?: return
         val ic = currentInputConnection ?: return
         val text = dictated.shown
         if (withInternalEdit { dictated.remove(ic) } && text.isNotEmpty()) offerDictationBack(ic, text, "")
         onDictationEnded(ic, LastAction.None)
+    }
+
+    /** Where the keys were, the text can be read in every field: also in those that get it only when it is final. */
+    private fun show(spoken: String) {
+        this.spoken = dictation?.written(spoken)?.trim() ?: return
+        keyboardView?.voicePanel?.text = this.spoken
     }
 
     private inner class VoiceEvents : VoiceInput.Listener {
@@ -1790,6 +1800,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
 
         override fun onVoiceText(text: String) {
+            show(text)
             val ic = currentInputConnection
             if (ic == null || dictation?.let { withInternalEdit { it.show(ic, text) } } == false) {
                 dropDictation()
@@ -1824,6 +1835,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun commitDictation(text: String) {
+        if (text.isNotEmpty()) show(text)
         val dictated = closeDictation() ?: return
         val ic = currentInputConnection ?: return
         val isDone = withInternalEdit { dictated.commit(ic, text).also { if (!it) ic.finishComposingText() } }
@@ -1846,11 +1858,12 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (restarting && !icBridge.isPasswordField && ic != null && dictated.isThere(ic)) dictated.composingLost = true else dropDictation()
     }
 
-    private fun closeDictation(): DictatedText? {
+    private fun closeDictation(isKept: Boolean = true): DictatedText? {
         val dictated = dictation ?: return null
         dictation = null
+        spoken = ""
         unregisterReceiver(screenOff)
-        keyboardView?.closeVoice()
+        keyboardView?.closeVoice(isKept)
         return dictated
     }
 

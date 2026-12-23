@@ -302,8 +302,8 @@ class KeyboardCanvasView(
 
     override fun onDraw(canvas: Canvas) {
         when {
-            voicePanel.isOpen -> voicePanel.draw(canvas)
-            mode == KeyboardMode.EMOJI -> emojiPanel.draw(canvas)
+            mode == KeyboardMode.EMOJI && !voicePanel.isOpen -> emojiPanel.draw(canvas)
+            voicePanel.isOpen || voicePanel.isLeaving -> voicePanel.draw(canvas)
             else -> renderer.draw(canvas)
         }
     }
@@ -331,9 +331,9 @@ class KeyboardCanvasView(
         accessibility.onContentChanged()
     }
 
-    /** The keys come back as they were. */
-    fun closeVoice() {
-        voicePanel.close()
+    /** The keys come back as they were. [isKept] is false if the words are thrown away. */
+    fun closeVoice(isKept: Boolean = true) {
+        voicePanel.close(isKept)
         keepScreenOn = false
         accessibility.onContentChanged()
     }

@@ -235,7 +235,7 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
     }
 
     /** A key at rest: background plus glyph or label. */
-    private fun drawKey(c: Canvas, k: KeySpec, background: Paint, shift: ShiftMode, spaceBarAlpha: Int = 120, outlined: Boolean = false) {
+    private fun drawKey(c: Canvas, k: KeySpec, background: Paint, shift: ShiftMode, spaceBarAlpha: Int = SPACE_BAR_ALPHA, outlined: Boolean = false) {
         val density = kb.density
         val theme = kb.paints.theme
         val r = k.rect
@@ -249,12 +249,12 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
     }
 
     /** Where the keys are as dark as the gaps between them, a hairline shows them. */
-    fun drawEdge(c: Canvas, r: RectF) {
+    fun drawEdge(c: Canvas, r: RectF, strength: Float = 1f) {
         val color = kb.paints.theme.keyEdgeColor
         if (color == 0) return
         val half = 0.5f * kb.density
         edgePaint.strokeWidth = 2 * half
-        edgePaint.color = color
+        edgePaint.color = withAlpha(color, (255f * strength).toInt())
         val corner = CORNER_DP * kb.density - half
         c.drawRoundRect(r.left + half, r.top + half, r.right - half, r.bottom - half, corner, corner, edgePaint)
     }
@@ -295,6 +295,13 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
         }
     }
 
+    /** Where the line on the space bar [key] is. */
+    fun placeSpaceBar(key: RectF, into: RectF, widthFrac: Float = 0.28f, heightDp: Float = 2.5f) {
+        val halfW = key.width() * widthFrac * 0.5f
+        val halfH = heightDp * kb.density * 0.5f
+        into.set(key.centerX() - halfW, key.centerY() - halfH, key.centerX() + halfW, key.centerY() + halfH)
+    }
+
     private fun drawSpaceGlyph(
         c: Canvas,
         rect: RectF,
@@ -312,14 +319,8 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
             )
             return
         }
-        val barW = rect.width() * widthFrac
-        val barH = barHdp * density
-        tmpRect.set(
-            rect.centerX() - barW * 0.5f,
-            rect.centerY() - barH * 0.5f,
-            rect.centerX() + barW * 0.5f,
-            rect.centerY() + barH * 0.5f,
-        )
+        placeSpaceBar(rect, tmpRect, widthFrac, barHdp)
+        val barH = tmpRect.height()
         kb.paints.fill.color = withAlpha(color, barAlpha)
         c.drawRoundRect(tmpRect, barH, barH, kb.paints.fill)
     }
@@ -470,6 +471,7 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
 
     companion object {
         const val CORNER_DP = 7f
+        const val SPACE_BAR_ALPHA = 120
         const val ICON_DP = 8.5f
     }
 }

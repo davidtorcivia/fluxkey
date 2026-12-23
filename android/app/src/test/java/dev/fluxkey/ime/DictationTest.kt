@@ -184,6 +184,24 @@ open class DictationTest {
 
     // --- What the field gets
 
+    @Test fun `the words can be read where the keys were`() {
+        open("well |")
+        say("Hello there")
+        assertEquals("as they are in the field", "hello there", kv.voicePanel.text)
+        createView()
+        assertEquals("the phone is turned", "hello there", kv.voicePanel.text)
+        done("Hello there, London.")
+        assertEquals("hello there, London.", kv.voicePanel.text)
+
+        // The field gets nothing before the end.
+        open("$ ", type = InputType.TYPE_NULL, pkg = "com.termux")
+        mic = FakeMicrophone()
+        say("Git status")
+        assertEquals("$ |", ed.toString())
+        assertTrue(kv.voicePanel.text.equals("git status", ignoreCase = true))
+        ime.onVoiceCancel()
+    }
+
     @Test fun `live text is composing and then it is final`() {
         open("well |")
         say("hello")

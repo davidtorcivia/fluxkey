@@ -112,7 +112,7 @@ internal class DictatedText(
     }
 
     /** [text] as it goes into the field. */
-    private fun written(text: String): String {
+    fun written(text: String): String {
         if (text.isEmpty()) return ""
         val body = if (goesOn) text.removeSuffix(".").ifEmpty { text } else text
         val cased = when {

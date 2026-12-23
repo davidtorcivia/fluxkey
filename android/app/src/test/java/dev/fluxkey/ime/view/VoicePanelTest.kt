@@ -1,5 +1,6 @@
 package dev.fluxkey.ime.view
 
+import android.animation.ValueAnimator
 import android.view.accessibility.AccessibilityNodeInfo
 import dev.fluxkey.ime.KeyboardMode
 import org.junit.Assert.assertEquals
@@ -150,6 +151,99 @@ class VoicePanelTest {
             assertTrue(p.cancelRect.left >= layout.dockLeft && p.doneRect.right <= layout.dockRight)
             assertTrue(p.cancelRect.right < p.doneRect.left && p.doneRect.bottom <= rig.view.height)
             assertTrue("$height", p.doneRect.top > 60 * rig.dp)
+            rig.tap(p.doneRect.centerX(), rig.view.height - 47 * rig.dp)
+            rig.tap(p.cancelRect.centerX(), rig.view.height - 47 * rig.dp)
+            assertEquals(listOf("voiceDone", "voiceCancel"), rig.listener.edits)
+        }
+    }
+
+    private fun frames(ms: Int) = repeat(ms / 16) {
+        rig.idle(16)
+        rig.draw()
+    }
+
+    @Test
+    fun theTextStaysForAMomentAndTheKeysWorkMeanwhile() {
+        rig.view.openVoice()
+        frames(400)
+        panel.level = 1f
+        panel.text = "Hello there"
+        frames(1000)
+        panel.isFinishing = true
+        frames(200)
+        rig.view.closeVoice()
+        frames(48)
+        assertTrue(panel.isLeaving)
+        rig.tap(rig.x(0.05f), rig.row(0))
+        assertEquals(listOf("letter q"), rig.listener.edits)
+        // Whoever types has read it.
+        frames(500)
+        assertFalse(panel.isLeaving)
+    }
+
+    @Test
+    fun aSecondTapOnDoneIsNotEnter() {
+        rig.view.openVoice()
+        frames(400)
+        rig.tap(panel.doneRect.centerX(), panel.doneRect.centerY())
+        panel.isFinishing = true
+        panel.text = "This has yet to be written"
+        rig.view.closeVoice()
+        frames(300)
+        rig.tap(panel.doneRect.right - 5, panel.doneRect.centerY())
+        assertEquals(listOf("voiceDone"), rig.listener.edits)
+        frames(2500)
+        assertFalse(panel.isLeaving)
+        rig.tap(panel.doneRect.right - 5, panel.doneRect.centerY())
+        assertEquals(listOf("voiceDone", "enter"), rig.listener.edits)
+    }
+
+    @Test
+    fun evenALongFinalTextLeavesInTime() {
+        rig.view.openVoice()
+        frames(400)
+        panel.isFinishing = true
+        panel.text = "Nothing was heard of it before, but there is a whole lot of text now, and more than anybody could write"
+        rig.view.closeVoice()
+        frames(2000)
+        assertFalse(panel.isLeaving)
+    }
+
+    @Test
+    fun itCanBeOpenedAgainOnItsWayOutAndStartsWithAnEmptyPage() {
+        for (isKept in listOf(true, false)) {
+            rig.view.openVoice()
+            frames(400)
+            panel.text = "Hello"
+            frames(300)
+            rig.view.closeVoice(isKept)
+            frames(96)
+            rig.view.openVoice()
+            assertEquals("", panel.text)
+            assertFalse(panel.isLeaving)
+            frames(500)
+            assertTrue(panel.isOpen)
+        }
+        rig.view.closeVoice()
+        frames(500)
+        assertFalse("there was nothing to read", panel.isLeaving)
+    }
+
+    @Test
+    fun whoSwitchedAnimationsOffHasTheWordsAndTheKeysInOneFrame() {
+        val scale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+        scale.invoke(null, 0f)
+        try {
+            rig.view.openVoice()
+            rig.draw()
+            panel.level = 0.7f
+            panel.text = "Hello there"
+            rig.draw()
+            rig.view.closeVoice()
+            rig.draw()
+            assertFalse(panel.isLeaving)
+        } finally {
+            scale.invoke(null, 1f)
         }
     }
 

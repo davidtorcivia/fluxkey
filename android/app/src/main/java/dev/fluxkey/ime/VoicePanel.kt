@@ -1,14 +1,27 @@
 package dev.fluxkey.ime
 
+import android.animation.TimeInterpolator
+import android.animation.ValueAnimator
 import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.animation.AnimationUtils
+import android.view.animation.LinearInterpolator
+import android.view.animation.PathInterpolator
+import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.exp
+import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.min
 
-/** Takes the place of the keys while the user dictates: a microphone that moves with the voice, Cancel and Done. */
+/**
+ * Takes the place of the keys while the user dictates. The line of the space bar rises and stretches across the page, the voice
+ * runs along it, and at its end a pen writes down what is said. The keys beside the space bar become Cancel and Done. In the end
+ * the writing is pulled straight, and the line lies on the space bar again as the keys come back.
+ */
 internal class VoicePanel(private val kb: KeyboardCanvasView) {
     var isOpen = false
         private set
@@ -16,12 +29,15 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     /** The microphone is off. The final text takes a moment. */
     var isFinishing = false
         set(value) {
+            if (field == value) return
             field = value
-            finishingAt = SystemClock.uptimeMillis()
+            finishingFor = 0f
             level = 0f
+            if (value) page.settle(clock, moves)
+            finished.go(if (value) 1f else 0f, 120)
             kb.invalidate()
         }
-    private var finishingAt = 0L
+    private var finishingFor = 0f
 
     /** How loud it is, from 0 to 1. */
     var level = 0f
@@ -31,15 +47,20 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
             kb.invalidate()
         }
 
-    /** [level] as it is drawn, which follows quickly and falls slowly. */
-    private var shown = 0f
-    private var drawnAt = 0L
+    /** Everything said so far. */
+    var text = ""
+        set(value) {
+            if (field == value) return
+            field = value
+            page.hear(value, clock, isFinishing || !isOpen, moves && kb.width > 0)
+            kb.invalidate()
+        }
 
     val cancelRect = RectF()
     val doneRect = RectF()
 
-    /** The microphone. It is Done as well, but the space around it is not: a palm lands there. */
-    private val discRect = RectF()
+    /** The middle of the page. It is Done as well, but the space around it is not: a palm lands there. */
+    private val middleRect = RectF()
 
     private var pressed: RectF? = null
     private var pointerId = -1
@@ -47,102 +68,420 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     /** What was tapped last. Null if nothing was, and it closes by itself. */
     private var tapped: RectF? = null
     private var closedAt = -LATE_MS
-    private val arcRect = RectF()
+
+    private val type = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
+    private val page = SpokenPage({ hand(kb) }, type)
+    private val line = VoiceLine()
+    private val pose = VoiceLine.Pose()
+    private var moves = true
+
+    /** The time as far as it was seen: a frame that takes long does not make the pen jump. */
+    private var clock = 0L
+    private var drawnAt = 0L
+
+    // All motion of the screen itself, each from 0 for the keys to 1. A change of mind takes them on from where they are.
+    private val ink = Glide()
+    private val rise = Glide()
+    private val stretch = Glide()
+    private val grown = Glide()
+    private val covered = Glide()
+
+    /** How far each row is gone, the lowest first. */
+    private val gone = Array(8) { Glide() }
+    private val glides = arrayOf(ink, rise, stretch, grown, covered, *gone)
+    private val finished = Glide()
+
+    /** The writing is pulled straight, or is gone. */
+    private val flat = Glide()
+    private val lost = Glide()
+
+    /** Everything is written, and what is left of the line has gone into the pen. */
+    private val drawnIn = Glide()
+
+    /** The final text is written to its end and stays until then, or for as long as the pen needs. 0 if it is on its way out. */
+    private var staysUntil = 0L
+
+    /** Then the keys come back whatever the pen does. */
+    private var staysAtMostUntil = 0L
+
+    // The page, in pixels.
+    private var left = 0f
+    private var width = 0f
+    private var middle = 0f
+    private var tall = 0f
+    private var pitch = 0f
+    private var rows = 1
+    private var hair = 1f
+
+    private var softInk = 0
+    private val plate = RectF()
+    private val bar = RectF()
+    private val swell = Path()
+
+    /** The keys are on their way back, and can be typed on already. */
+    val isLeaving: Boolean
+        get() {
+            if (isOpen) return false
+            if (staysUntil != 0L) return true
+            for (g in glides) if (g.at != 0f) return true
+            return false
+        }
 
     fun open() {
+        if (!isLeaving) drawnAt = AnimationUtils.currentAnimationTimeMillis()
+        load(kb)
+        moves = ValueAnimator.areAnimatorsEnabled()
         isOpen = true
+        text = ""
+        page.clear()
+        line.clear()
         isFinishing = false
-        shown = 0f
+        level = 0f
+        staysUntil = 0L
         pressed = null
         tapped = null
+        flat.set(0f)
+        lost.set(0f)
+        drawnIn.set(0f)
+        ink.go(1f, 50)
+        // Nobody sees the line cross a letter: it waits for the lowest rows to go, and they go first.
+        rise.go(1f, 260, 60, SETTLE)
+        stretch.go(1f, 270, 80, SETTLE)
+        for (i in gone.indices) gone[i].go(1f, 80 + 20 * i, 25 * (i - 1).coerceAtLeast(0))
+        covered.go(1f, 40)
+        grown.go(1f, 240, 30, SETTLE)
+        // Turned to its side in the middle of a sentence, the phone has no keys to begin with.
+        if (kb.width == 0) settle()
         kb.invalidate()
     }
 
-    fun close() {
+    /** [isKept]: the words are in the text field now, and to be read for a moment. If not, they are gone at once. */
+    fun close(isKept: Boolean = true) {
+        if (!isOpen) return
         isOpen = false
         pressed = null
+        level = 0f
         closedAt = SystemClock.uptimeMillis()
+        if (isKept && moves && kb.width > 0 && !page.isEmpty) {
+            page.settle(clock, true)
+            page.hurry(CATCH_UP_MS)
+            page.end()
+            drawnIn.go(1f, 200, 0, DROP)
+            staysAtMostUntil = clock + MOST_MS
+            staysUntil = clock + if (page.isDone) READ_MS / 2 else READ_MS
+        } else {
+            leave(isKept)
+        }
+        if (kb.width == 0) settle()
         kb.invalidate()
     }
+
+    private fun leave(isKept: Boolean) {
+        staysUntil = 0L
+        // What is thrown away does not wait.
+        val hold = if (page.isEmpty) 0 else if (isKept) 130 else 50
+        if (isKept) flat.go(1f, 190, 0, SINK) else lost.go(1f, 70)
+        drawnIn.go(0f, 150, 0, DROP)
+        rise.go(0f, 190, hold, DROP)
+        stretch.go(0f, 190, hold, DROP)
+        ink.go(0f, 90, hold + 150)
+        val top = topRow()
+        for (i in gone.indices) gone[i].go(0f, 140, hold + if (i == 0) 130 else if (i == 1) 115 else 40 * (top - i).coerceAtLeast(0))
+        grown.go(0f, 200, hold + 20, DROP)
+        covered.go(0f, 80, hold + 160)
+        if (!moves) settle()
+        kb.invalidate()
+    }
+
+    private fun topRow(): Int = kb.keyLayout.keys.let { if (it.isEmpty()) 0 else it[it.lastIndex].row }
+
+    private fun settle() {
+        if (!isOpen) staysUntil = 0L
+        for (g in glides) g.settle()
+        finished.settle()
+        flat.settle()
+        lost.settle()
+        drawnIn.settle()
+    }
+
+    // ---- Where everything is ----
 
     fun place() {
         val density = kb.density
         val layout = kb.keyLayout
-        // Where the space bar was.
-        val row = layout.keys.last().rect
-        val top = row.top
-        val bottom = row.bottom
-        val w = layout.dockWidth * 0.3f
-        val margin = 3f * density
-        cancelRect.set(layout.dockLeft + margin, top, layout.dockLeft + w, bottom)
-        doneRect.set(layout.dockRight - w, top, layout.dockRight - margin, bottom)
-        val r = min(42f * density, (top - 16f * density) * 0.5f / HALO_MAX)
+        val keys = layout.keys
+        if (keys.isEmpty()) return
+        val row = keys[keys.lastIndex].rect
+        cancelRect.set(row)
+        doneRect.set(row)
+        cancelRect.left = layout.dockLeft + PAD * density
+        doneRect.right = layout.dockRight - PAD * density
+        // As wide as the keys on that side of the space bar, or about as wide where it is another row.
+        var before = 0f
+        var after = 0f
+        for (i in keys.indices) if (keys[i].action == KeyAction.SPACE) {
+            if (before == 0f) before = keys[i].rect.left - layout.dockLeft
+            after = layout.dockRight - keys[i].rect.right
+        }
+        cancelRect.right = layout.dockLeft + width(before) - PAD * density
+        doneRect.left = layout.dockRight - width(after) + PAD * density
+
+        val r = min(42f * density, (row.top - 16f * density) * 0.32f)
         val cx = (layout.dockLeft + layout.dockRight) * 0.5f
-        val cy = (4f * density + top) * 0.5f
-        discRect.set(cx - r, cy - r, cx + r, cy + r)
+        val cy = (4f * density + row.top) * 0.5f
+        middleRect.set(cx - r, cy - r, cx + r, cy + r)
+        placePage(row.top)
     }
+
+    private fun width(beside: Float): Float {
+        val dock = kb.keyLayout.dockWidth
+        val keys = beside - PAD * kb.density
+        return if (keys > 0.17f * dock && keys < 0.3f * dock) keys else 0.255f * dock
+    }
+
+    /** As many lines as can be read well, as large as they fit, in a column that is not too wide for them. */
+    private fun placePage(floor: Float) {
+        val density = kb.density
+        val layout = kb.keyLayout
+        val margin = MARGIN_DP * density
+        val high = floor - (TOP_DP + BOTTOM_DP) * density
+        rows = MOST_ROWS
+        while (rows > 1 && high / heights(rows) < SMALLEST_DP * density) rows--
+        tall = min(min(high / heights(rows), LARGEST_DP * density), (layout.dockWidth - 2 * margin) / 17f)
+        // A little more air between the lines if there is some to spare.
+        pitch = min((high - (UP + DOWN) * tall) / max(1, rows - 1), 3.9f * tall)
+        width = min(layout.dockWidth - 2 * margin, WIDEST * tall)
+        left = layout.dockLeft + (layout.dockWidth - width) * 0.5f
+        hair = max(1f, Math.round(1.14f * density).toFloat())
+        // The middle of the writing is a little higher than half of the way: what hangs weighs less than what stands.
+        middle = TOP_DP * density + high * 0.5f + (UP - DOWN) * 0.5f * tall
+        type.typeface = kb.paints.text.typeface
+        page.resize(width, tall, pitch, rows, hair)
+    }
+
+    private fun heights(rows: Int) = UP + DOWN + PITCH * (rows - 1)
+
+    /** Where the last line is: the lines there are stand in the middle of the page together. */
+    private fun level() = middle + min(page.scrolled, rows - 1f) * 0.5f * pitch
+
+    // ---- Drawing ----
 
     fun draw(canvas: Canvas) {
+        if (kb.keyLayout.keys.isEmpty()) return
+        val now = AnimationUtils.currentAnimationTimeMillis()
+        val millis = (now - drawnAt).coerceIn(0L, 50L).toInt()
+        // Nobody wants to see the rest of a way back that something else has covered.
+        val isLate = !isOpen && now - drawnAt > HIDDEN_MS
+        drawnAt = now
+        clock += millis
         place()
-        val density = kb.density
-        val theme = kb.paints.theme
-        val fill = kb.paints.fill
-        canvas.drawRect(0f, 0f, kb.width.toFloat(), kb.height.toFloat(), kb.paints.background)
-        kb.drawGutterButtons(canvas)
-        val now = SystemClock.uptimeMillis()
-        val moves = follow(now)
-
-        val cx = discRect.centerX()
-        val cy = discRect.centerY()
-        val r = discRect.width() * 0.5f
-        // Where the keys are as dark as the gaps between them, it shows by its edge, as they do.
-        val hasEdge = theme.keyEdgeColor != 0
-        fill.color = if (hasEdge) theme.keyEdgeColor else theme.keyBgColor and 0x00FFFFFF or (0x70 shl 24)
-        val halo = r * (1f + (HALO_MAX - 1f) * shown)
-        canvas.drawCircle(cx, cy, if (hasEdge) maxOf(halo, r + density) else halo, fill)
-        canvas.drawOval(discRect, if (pressed === discRect) kb.paints.pressedKey else kb.paints.key)
-        kb.icons.drawMicrophone(canvas, cx, cy, r * 0.5f, if (isFinishing) theme.hintTextColor else theme.keyTextColor, shown)
-
-        // Only if it takes long enough to wonder.
-        val turning = isFinishing && now - finishingAt > WAIT_MS
-        if (turning) {
-            arcRect.set(discRect)
-            arcRect.inset(-5f * density, -5f * density)
-            kb.icons.drawArc(canvas, arcRect, (now - finishingAt) % 1400L * 360f / 1400f, theme.hintTextColor)
+        if (moves && !isLate) advance(millis) else settle()
+        if (!isOpen && !isLeaving) {
+            kb.renderer.draw(canvas)
+            return
         }
 
-        drawButton(canvas, cancelRect, "Cancel", isMain = false)
-        drawButton(canvas, doneRect, "Done", isMain = true)
-        if (moves || turning) kb.postInvalidateOnAnimation() else if (isFinishing) kb.postInvalidateDelayed(WAIT_MS)
+        if (gone.any { it.at < 1f }) drawKeysLeaving(canvas) else {
+            canvas.drawRect(0f, 0f, kb.width.toFloat(), kb.height.toFloat(), kb.paints.background)
+            kb.drawGutterButtons(canvas)
+        }
+        drawButtons(canvas)
+        val theme = kb.paints.theme
+        canvas.save()
+        canvas.clipRect(0f, 0f, kb.width.toFloat(), cancelRect.top - PAD * kb.density + (kb.height - cancelRect.top) * max(1f - rise.at, flat.at))
+        page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, kb.paints.fill)
+        drawLines(canvas)
+        canvas.restore()
+        if (moves && (isOpen || isLeaving)) kb.postInvalidateOnAnimation()
     }
 
-    /** Moves [shown] towards [level]. Returns whether there is some way left. */
-    private fun follow(now: Long): Boolean {
-        val elapsed = (now - drawnAt).coerceIn(0L, 50L)
-        drawnAt = now
-        shown += (level - shown) * (1f - exp(-elapsed / if (level > shown) 50f else 180f))
-        if (abs(level - shown) > 0.004f) return true
-        shown = level
-        return false
+    /** Pulled straight, the letters become the line, which is there already. */
+    private fun seenOfPage() = (1f - lost.at) * (1f - VoiceLine.smooth((flat.at - 0.55f) / 0.45f))
+
+    private fun drawLines(canvas: Canvas) {
+        val layout = kb.keyLayout
+        val density = kb.density
+        val theme = kb.paints.theme
+        val resting = VoiceLine.blend(theme.specialKeyBgColor, theme.hintTextColor, KeyboardRenderer.SPACE_BAR_ALPHA / 255f)
+        // Nothing is certain yet of what is heard.
+        softInk = VoiceLine.blend(theme.bgColor, theme.keyTextColor, SOFT)
+        pose.color = VoiceLine.blend(resting, softInk, ink.at)
+        pose.density = density
+        pose.tall = tall
+        // Smooth round the bend.
+        val turns = VoiceLine.smooth(page.turn / 0.2f) * VoiceLine.smooth((1f - page.turn) / 0.35f)
+        pose.play = if (moves) stretch.at * (1f - flat.at) * (1f - turns) else 0f
+        // Two halves of a split keyboard have a line each, which meet in the middle and are one from there on.
+        var isDrawn = false
+        if (!kb.incognito) for (i in layout.keys.indices) {
+            val key = layout.keys[i]
+            if (key.action != KeyAction.SPACE || isDrawn && stretch.at == 1f) continue
+            kb.renderer.placeSpaceBar(key.rect, bar)
+            drawLine(canvas)
+            isDrawn = true
+        }
+        if (!isDrawn) {
+            val center = (layout.dockLeft + layout.dockRight) * 0.5f
+            bar.set(center - 36f * density, cancelRect.top, center + 36f * density, cancelRect.bottom)
+            drawLine(canvas)
+        }
     }
 
-    private fun drawButton(canvas: Canvas, rect: RectF, label: String, isMain: Boolean) {
+    /** From the [bar], or from one of them, to where it is now. */
+    private fun drawLine(canvas: Canvas) {
+        val density = kb.density
+        val round = 0.5f * VoiceLine.BARE_DP * density
+        // The rest of the line comes back from under the words.
+        val start = page.start * (1f - max(flat.at, lost.at))
+        pose.left = bar.left + round + (left + start - bar.left - round) * stretch.at
+        // Too little of it to write on is only a dash.
+        val room = width - start
+        val rest = if (page.turn > 0f) 1f else VoiceLine.smooth((room / tall - 1.8f) / 2.4f) * (1f - drawnIn.at)
+        pose.right = bar.right - round + (left + start + room * rest - bar.right + round) * stretch.at
+        pose.thick = VoiceLine.BARE_DP * density + (hair - VoiceLine.BARE_DP * density) * stretch.at
+        val from = level() + page.below(if (page.turn > 0f) page.line - 1f else page.line.toFloat())
+        var y = bar.centerY() + (from - bar.centerY()) * rise.at
+        if (rise.at == 1f && page.turn == 0f) y = Math.round(y - 0.5f * hair) + 0.5f * hair
+        pose.level = y
+        pose.turn = page.turn
+        pose.first = left
+        pose.below = pitch
+        pose.bulge = min(0.5f * pitch, (kb.keyLayout.dockRight - left - width) * 0.6f)
+        // The little that is left of it behind a full stop would be one more.
+        val color = pose.color
+        val seen = VoiceLine.smooth((pose.right - pose.left) / (2f * tall))
+        if (page.turn == 0f) pose.color = VoiceLine.blend(kb.paints.theme.bgColor, color, seen)
+        line.draw(canvas, pose)
+        drawDrop(canvas, if (page.isOnLine) 1f else seen)
+        pose.color = color
+    }
+
+    /**
+     * Ink gathers at the pen while it rests, and more of it while something is heard: a drop on the empty page. After words a
+     * drop would be a full stop, so there the line swells, as if the pen were pressed.
+     */
+    private fun drawDrop(canvas: Canvas, seen: Float) {
+        val gathers = seen * if (moves) page.rest * stretch.at * stretch.at * (1f - flat.at) * (1f - drawnIn.at) else stretch.at
+        if (gathers < 0.01f) return
+        val loud = if (moves) line.loudness else level
+        val breath = 0.5f - 0.5f * cos(clock % 3200L * (2f * PI.toFloat() / 3200f))
+        kb.paints.fill.color = VoiceLine.blend(pose.color, kb.paints.theme.keyTextColor, gathers)
+        if (page.isEmpty) {
+            val size = 1.7f + 2.6f * loud + 0.5f * breath * (1f - loud)
+            canvas.drawCircle(pose.penX, pose.penY, 0.5f * pose.thick + (size * kb.density - 0.5f * hair) * gathers, kb.paints.fill)
+            return
+        }
+        if (page.turn > 0f) return
+        val high = 0.5f * hair + (0.35f * breath * (1f - loud) + 1.5f * loud) * kb.density * gathers
+        val wide = 0.85f * tall
+        val from = pose.penX - if (page.isOnLine) 0.9f * wide else 0f
+        val y = pose.penY
+        swell.rewind()
+        swell.moveTo(from, y - 0.5f * hair)
+        swell.cubicTo(from + 0.5f * wide, y - 0.5f * hair, from + 0.6f * wide, y - high, from + wide, y - high)
+        swell.cubicTo(from + 1.4f * wide, y - high, from + 1.5f * wide, y - 0.5f * hair, from + 2f * wide, y - 0.5f * hair)
+        swell.lineTo(from + 2f * wide, y + 0.5f * hair)
+        swell.cubicTo(from + 1.5f * wide, y + 0.5f * hair, from + 1.4f * wide, y + high, from + wide, y + high)
+        swell.cubicTo(from + 0.6f * wide, y + high, from + 0.5f * wide, y + 0.5f * hair, from, y + 0.5f * hair)
+        swell.close()
+        canvas.drawPath(swell, kb.paints.fill)
+    }
+
+    private fun advance(millis: Int) {
+        val seconds = millis * 0.001f
+        if (isFinishing && isOpen) finishingFor += seconds
+        for (g in glides) g.move(millis)
+        finished.move(millis)
+        flat.move(millis)
+        lost.move(millis)
+        drawnIn.move(millis)
+        if (!isOpen && covered.at == 0f) finished.set(0f)
+        if (!isLeavingScreen()) page.step(millis, clock, level > HEARD)
+        line.move(seconds, if (isOpen) level else 0f, isFinishing && isOpen && finishingFor > 0.35f && page.rest > 0.8f)
+        if (staysUntil != 0L) {
+            if (!page.isDone && clock < staysAtMostUntil) staysUntil = max(staysUntil, clock + READ_MS)
+            else if (clock >= staysUntil) {
+                // Nobody has tapped Done, so it goes away under a finger that may be on its way.
+                if (tapped == null) closedAt = SystemClock.uptimeMillis()
+                leave(isKept = true)
+            }
+        }
+    }
+
+    private fun isLeavingScreen() = !isOpen && staysUntil == 0L
+
+    /** The keyboard, row by row making way for the line that rises. Shades over it are cheaper than a layer. */
+    private fun drawKeysLeaving(canvas: Canvas) {
+        val layout = kb.keyLayout
+        val density = kb.density
+        kb.renderer.draw(canvas)
+        val fill = kb.paints.fill
+        for (i in layout.keys.indices) {
+            val key = layout.keys[i]
+            if (key.action != KeyAction.SPACE || kb.incognito) continue
+            // The line is not there any more.
+            kb.renderer.placeSpaceBar(key.rect, bar)
+            bar.inset(-density, -density)
+            canvas.drawRect(bar, kb.paints.specialKey)
+        }
+        val last = layout.keys[layout.keys.lastIndex].row
+        var top = 0f
+        for (row in 0..last) {
+            var bottom = kb.height.toFloat()
+            if (row < last) for (i in layout.keys.indices) if (layout.keys[i].row == row) bottom = layout.keys[i].rect.bottom + PAD * density
+            val shade = gone[min(last - row, gone.lastIndex)].at
+            fill.color = kb.paints.theme.bgColor and 0x00FFFFFF or ((shade * 255f).toInt() shl 24)
+            canvas.drawRect(layout.dockLeft, top, layout.dockRight, bottom, fill)
+            top = bottom
+        }
+    }
+
+    /** The first key of the row grows into Cancel and the last one into Done. */
+    private fun drawButtons(canvas: Canvas) {
+        val theme = kb.paints.theme
+        val seen = covered.at
+        if (seen == 0f) return
+        val keys = kb.keyLayout.keys
+        val enter = keys[keys.lastIndex]
+        val last = enter.row
+        var i = keys.lastIndex
+        while (i > 0 && keys[i - 1].row == last) i--
+        val first = keys[i].rect
+        plate.set(cancelRect)
+        plate.right = first.right + (cancelRect.right - first.right) * grown.at
+        val shown = VoiceLine.smooth(grown.at * 2.5f - 1.5f)
+        drawButton(canvas, cancelRect, "Cancel", theme.specialKeyBgColor, theme.keyTextColor, seen, 1f, shown)
+        plate.set(doneRect)
+        plate.left = enter.rect.left + (doneRect.left - enter.rect.left) * grown.at
+        val main = grown.at * VoiceLine.smooth(1f - finished.at)
+        // From under the finger it goes on as it is. If not, the old label is gone before the key changes, and then the new one comes.
+        val isTapped = tapped === doneRect && finished.at > 0f
+        val isMain = finished.at < 0.5f
+        val label = if (isTapped) 1f else if (isMain) 1f - finished.at * 2.4f else finished.at * 2f - 1f
+        val top = if (isTapped) theme.keyPressedBgColor else theme.keyTextColor
+        val ink = if (isTapped) VoiceLine.blend(theme.hintTextColor, theme.keyTextColor, main) else if (isMain) theme.bgColor else theme.hintTextColor
+        drawButton(
+            canvas, doneRect, "Done", VoiceLine.blend(theme.specialKeyBgColor, top, main), ink, seen, 1f - main, shown * label.coerceIn(0f, 1f),
+        )
+    }
+
+    /** Draws [rect] where [plate] is now. */
+    private fun drawButton(canvas: Canvas, rect: RectF, label: String, color: Int, ink: Int, seen: Float, edge: Float, shown: Float) {
         val corner = KeyboardRenderer.CORNER_DP * kb.density
         val theme = kb.paints.theme
         val isPressed = pressed === rect
         val text = kb.paints.text
         val fill = kb.paints.fill
-        fill.color = when {
-            isPressed -> theme.keyPressedBgColor
-            isMain -> theme.keyTextColor
-            else -> theme.specialKeyBgColor
-        }
-        canvas.drawRoundRect(rect, corner, corner, fill)
-        if (!isMain) kb.renderer.drawEdge(canvas, rect)
+        fill.color = (if (isPressed) theme.keyPressedBgColor else color) and 0x00FFFFFF or ((seen * 255f).toInt() shl 24)
+        canvas.drawRoundRect(plate, corner, corner, fill)
+        if (edge > 0.02f) kb.renderer.drawEdge(canvas, plate, edge * seen)
+        if (shown == 0f) return
         text.textSize = 14f * kb.density
-        text.color = if (isMain && !isPressed) theme.bgColor else theme.keyTextColor
-        canvas.drawText(label, rect.centerX(), text.centeredBaseline(rect.centerY()), text)
+        text.color = (if (isPressed) theme.keyTextColor else ink) and 0x00FFFFFF or ((shown * 255f).toInt() shl 24)
+        canvas.drawText(label, plate.centerX(), text.centeredBaseline(plate.centerY()), text)
     }
+
+    // ---- Touch ----
 
     /** The finger that opened this can still be down. It does nothing here. */
     fun onTouch(event: MotionEvent) {
@@ -176,10 +515,15 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
      */
     fun isLateTap(event: MotionEvent): Boolean {
         if (event.actionMasked != MotionEvent.ACTION_DOWN && event.actionMasked != MotionEvent.ACTION_POINTER_DOWN) return false
-        if (event.eventTime - closedAt > LATE_MS) return false
-        val target = targetAt(event.getX(event.actionIndex), event.getY(event.actionIndex)) ?: return false
+        // Not if nobody can see it any more.
+        if (staysUntil != 0L && AnimationUtils.currentAnimationTimeMillis() - drawnAt > HIDDEN_MS) settle()
+        if (staysUntil == 0L && event.eventTime - closedAt > LATE_MS) return false
+        val target = targetAt(event.getX(event.actionIndex), event.getY(event.actionIndex))
         // After a button only a double tap can be meant for it.
-        return tapped == null || target === tapped
+        val isLate = target != null && (tapped == null || target === tapped)
+        // Whoever types has read enough.
+        if ((!isLate || tapped == null) && staysUntil != 0L) leave(isKept = true)
+        return isLate
     }
 
     private fun targetAt(x: Float, y: Float): RectF? {
@@ -187,7 +531,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         // Down to the edge of the screen, as with the space bar.
         val slop = 8f * kb.density
         return when {
-            discRect.contains(x, y) -> discRect
+            middleRect.contains(x, y) -> middleRect
             y < cancelRect.top - slop -> null
             x <= cancelRect.right + slop -> cancelRect
             x >= doneRect.left - slop -> doneRect
@@ -195,10 +539,92 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         }
     }
 
-    private companion object {
-        /** The size of the circle behind the microphone when it is loudest, by that of the microphone's own. */
-        const val HALO_MAX = 1.55f
-        const val WAIT_MS = 400L
-        const val LATE_MS = 500L
+    /** Goes from where it is to where it is told to, after a while and in a time of its own. */
+    private class Glide {
+        var at = 0f
+            private set
+        private var from = 0f
+        private var to = 0f
+        private var clock = 0
+        private var delay = 0
+        private var length = 1
+        private var curve = LINEAR
+
+        fun go(to: Float, length: Int, delay: Int = 0, curve: TimeInterpolator = LINEAR) {
+            if (this.to == to) return
+            this.from = at
+            this.to = to
+            this.delay = delay
+            this.curve = curve
+            // The rest of a way takes less.
+            this.length = (length * (0.4f + 0.6f * abs(to - at))).toInt()
+            clock = 0
+        }
+
+        fun move(millis: Int) {
+            if (at == to) return
+            clock += millis
+            val t = (clock - delay) / length.toFloat()
+            at = if (t >= 1f) to else if (t <= 0f) from else from + (to - from) * curve.getInterpolation(t)
+        }
+
+        fun set(value: Float) {
+            to = value
+            at = value
+        }
+
+        fun settle() {
+            at = to
+        }
+    }
+
+    companion object {
+        /** Half the space between two keys, in dp. */
+        private const val PAD = 3f
+        private const val LATE_MS = 500L
+
+        /** No frame for so long: something else is in front of it. */
+        private const val HIDDEN_MS = 150L
+
+        /** The ink of the line, by that of the words. */
+        private const val SOFT = 0.62f
+
+        /** Louder than a quiet room. */
+        private const val HEARD = 0.12f
+
+        /** What the pen has for the final text, and how long that is to be read after its last change. */
+        private const val CATCH_UP_MS = 420L
+        private const val READ_MS = 260L
+        private const val MOST_MS = 1200L
+
+        // The page, in dp.
+        private const val MARGIN_DP = 24f
+        private const val TOP_DP = 7f
+        private const val BOTTOM_DP = 6f
+        private const val SMALLEST_DP = 13f
+        private const val LARGEST_DP = 21f
+        private const val MOST_ROWS = 3
+
+        // By the height of a small letter: how far others reach above and below the line, from one line to the next, and across.
+        private const val UP = 2.32f
+        private const val DOWN = 1.05f
+        private const val PITCH = 3.45f
+        private const val WIDEST = 36f
+
+        private val LINEAR: TimeInterpolator = LinearInterpolator()
+        private val SETTLE = PathInterpolator(0.35f, 0f, 0.1f, 1f)
+        private val DROP = PathInterpolator(0.3f, 0f, 0.2f, 1f)
+        private val SINK = PathInterpolator(0.5f, 0f, 0.6f, 1f)
+
+        private var loaded: Calligraphy? = null
+
+        /** Takes a moment. The first word is a while away when the panel opens, so nobody waits for it. */
+        @Synchronized
+        private fun hand(kb: KeyboardCanvasView): Calligraphy =
+            loaded ?: Calligraphy.load(kb.context.applicationContext ?: kb.context).also { loaded = it }
+
+        private fun load(kb: KeyboardCanvasView) {
+            if (loaded == null) Thread({ runCatching { hand(kb) } }, "calligraphy").apply { isDaemon = true }.start()
+        }
     }
 }

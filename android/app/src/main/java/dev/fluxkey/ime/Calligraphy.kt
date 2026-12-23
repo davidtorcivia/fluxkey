@@ -836,6 +836,9 @@ class Calligraphy(data: ByteArray) {
         val fromLine get() = before.line
         val toLine get() = after.line
 
+        /** Where the ink begins at the height of the small letters, which is what makes a margin. */
+        val margin get() = before.near * scale
+
         val left = bound(0, -1)
         val top = bound(1, -1)
         val right = bound(0, 1)
