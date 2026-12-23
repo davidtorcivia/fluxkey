@@ -778,6 +778,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return null
         // The switch in the settings can change while the keyboard is open.
         updateNextWordWanted()
+        val composing = activeRawWord.toString()
         val res = engine.commitWord(nowMs)
         activeRawWord.clear()
         deletedWordStack.clear()
@@ -795,7 +796,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         var appliedRetroNew: String? = null
         if (res.merged && res.mergedOld.isNotEmpty()) {
             val merged = withInternalEdit {
-                icBridge.commitMergeWithPrev(ic, res.mergedOld, res.committed, appendSpace)
+                icBridge.commitMergeWithPrev(ic, composing, res.mergedOld, res.committed, appendSpace)
             }
             if (!merged) {
                 commitUnmerged(ic, res, appendSpace)
@@ -803,7 +804,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
         } else if (res.retroOld != null && res.retroNew != null && !filledText.startsToken(res.retroOld)) {
             val changed = withInternalEdit {
-                icBridge.commitWordAndChangePrev(ic, res.committed, appendSpace, res.retroOld, res.retroNew)
+                icBridge.commitWordAndChangePrev(ic, composing, res.committed, appendSpace, res.retroOld, res.retroNew)
             }
             if (changed) {
                 appliedRetroOld = res.retroOld

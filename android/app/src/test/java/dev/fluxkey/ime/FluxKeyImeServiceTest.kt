@@ -46,7 +46,9 @@ import javax.xml.parsers.DocumentBuilderFactory
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w411dp-h891dp-xxhdpi")
-class FluxKeyImeServiceTest {
+open class FluxKeyImeServiceTest {
+    /** The kind of [FakeEditor] to type into. */
+    protected open val queued get() = false
     private val app: Application = RuntimeEnvironment.getApplication()
     private lateinit var controller: ServiceController<FluxKeyImeService>
     private lateinit var ime: FluxKeyImeService
@@ -134,7 +136,7 @@ class FluxKeyImeServiceTest {
         open(field(type, pkg).apply { fieldId = id }, text)
 
     private fun open(info: EditorInfo, text: String = "") {
-        ed = FakeEditor(app, text)
+        ed = FakeEditor(app, text, queued)
         info.initialSelStart = ed.selStart
         info.initialSelEnd = ed.selEnd
         ime.onCreateInputMethodInterface().startInput(ed.ic, info)

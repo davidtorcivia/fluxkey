@@ -10,14 +10,26 @@ import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 
-/** The framework's own editing logic on a plain text buffer. */
-class FakeEditor(context: Context, text: String = "") {
+/**
+ * The framework's own editing logic on a plain text buffer.
+ *
+ * @param queued edits wait for the end of the outermost batch, and until then the old text is read, as in Compose text
+ * fields. Deleting does not spare the composing word there either.
+ */
+class FakeEditor(context: Context, text: String = "", private val queued: Boolean = false) {
     val buffer: Editable = SpannableStringBuilder()
     val keys = ArrayList<Int>()
 
     /** The text after each outermost batch of edits, which is when an app reports it. */
     val batches = ArrayList<String>()
     private var batchDepth = 0
+    private val waiting = ArrayList<() -> Unit>()
+    private var isApplying = false
+
+    private fun edit(step: () -> Unit): Boolean {
+        if (queued && batchDepth > 0 && !isApplying) waiting += step else step()
+        return true
+    }
 
     val ic = object : BaseInputConnection(View(context), true) {
         override fun getEditable(): Editable = buffer
@@ -25,7 +37,26 @@ class FakeEditor(context: Context, text: String = "") {
             batchDepth++
             return true
         }
+        override fun commitText(text: CharSequence?, newCursorPosition: Int) = edit { super.commitText(text, newCursorPosition) }
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int) =
+            edit { super.setComposingText(text, newCursorPosition) }
+        override fun finishComposingText() = edit { super.finishComposingText() }
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) = edit {
+            if (queued) {
+                buffer.delete(selEnd, minOf(buffer.length, selEnd + afterLength))
+                buffer.delete(maxOf(0, selStart - beforeLength), selStart)
+                if (composingStart == composingEnd) removeComposingSpans(buffer)
+            } else {
+                super.deleteSurroundingText(beforeLength, afterLength)
+            }
+        }
         override fun endBatchEdit(): Boolean {
+            if (batchDepth == 1 && waiting.isNotEmpty()) {
+                isApplying = true
+                waiting.forEach { it() }
+                waiting.clear()
+                isApplying = false
+            }
             if (--batchDepth == 0) batches += this@FakeEditor.toString()
             return batchDepth > 0
         }

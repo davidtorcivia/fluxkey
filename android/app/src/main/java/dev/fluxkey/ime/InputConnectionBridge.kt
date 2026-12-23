@@ -384,54 +384,95 @@ class InputConnectionBridge {
     }
 
     /**
-     * Replaces the previous word and the composing word with [mergedWord]. Returns false with the
-     * composing word removed if the editor does not have [oldPrevWord] there (something else was
-     * inserted since); the caller then commits the unmerged word.
+     * Replaces the previous word and the composing word [composing] with [mergedWord]. Returns false and changes nothing
+     * if the editor does not have [oldPrevWord] there (something else was inserted since); the caller then commits the
+     * unmerged word.
      */
     fun commitMergeWithPrev(
         ic: InputConnection?,
+        composing: String,
         oldPrevWord: String,
         mergedWord: String,
         appendSpace: Boolean,
     ): Boolean {
         ic ?: return false
+        val before = readBeforeWord(ic, composing, oldPrevWord.length + 4) ?: return false
+        val replaced = when {
+            endsWithWord(before, "$oldPrevWord ") -> oldPrevWord.length + 1
+            endsWithWord(before, oldPrevWord) -> oldPrevWord.length
+            else -> return false
+        }
         ic.beginBatchEdit()
         try {
             ic.setComposingText("", 1)
-            val before = ic.getTextBeforeCursor(oldPrevWord.length + 4, 0)?.toString() ?: ""
-            val replaced = when {
-                endsWithWord(before, "$oldPrevWord ") -> oldPrevWord.length + 1
-                endsWithWord(before, oldPrevWord) -> oldPrevWord.length
-                else -> return false
-            }
             ic.deleteSurroundingText(replaced, 0)
-            val out = if (appendSpace) "$mergedWord " else mergedWord
-            ic.commitText(out, 1)
-            return true
+            commitWord(ic, mergedWord, appendSpace)
         } finally {
             ic.endBatchEdit()
         }
+        return true
     }
 
     /**
-     * Commits [word] and changes the word before it from [oldPrevWord] to [newPrevWord], as one step for the app.
-     * Returns whether [oldPrevWord] was there; [word] is committed in any case.
+     * Commits [word] in place of the composing word [composing] and changes the word before it from [oldPrevWord] to
+     * [newPrevWord], as one step for the app. Returns whether [oldPrevWord] was there; [word] is committed in any case.
      */
     fun commitWordAndChangePrev(
         ic: InputConnection?,
+        composing: String,
         word: String,
         appendSpace: Boolean,
         oldPrevWord: String,
         newPrevWord: String,
     ): Boolean {
         ic ?: return false
+        val before = readBeforeWord(ic, composing, oldPrevWord.length + 4)
+        val now = before?.takeLast(oldPrevWord.length + 1)
+        // With other capitals the user has edited it since.
+        if (now == null || !now.startsWith(oldPrevWord) || !endsWithWord(before, "$oldPrevWord ")) {
+            commitWord(ic, word, appendSpace)
+            return false
+        }
         ic.beginBatchEdit()
         try {
-            commitWord(ic, word, appendSpace)
-            return changePrevWord(ic, oldPrevWord, newPrevWord, word, if (appendSpace) " " else "")
+            ic.setComposingText("", 1)
+            ic.deleteSurroundingText(now.length, 0)
+            // The space as it is in the text, which can be another one.
+            commitWord(ic, newPrevWord + now.last() + word, appendSpace)
         } finally {
             ic.endBatchEdit()
         }
+        return true
+    }
+
+    /**
+     * Up to [length] characters before the composing word, or null if the text does not end with it. To be read before
+     * an edit: inside a batch, Compose still has the text from before the batch.
+     */
+    private fun readBeforeWord(ic: InputConnection, composing: String, length: Int): String? {
+        val snap = getSurroundingSnapshot(ic, length + composing.length, 0) ?: return null
+        if (snap.hasSelection || !snap.before.endsWith(composing)) return null
+        return snap.before.dropLast(composing.length)
+    }
+
+    /**
+     * Replaces [old], which ends with the composing word if there is one, with [new] and the composing word [composing].
+     * Returns false and changes nothing if the text is another.
+     */
+    fun replaceBeforeCursor(ic: InputConnection?, old: String, new: String, composing: String): Boolean {
+        ic ?: return false
+        val snap = getSurroundingSnapshot(ic, old.length, 0) ?: return false
+        if (snap.hasSelection || !endsWithSpaceAware(snap.before, old)) return false
+        ic.beginBatchEdit()
+        try {
+            ic.finishComposingText()
+            ic.deleteSurroundingText(old.length, 0)
+            ic.commitText(new, 1)
+            if (composing.isNotEmpty()) ic.setComposingText(composing, 1)
+        } finally {
+            ic.endBatchEdit()
+        }
+        return true
     }
 
     /**
