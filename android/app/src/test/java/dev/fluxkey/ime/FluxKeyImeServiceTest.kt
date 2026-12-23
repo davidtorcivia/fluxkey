@@ -1928,6 +1928,16 @@ open class FluxKeyImeServiceTest {
         assertEquals("I liteh |ke", ed.toString())
     }
 
+    @Test fun `a word that the app changes while it is typed is not doubled`() {
+        for (delay in listOf(5L, 50L, 400L)) {
+            open()
+            report { type("hel") }
+            report(delay) { ed.set("Hel|") }
+            type("lo ")
+            assertEquals("changed after $delay ms", "Hello |", ed.toString())
+        }
+    }
+
     @Test fun `letter goes to the cursor inside the composing word`() {
         open()
         report { type("helo") }

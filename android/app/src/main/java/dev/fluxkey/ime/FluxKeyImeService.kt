@@ -104,6 +104,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private var isWordLiteral = false
     /** The word being typed began right in front of a letter. */
     private var isInFrontOfWord = false
+    /** Where the word being typed begins, if the app has told. */
+    private var composingStart = -1
     // True right after committing a trailing space so Tap #1 of the next word skips all read IPCs!
     private var knownAtCleanWordBoundary: Boolean = false
     private var hasUserSnippets: Boolean = false
@@ -386,7 +388,13 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             // Swipe Left deleted the first word: keep it on the undo stack.
             else -> !(mayBeOurEdit && deletedWordStack.isNotEmpty())
         }
-        if (!fieldClearedToStart && mayBeOurEdit) {
+        // The app changed the word under the keyboard's hands, for example its capitals. A late report of an older edit has
+        // another place.
+        val wordTakenOver = composingLost && newSelStart == newSelEnd && composingStart >= 0 &&
+            newSelStart == composingStart + activeRawWord.length &&
+            icBridge.readContextBeforeCursor(currentInputConnection, activeRawWord.length).equals(activeRawWord.toString(), true)
+        if (activeRawWord.isEmpty()) composingStart = -1 else if (candidatesStart >= 0) composingStart = candidatesStart
+        if (!fieldClearedToStart && !wordTakenOver && mayBeOurEdit) {
             lastTrackedCursor = newSelStart
             return
         }
@@ -565,6 +573,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         consumeOneShotShift(kv)
         if (activeRawWord.isEmpty()) {
             isWordLiteral = false
+            composingStart = -1
             mark?.isAutoCapital = letterCase == LetterCase.AUTO
         }
 
