@@ -28,6 +28,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder
+import org.robolectric.shadows.ShadowProcess
 import org.robolectric.util.ReflectionHelpers
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -174,6 +175,70 @@ class CrashGuardTest {
         CrashGuard.tryAgain(app)
         install()
         assertNotNull(ModelFile.installed(FluxPrefs(app)))
+    }
+
+    // ---- Dictation ----
+
+    /** A process of its own dictates and ends with [reason], or does not end if that is null. */
+    private fun dictates(reason: Int? = NATIVE) {
+        // What happens after this one has a later time.
+        Thread.sleep(5)
+        opens()
+        ShadowProcess.setPid(pid + 1)
+        CrashGuard.onSpeechBusy(app)
+        CrashGuard.onKeyboardUsed(app)
+        if (reason != null) {
+            ended(reason, after = 0)
+            CrashGuard.onKeyboardDestroyed(app)
+        } else {
+            CrashGuard.onSpeechIdle(app)
+        }
+        ShadowProcess.setPid(1)
+    }
+
+    @Test fun `two crashes while dictating turn that off and nothing else`() {
+        install()
+        assertTrue(CrashGuard.speechAllowed(app))
+        dictates()
+        assertTrue("one crash", CrashGuard.speechAllowed(app))
+        dictates(null)
+        dictates()
+        assertFalse(CrashGuard.speechAllowed(app))
+        assertTrue(CrashGuard.modelAllowed(app))
+        assertEquals(CrashGuard.NORMAL, opens())
+        assertNull(CrashGuard.notice(app))
+        newProcess()
+        assertFalse("remembered", CrashGuard.speechAllowed(app))
+        CrashGuard.trySpeechAgain(app)
+        assertTrue(CrashGuard.speechAllowed(app))
+        dictates()
+        assertTrue("one crash", CrashGuard.speechAllowed(app))
+        dictates()
+        assertFalse(CrashGuard.speechAllowed(app))
+        updatedAt(System.currentTimeMillis())
+        assertTrue("another version", CrashGuard.speechAllowed(app))
+        assertTrue(CrashGuard.modelAllowed(app))
+    }
+
+    @Test fun `a dictation the system ended was no crash, and a crash without one is no dictation's`() {
+        repeat(4) { dictates(ApplicationExitInfo.REASON_LOW_MEMORY) }
+        dictates()
+        repeat(2) {
+            dictates(null)
+            ended(NATIVE)
+        }
+        assertTrue(CrashGuard.speechAllowed(app))
+        assertFalse(CrashGuard.modelAllowed(app))
+    }
+
+    @Test fun `Android 10 only knows that the dictations did not end`() {
+        setSdk(29)
+        repeat(3) { dictates(null) }
+        dictates()
+        assertTrue(CrashGuard.speechAllowed(app))
+        dictates()
+        assertFalse(CrashGuard.speechAllowed(app))
+        assertEquals(CrashGuard.NORMAL, opens())
     }
 
     // ---- Opening ----

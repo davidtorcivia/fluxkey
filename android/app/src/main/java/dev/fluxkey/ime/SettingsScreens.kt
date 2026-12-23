@@ -18,7 +18,7 @@ import android.widget.RadioButton
 import android.widget.Switch
 import kotlin.math.abs
 
-internal enum class Route { MAIN, THEME, SIZE, TYPING, GESTURES, SHORTCUTS, SHORTCUT, WORDS, MODEL, BACKUP }
+internal enum class Route { MAIN, THEME, SIZE, TYPING, GESTURES, SHORTCUTS, SHORTCUT, WORDS, MODEL, VOICE, BACKUP }
 
 /** One screen of the settings. */
 internal abstract class Page(val host: SettingsActivity, val title: String) {
@@ -70,6 +70,12 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
     protected fun add(view: View) = column.addView(view)
     protected fun add(view: View, params: LinearLayout.LayoutParams) = column.addView(view, params)
 
+    /** Names that open web pages, below the fine print. */
+    protected fun links(vararg links: Pair<String, String>) = LinearLayout(host).apply {
+        setPadding(kit.dp(Kit.INSET - 12), 0, kit.dp(Kit.INSET - 12), 0)
+        for ((name, page) in links) addView(kit.textButton(name) { host.openLink(page) }.apply { textSize = 15f })
+    }
+
     /** Adds something that goes on to the edges of the page. */
     protected fun addWide(view: View) {
         column.wide.add(view)
@@ -97,6 +103,7 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
             Route.SHORTCUT -> ShortcutPage(host, arg)
             Route.WORDS -> WordsPage(host)
             Route.MODEL -> ModelPage(host)
+            Route.VOICE -> VoicePage(host)
             Route.BACKUP -> BackupPage(host)
         }
     }
@@ -115,6 +122,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private val tryOut: EditText = kit.field("Type here to try it", lines = 3)
     private val tryOutSlot = slot(14, tryOut)
     private val model = kit.largeRow("Language model") { open(Route.MODEL) }
+    private val voice = kit.largeRow("Voice typing") { open(Route.VOICE) }
     private val ownSettings = kit.largeRow("Use my settings again", "Off after a crash") { tryAgain() }.apply { stacked = true }
     private val crashReport = kit.largeRow("Save crash report") { host.pickReport() }.apply { visibility = View.GONE }
     private val backup = kit.largeRow("Backup") { open(Route.BACKUP) }
@@ -132,6 +140,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             kit.largeRow("Shortcuts") { open(Route.SHORTCUTS) },
             kit.largeRow("Your words") { open(Route.WORDS) },
             model,
+            voice,
             backup,
             crashReport,
         )) add(row)
@@ -140,7 +149,8 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
         kit.synced {
             // Only what is going on right now: the settings themselves show the rest.
             val off = CrashGuard.level(host)
-            model.value(downloadProgress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
+            model.value(ModelDownloader.progress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
+            voice.value(VoiceDownloader.progress().ifEmpty { if (CrashGuard.speechAllowed(host)) "" else "Off" })
             ownSettings.visibility = visible(off == CrashGuard.BASIC)
             backup.value(if (AutoBackup.status(host).problem != null) "Not saved" else "")
             setup = host.setupState()

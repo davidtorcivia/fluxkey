@@ -67,7 +67,10 @@ class KeyboardCanvasView(
     internal var isPasswordField: Boolean = false
         private set
 
-    /** Holding the emoji key dictates, and it says so. */
+    /** Holding the emoji key does something: it dictates, or leads to where that is set up. */
+    var hasVoiceKey: Boolean = false
+
+    /** It dictates, and it says so. */
     var canDictate: Boolean = false
         set(value) {
             if (field == value) return

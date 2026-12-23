@@ -1,6 +1,7 @@
 package dev.fluxkey.ime
 
 import android.content.Context
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -12,11 +13,18 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipException
 
-/** One exact model file. Size and digest are those of the download: the installed file is packed and differs. */
-data class PinnedModel(val url: String, val sizeBytes: Long, val sha256: String) {
+/** One exact model file. Size and digest are those of the download, whatever becomes of it. */
+data class PinnedModel(
+    val url: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    /** If it is gzipped, the size of what is in it. */
+    val unpackedBytes: Long? = null,
+) {
     companion object {
         val FUTO_ENGLISH_TAP = PinnedModel(
             url = "https://huggingface.co/trevon/futo-english-tap/resolve/f1dd2367b16ff07adf185a26ece8ec0e81f21ecc/futo-english-tap-v4b-q8_0.gguf",
@@ -32,8 +40,8 @@ class DownloadCancelled : IOException("cancelled")
 class ModelMismatch(message: String) : IOException(message)
 
 /**
- * Streams [input] to [tmp], checking size and digest on the way, and moves it to [dest] only if both
- * match. [tmp] never outlives a failure and [dest] is untouched by one.
+ * Streams [input] to [tmp], checking size and digest on the way and unpacking it if it is packed, and moves it to [dest]
+ * only if everything matches. [tmp] never outlives a failure and [dest] is untouched by one.
  */
 fun installPinned(
     input: InputStream,
@@ -43,24 +51,46 @@ fun installPinned(
     isCancelled: () -> Boolean = { false },
     onProgress: (Long) -> Unit = {},
 ) {
+    val digest = MessageDigest.getInstance("SHA-256")
+    var total = 0L
+    val checked = object : InputStream() {
+        override fun read(): Int = throw UnsupportedOperationException()
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (isCancelled()) throw DownloadCancelled()
+            val n = input.read(b, off, len)
+            if (n < 0) return n
+            total += n
+            if (total > model.sizeBytes) throw ModelMismatch("larger than ${model.sizeBytes} bytes")
+            digest.update(b, off, n)
+            onProgress(total)
+            return n
+        }
+    }
     try {
-        val digest = MessageDigest.getInstance("SHA-256")
-        var total = 0L
+        val buf = ByteArray(64 * 1024)
         FileOutputStream(tmp).use { out ->
-            val buf = ByteArray(64 * 1024)
-            while (true) {
-                if (isCancelled()) throw DownloadCancelled()
-                val n = input.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > model.sizeBytes) throw ModelMismatch("larger than ${model.sizeBytes} bytes")
-                digest.update(buf, 0, n)
-                out.write(buf, 0, n)
-                onProgress(total)
+            var written = 0L
+            val limit = model.unpackedBytes ?: model.sizeBytes
+            try {
+                val content = if (model.unpackedBytes == null) checked else GZIPInputStream(checked.buffered(buf.size), buf.size)
+                while (true) {
+                    val n = content.read(buf)
+                    if (n < 0) break
+                    written += n
+                    if (written > limit) throw ModelMismatch("more than $limit bytes in it")
+                    out.write(buf, 0, n)
+                }
+                // What is behind the end of a packed file counts too.
+                while (checked.read(buf) >= 0) continue
+            } catch (e: ZipException) {
+                throw ModelMismatch("${e.message}")
+            } catch (_: EOFException) {
+                // Its size says so below.
             }
+            if (total < model.sizeBytes) throw IOException("connection closed after $total of ${model.sizeBytes} bytes")
+            if (written != limit) throw ModelMismatch("$written bytes in it")
             out.fd.sync()
         }
-        if (total < model.sizeBytes) throw IOException("connection closed after $total of ${model.sizeBytes} bytes")
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
         if (actual != model.sha256) throw ModelMismatch("SHA-256 is $actual")
         if (!tmp.renameTo(dest)) throw IOException("could not move the file into place")
@@ -69,20 +99,33 @@ fun installPinned(
     }
 }
 
+/** Downloads the language model. */
+internal object ModelDownloader : Downloader(listOf(PinnedModel.FUTO_ENGLISH_TAP)) {
+    // Packing writes the file a second time.
+    override val roomNeeded = 2 * PinnedModel.FUTO_ENGLISH_TAP.sizeBytes
+
+    override fun fetch(app: Context, get: (PinnedModel, tmp: File, dest: File) -> Unit) {
+        if (!CrashGuard.modelAllowed(app)) throw IOException("the language model is off after a crash")
+        get(files.single(), ModelFile.temporary(app, "part"), ModelFile.temporary(app, "download"))
+    }
+
+    override fun install(app: Context) = ModelFile.install(app, ModelFile.temporary(app, "download"))
+}
+
 /**
- * Downloads the pinned model, one download per process: it survives rotating or leaving Settings.
+ * Downloads the pinned [files] of one model, one download at a time: it survives rotating or leaving Settings.
  * [listener] is called on the download thread.
  */
-object ModelDownloader {
+internal abstract class Downloader(val files: List<PinnedModel>) {
     data class State(
         val active: Boolean = false,
         /** 0..100, or -1 while connecting. At 100 it is being installed. */
         val percent: Int = -1,
-        val label: String = "",
         /** Why the last download failed; empty after a success or a cancel. */
         val error: String = "",
     )
 
+    private val size = files.sumOf { it.sizeBytes }
     private val executor = Executors.newSingleThreadExecutor()
     private var cancelled = false
     private var connection: HttpURLConnection? = null
@@ -91,12 +134,21 @@ object ModelDownloader {
         private set
     @Volatile var listener: ((State) -> Unit)? = null
 
+    /** What has to be free before the first file comes, besides [ModelFile.SPACE_MARGIN], in bytes. */
+    protected abstract val roomNeeded: Long
+
+    /** Has to [get] each of the [files], from the first to the last. */
+    abstract fun fetch(app: Context, get: (PinnedModel, tmp: File, dest: File) -> Unit)
+
+    /** Puts to use what was fetched, which is gone afterwards. Returns false if it does not run on this phone. */
+    protected abstract fun install(app: Context): Boolean
+
     fun start(context: Context) {
         val app = context.applicationContext
         synchronized(this) {
             if (state.active) return
             cancelled = false
-            state = State(active = true, label = "Connecting... (tap to cancel)")
+            state = State(active = true)
         }
         listener?.invoke(state)
         executor.execute { run(app) }
@@ -119,30 +171,12 @@ object ModelDownloader {
     private fun isCancelled(): Boolean = synchronized(this) { cancelled }
 
     private fun run(app: Context) {
-        val model = PinnedModel.FUTO_ENGLISH_TAP
-        val tmp = ModelFile.temporary(app, "part")
-        val checked = ModelFile.temporary(app, "download")
         val error = try {
-            if (!CrashGuard.modelAllowed(app)) throw IOException("the language model is off after a crash")
-            // Packing writes the file a second time.
-            if (app.filesDir.usableSpace < 2 * model.sizeBytes + ModelFile.SPACE_MARGIN) throw IOException("ENOSPC")
-            val conn = open(model.url)
-            val length = conn.contentLengthLong
-            if (length > 0L && length != model.sizeBytes) throw ModelMismatch("server offers $length bytes")
-            var lastUpdate = 0L
-            conn.inputStream.use { inp ->
-                installPinned(inp, model, tmp, checked, ::isCancelled) { done ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastUpdate >= 120L) {
-                        lastUpdate = now
-                        val pct = (done * 100L / model.sizeBytes).toInt()
-                        val label = String.format(
-                            Locale.US, "%.1f / %.1f MB (tap to cancel)", done / MB, model.sizeBytes / MB,
-                        )
-                        state = State(active = true, percent = pct, label = label)
-                        listener?.invoke(state)
-                    }
-                }
+            var before = 0L
+            fetch(app) { model, tmp, dest ->
+                if (before == 0L && tmp.parentFile!!.usableSpace < roomNeeded + ModelFile.SPACE_MARGIN) throw IOException("ENOSPC")
+                download(model, tmp, dest, before)
+                before += model.sizeBytes
             }
             // From here on it is too late to cancel.
             synchronized(this) {
@@ -150,7 +184,7 @@ object ModelDownloader {
                 state = State(active = true, percent = 100)
             }
             listener?.invoke(state)
-            if (!ModelFile.install(app, checked)) throw IOException("the model does not run on this phone")
+            if (!install(app)) throw IOException("the model does not run on this phone")
             null
         } catch (e: Exception) {
             // Cancelling closes the socket, which surfaces as some other I/O error.
@@ -163,6 +197,25 @@ object ModelDownloader {
         }
         state = State(error = error.orEmpty())
         listener?.invoke(state)
+    }
+
+    /** [before] is how much of the [files] is there already. */
+    private fun download(model: PinnedModel, tmp: File, dest: File, before: Long) {
+        val conn = open(model.url)
+        val length = conn.contentLengthLong
+        if (length > 0L && length != model.sizeBytes) throw ModelMismatch("server offers $length bytes")
+        var lastUpdate = 0L
+        conn.inputStream.use { inp ->
+            installPinned(inp, model, tmp, dest, ::isCancelled) { done ->
+                val now = System.currentTimeMillis()
+                if (now - lastUpdate >= 120L) {
+                    lastUpdate = now
+                    val pct = ((before + done) * 100L / size).toInt()
+                    state = State(active = true, percent = pct)
+                    listener?.invoke(state)
+                }
+            }
+        }
     }
 
     private fun open(url: String): HttpURLConnection {
@@ -203,7 +256,8 @@ object ModelDownloader {
             it.message?.let { m -> "ENOSPC" in m || "No space left" in m } == true
         }
 
-    private const val MAX_REDIRECTS = 8
-    private const val MB = 1024.0 * 1024.0
-    private val REDIRECTS = setOf(301, 302, 303, 307, 308)
+    private companion object {
+        const val MAX_REDIRECTS = 8
+        val REDIRECTS = setOf(301, 302, 303, 307, 308)
+    }
 }

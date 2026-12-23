@@ -68,10 +68,14 @@ class BackupTest {
         prefs.recordRecentEmoji("\uD83E\uDD80")
         prefs.ggufModelPath = "/data/model"
         prefs.rememberField("com.example.app #1 1", true)
+        putVoice(app)
+        CrashGuard.onSpeechBusy(app)
         val before = stored.all.filterKeys { it !in listOf("gguf_path", "gguf_import_gen", "prose_fields") }
         val saved = Backup.build(app)!!
         assertEquals("the fields the user typed in and the model stay here", emptyList<String>(),
             entries(saved).values.map { String(it, Charsets.ISO_8859_1) }.filter { "example" in it || "model" in it })
+
+        assertEquals(listOf("settings.json", "words.flb"), entries(saved).keys.sorted())
 
         wipe()
         prefs.swipeThresholdDp = 50

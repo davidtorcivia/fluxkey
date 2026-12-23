@@ -8,6 +8,7 @@ import android.content.SharedPreferences
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.system.OsConstants
 import java.io.File
 import java.io.FileOutputStream
@@ -80,12 +81,13 @@ internal object CrashGuard {
         shown = true
         opening = true
         openings.begin(app)
-        main.postDelayed({
-            orElse(Unit) {
-                openings.end(app)
-                store(app).edit().putLong(OPENED, System.currentTimeMillis()).apply()
-            }
-        }, openings, SETTLED_MS)
+        main.postDelayed({ onKeyboardUsed(app) }, openings, SETTLED_MS)
+    }
+
+    /** It has opened, or the user would not get to do anything with it. */
+    fun onKeyboardUsed(app: Context) = orElse(Unit) {
+        openings.end(app)
+        store(app).edit().putLong(OPENED, System.currentTimeMillis()).apply()
     }
 
     fun onKeyboardDestroyed(app: Context) = orElse(Unit) {
@@ -112,6 +114,43 @@ internal object CrashGuard {
             orElse(Unit) { trials.end(app) }
         }
     }
+
+    // ---- Dictation ----
+
+    /** A crash from here to [onSpeechIdle] counts against dictation and nothing else. Not for the main thread. */
+    fun onSpeechBusy(app: Context) = orElse(Unit) {
+        val busy = speaking(app)
+        if (me !in busy) store(app).edit().putStringSet(SPEAKING, busy + me).commit()
+    }
+
+    fun onSpeechIdle(app: Context) = orElse(Unit) {
+        val busy = speaking(app)
+        if (me in busy) store(app).edit().putStringSet(SPEAKING, busy - me).commit()
+    }
+
+    /** False after two crashes, until an update or [trySpeechAgain]. */
+    fun speechAllowed(app: Context): Boolean = orElse(true) {
+        val ended = speaking(app) - me
+        if (ended.size >= LIMIT) {
+            // Not all of them have to be crashes.
+            val crashed = if (!knowsExits()) ended else crashes(app).map { "${it.pid}" }.intersect(ended)
+            if (crashed.size >= LIMIT) switchSpeech(app, off = updated(app))
+            else store(app).edit().putStringSet(SPEAKING, speaking(app) - ended + crashed).apply()
+        }
+        val off = store(app).getLong(SPEECH_OFF, 0L)
+        off == 0L || off != updated(app)
+    }
+
+    fun trySpeechAgain(app: Context) = orElse(Unit) { switchSpeech(app, off = 0L) }
+
+    private fun switchSpeech(app: Context, off: Long) {
+        store(app).edit().putLong(SPEECH_OFF, off).putLong(SINCE, System.currentTimeMillis()).remove(SPEAKING).commit()
+    }
+
+    private val me get() = "${Process.myPid()}"
+
+    /** The processes that were at it when they ended, and this one if it is. */
+    private fun speaking(app: Context): Set<String> = store(app).getStringSet(SPEAKING, null).orEmpty()
 
     // ---- What is off ----
 
@@ -156,11 +195,17 @@ internal object CrashGuard {
 
     /** The crashes of this version, if two of them were close together. Those that had consequences no longer count. */
     private fun repeatedCrashes(app: Context, after: Long = 0L): List<ApplicationExitInfo> {
-        val since = maxOf(after, updated(app), store(app).getLong(SINCE, 0L))
-        // For a while the system lists a native crash twice: once from when it heard of it, once from the end of the process.
-        val crashes = exits(app).filter { isCrash(it) && it.timestamp > since }.distinctBy { it.pid }.sortedBy { it.timestamp }
+        val speaking = speaking(app)
+        val crashes = crashes(app).filter { it.timestamp > after && "${it.pid}" !in speaking }
         val repeated = crashes.zipWithNext().any { (first, second) -> second.timestamp - first.timestamp <= WINDOW_MS }
         return if (repeated) crashes else emptyList()
+    }
+
+    /** All of them, the oldest first. */
+    private fun crashes(app: Context): List<ApplicationExitInfo> {
+        val since = maxOf(updated(app), store(app).getLong(SINCE, 0L))
+        // For a while the system lists a native crash twice: once from when it heard of it, once from the end of the process.
+        return exits(app).filter { isCrash(it) && it.timestamp > since }.distinctBy { it.pid }.sortedBy { it.timestamp }
     }
 
     // ---- How earlier processes ended ----
@@ -231,4 +276,6 @@ internal object CrashGuard {
     private const val SINCE = "since"
     private const val OPENED = "opened"
     private const val TOLD = "told"
+    private const val SPEAKING = "speaking"
+    private const val SPEECH_OFF = "speech_off"
 }

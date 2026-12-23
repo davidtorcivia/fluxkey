@@ -452,7 +452,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         kb.emojiSearch.isActive -> null
         k.action == KeyAction.SHIFT -> "Caps lock"
         k.action == KeyAction.ENTER -> "One-handed keyboard".takeIf { kb.canToggleOneHanded }
-        k.action == KeyAction.MODE_EMOJI -> "Dictate".takeIf { kb.canDictate }
+        k.action == KeyAction.MODE_EMOJI -> "Dictate".takeIf { kb.hasVoiceKey }
         k.hint.isEmpty() -> null
         shouldObscureKeys() -> "Insert alternate character"
         else -> "Insert ${KeySpeech.symbol(k.hint)}"

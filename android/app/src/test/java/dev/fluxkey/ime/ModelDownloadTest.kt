@@ -8,11 +8,13 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.UnknownHostException
 import java.security.MessageDigest
+import java.util.zip.GZIPOutputStream
 
 class ModelDownloadTest {
     @get:Rule val folder = TemporaryFolder()
@@ -76,6 +78,39 @@ class ModelDownloadTest {
         assertRejected(IOException::class.java, broken)
     }
 
+    @Test fun `a packed file is unpacked`() {
+        fun packed(content: ByteArray) = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(content) } }.toByteArray()
+        fun pin(file: ByteArray, unpacked: Int) = PinnedModel(
+            "https://example.com/m.gz", file.size.toLong(),
+            MessageDigest.getInstance("SHA-256").digest(file).joinToString("") { "%02x".format(it) }, unpacked.toLong(),
+        )
+        val file = packed(data)
+        val good = pin(file, data.size)
+        fun rejected(type: Class<out Throwable>, sent: ByteArray, pin: PinnedModel = good, cancelled: () -> Boolean = { false }) {
+            assertThrows(type) { installPinned(sent.inputStream(), pin, tmp, dest, cancelled) }
+            assertEquals("working model", dest.readText())
+            assertFalse(tmp.exists())
+        }
+        for (i in listOf(0, 5, file.size / 2, file.size - 1)) {
+            rejected(ModelMismatch::class.java, file.copyOf().also { it[i] = (it[i].toInt() xor 1).toByte() })
+        }
+        rejected(IOException::class.java, file.copyOf(file.size / 2))
+        rejected(ModelMismatch::class.java, file + 0)
+        rejected(ModelMismatch::class.java, data.copyOf(file.size))
+        // More comes out than is said, or less.
+        rejected(ModelMismatch::class.java, file, pin(file, data.size - 1))
+        rejected(ModelMismatch::class.java, file, pin(file, data.size + 1))
+        val bomb = packed(ByteArray(20_000_000))
+        rejected(ModelMismatch::class.java, bomb, pin(bomb, data.size))
+        var calls = 0
+        rejected(DownloadCancelled::class.java, file, cancelled = { ++calls > 1 })
+
+        var last = 0L
+        installPinned(file.inputStream(), good, tmp, dest) { last = it }
+        assertTrue(dest.readBytes().contentEquals(data))
+        assertEquals(file.size.toLong(), last)
+    }
+
     @Test fun `errors are explained`() {
         fun text(e: Exception) = ModelDownloader.describe(e)
         assertTrue("internet" in text(UnknownHostException("huggingface.co")))
@@ -92,5 +127,10 @@ class ModelDownloadTest {
             "c8943241f994d039a9ea4e0b335a92e8b7e6580bd188d20e8d327a4f9130f625",
             PinnedModel.FUTO_ENGLISH_TAP.sha256,
         )
+        for (model in VoiceDownloader.files) {
+            assertTrue(Regex("https://huggingface\\.co/TelegramMessenger/TinyASR/resolve/66eb28e9aa05ea81270ea0d4d65a4e1676df85b7/models/[^/]+\\.gz").matches(model.url))
+        }
+        assertEquals(35_337_796L, VoiceDownloader.files.sumOf { it.sizeBytes })
+        assertEquals("33.7 MB, 38.6 MB", "%.1f MB, %.1f MB".format(35_337_796 / 1048576.0, VoiceModel.SIZE / 1048576.0))
     }
 }
