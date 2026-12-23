@@ -160,7 +160,7 @@ class EmojiPanelTest {
         assertEquals(EmojiCatalog.search("cat fa"), EmojiCatalog.search(" Cat  fa"))
         assertEquals(listOf("🤷‍♀️"), EmojiCatalog.search("woman shrug"))
         assertEquals(listOf("🤷"), EmojiCatalog.search("shrug"))
-        assertEquals("🐶", EmojiCatalog.search("dogs").first())
+        assertTrue(EmojiCatalog.search("dogs").take(2).containsAll(listOf("🐶", "🐕")))
         assertTrue("🍦" in EmojiCatalog.search("icecream"))
         assertEquals(emptyList<String>(), EmojiCatalog.search("dog pizza"))
         assertEquals(emptyList<String>(), EmojiCatalog.search("qxz"))

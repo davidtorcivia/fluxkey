@@ -163,8 +163,10 @@ object EmojiCatalog {
     fun search(query: String): List<String> {
         val q = plain(query)
         if (q.isEmpty()) return DEFAULT_RECENTS
-        return matches(q)
-            .ifEmpty { if (q.length > 3 && q.endsWith('s')) matches(q.dropLast(1)) else emptyList() }
+        // "dogs" is a search word of one dog, the others are only found as "dog".
+        val singular = if (q.length > 3 && q.endsWith('s')) matches(q.dropLast(1)) else emptyList()
+        return (matches(q) + singular)
+            .distinct()
             // "icecream" for "ice cream".
             .ifEmpty { entries.filter { it.owner == null && q in it.words.replace(" ", "") }.sortedBy { it.rank } }
             .take(MAX_RESULTS)
