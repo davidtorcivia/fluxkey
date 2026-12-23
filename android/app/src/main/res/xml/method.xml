@@ -8,7 +8,7 @@
     tools:targetApi="33">
 
     <subtype
-        android:icon="@drawable/ic_launcher"
+        android:icon="@mipmap/ic_launcher"
         android:imeSubtypeLocale="en_US"
         android:imeSubtypeMode="keyboard"
         android:label="@string/subtype_en_us" />
