@@ -237,13 +237,14 @@ class BrainStore internal constructor(
         private const val FILE_NAME = "brain.flb"
         private const val NOT_LOADED = -1L
 
-        /** The one format the engine reads, `FLB_MAGIC` in the core. */
-        internal const val FORMAT = "FLB7"
+        /** The format the engine writes, `FLB_MAGIC` in the core, and the one of version 1.10, which it also reads. */
+        internal const val FORMAT = "FLB8"
+        private const val FORMAT_1_10 = "FLB7"
 
         /** True for a file of a FluxKey with another format. Nothing is wrong with it, but it does not load. */
         private fun isOtherFormat(bytes: ByteArray): Boolean {
             val header = String(bytes, 0, minOf(bytes.size, FORMAT.length), Charsets.ISO_8859_1)
-            return header != FORMAT && Regex("FLB[0-9]").matches(header)
+            return header != FORMAT && header != FORMAT_1_10 && Regex("FLB[0-9]").matches(header)
         }
 
         private const val MAX_DAMAGED = 4

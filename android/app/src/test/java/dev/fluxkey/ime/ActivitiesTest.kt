@@ -180,6 +180,32 @@ class ActivitiesTest {
         c.stop().destroy()
     }
 
+    @Test fun `every word is listed, without the page having to wait for a long list`() {
+        val words = (0 until 200).map { n -> "word" + "$n".map { 'a' + it.digitToInt() }.joinToString("") }
+        brainFile.writeBytes(brainWith(*words.toTypedArray()))
+        val a = settings("Theme")
+        a.tap("Back")
+        a.find("Your words")!!.let { v -> generateSequence(v) { it.parent as? android.view.View }.first { it.isClickable } }.performClick()
+        val main = shadowOf(Looper.getMainLooper())
+        var most = 0
+        var before = a.shownViews().size
+        val until = System.currentTimeMillis() + 60_000
+        while (a.find(words.last()) == null && System.currentTimeMillis() < until) {
+            if (main.isIdle) Thread.sleep(5) else main.runOneTask()
+            val now = a.shownViews().size
+            most = maxOf(most, now - before)
+            before = now
+        }
+        a.settle()
+        val text = a.shownText().lines().filter { it.startsWith("word") }
+        assertEquals(words.sorted(), text)
+        assertTrue("$most views at once", most < 150)
+        a.tap("Remove ${words[150]}")
+        a.tap("Back")
+        a.settle()
+        assertEquals(words.toSet() - words[150], learned())
+    }
+
     @Test fun `words that are never corrected are listed apart and can be brought back`() {
         brainFile.writeBytes(NativeEngine().use { e ->
             e.learnWord("aoife")

@@ -1,4 +1,4 @@
-//! 4-Tier Private Living Personalization Brain (`FLB7` portable binary format):
+//! 4-Tier Private Living Personalization Brain (`FLB8` portable binary format):
 //! 1. Ephemeral session recency cache (decays over minutes/hours)
 //! 2. Permanent personal lexicon (Swipe Up learned words + exact casing) & anti-correction memory
 //! 3. App-scoped usage priors & zero-UI text expansion snippets
@@ -10,7 +10,9 @@ use crate::spatial::{KeyGaussian, SpatialModel};
 use crate::types::{fnv1a_lower, AppCategory, Posture};
 
 /// On-disk format, ending in a CRC-32 of everything before it. Files with another tag are rejected.
-pub const FLB_MAGIC: &[u8; 4] = b"FLB7";
+pub const FLB_MAGIC: &[u8; 4] = b"FLB8";
+/// The format up to version 1.10, which can still be read.
+const FLB_1_10: &[u8; 4] = b"FLB7";
 
 /// Counters are incremented with plain `+= 1`, so values read from disk stay far below `u32::MAX`.
 const MAX_STORED_COUNT: u32 = 1 << 30;
@@ -50,8 +52,8 @@ impl LearnedWord {
     }
 }
 
-/// A string on its way to becoming one of the user's words: one outside the lexicon, or a common word
-/// typed with capitals inside.
+/// A string on its way to becoming one of the user's words: one outside the lexicon, or a word that the
+/// user writes with other capitals.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UnknownWord {
     /// How often it survived exactly as typed, and how often a correction of it did.
@@ -61,6 +63,10 @@ pub struct UnknownWord {
     pub cased: Option<String>,
     /// `TypingStats::total_words` when it was last typed.
     pub last_seen: u64,
+    /// For the first letter of a known word: the same when it was first typed with `cased`, and the hash of
+    /// the word before it the last time.
+    pub since: u64,
+    pub after: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -149,10 +155,6 @@ pub struct PersonalBrain {
     /// Tier 3B: Zero-UI personal text expansions (`trigger -> expansion`).
     pub snippets: HashMap<String, String>,
 
-    /// Tier 3C: Personal mistype confusion profile `(typed_idx, intended_idx) -> surviving_count`.
-    /// Silently learns your exact recurring finger confusions from accepted autocorrects.
-    pub char_confusions: HashMap<(u8, u8), u16>,
-
     /// Lifetime local typing analytics (WPM, autocorrect save rate, acceptance rate).
     pub stats: TypingStats,
 
@@ -172,7 +174,6 @@ impl Default for PersonalBrain {
             app_word_counts: Default::default(),
             app_totals: [0; AppCategory::COUNT],
             snippets: HashMap::new(),
-            char_confusions: HashMap::new(),
             stats: TypingStats::default(),
             dirty: false,
         }
@@ -310,13 +311,41 @@ impl PersonalBrain {
         }
     }
 
-    /// Replace the casing of a learned word.
-    pub fn set_casing(&mut self, key: &str, word: &str) {
-        if let Some(lw) = self.learned_words.get_mut(key) {
-            lw.canonical = word.to_string();
-            self.unknown_words.remove(key);
+    /// The user chose the case of the first letter of a known word against its usual one. Returns how often that
+    /// happened in a row, and over how many words they typed. `after` is the word before it, if the same one twice
+    /// is to count once: whoever writes `Happy Birthday` need not write `Birthday`.
+    pub fn count_first_case(&mut self, word: &str, after: Option<&str>) -> (u32, u64) {
+        let now = self.stats.total_words;
+        let after = after.map_or(0, fnv1a_lower);
+        let entry = self.unknown_word(alpha_key(word));
+        if entry.cased.as_deref() != Some(word) {
+            *entry = UnknownWord { cased: Some(word.to_string()), last_seen: now, since: now, ..Default::default() };
+        }
+        if after == 0 || after != entry.after {
+            entry.kept += 1;
+            entry.after = after;
+        }
+        (entry.kept, now.saturating_sub(entry.since))
+    }
+
+    /// The user wrote a known word in its usual case.
+    pub fn forget_first_case(&mut self, key: &str) {
+        if self.unknown_words.remove(key).is_some() {
             self.dirty = true;
         }
+    }
+
+    /// The user writes `word` like this from now on. If that is how it is `listed` in the lexicon, there is
+    /// nothing special about it any more.
+    pub fn set_casing(&mut self, key: &str, word: &str, listed: bool) {
+        self.unknown_words.remove(key);
+        if listed {
+            self.learned_words.remove(key);
+        } else {
+            let lw = LearnedWord { canonical: String::new(), count: 1, pinned: false };
+            self.learned_words.entry(key.to_string()).or_insert(lw).canonical = word.to_string();
+        }
+        self.dirty = true;
     }
 
     /// If `word` was typed without capitals inside, an earlier use with some was not a habit.
@@ -615,68 +644,7 @@ impl PersonalBrain {
         false
     }
 
-    /// Learn a user's personal character-substitution tendencies from a surviving accepted autocorrect
-    /// (e.g., if user repeatedly types `m` for `n`, FluxKey personalizes its edit penalties).
-    /// Explicitly excludes adjacent transpositions (`teh`->`the`, `wrod`->`word`) so timing swaps
-    /// never pollute key-substitution probabilities!
-    pub fn observe_accepted_correction(&mut self, raw_literal: &str, accepted_word: &str) {
-        if raw_literal.is_empty() || accepted_word.is_empty() || accepted_word.contains(' ') {
-            return;
-        }
-        let raw_a = alpha_key(raw_literal);
-        let acc_a = alpha_key(accepted_word);
-        if raw_a.len() < 3 || raw_a.len() != acc_a.len() || raw_a == acc_a {
-            return;
-        }
-        let rb = raw_a.as_bytes();
-        let ab = acc_a.as_bytes();
-        let mut diffs: [(u8, u8); 2] = [(0, 0); 2];
-        let mut diff_pos: [usize; 2] = [0; 2];
-        let mut n_diff = 0usize;
-        for i in 0..rb.len() {
-            if rb[i] != ab[i] {
-                if n_diff >= 2 {
-                    return; // Too dissimilar to attribute to clean per-letter confusion.
-                }
-                let t = rb[i].wrapping_sub(b'a');
-                let g = ab[i].wrapping_sub(b'a');
-                if t < 26 && g < 26 {
-                    diffs[n_diff] = (t, g);
-                    diff_pos[n_diff] = i;
-                    n_diff += 1;
-                }
-            }
-        }
-        // Adjacent transposition (`teh`->`the`, `sned`->`send`, `recieve`->`receive`): skip!
-        if n_diff == 2
-            && diff_pos[1] == diff_pos[0] + 1
-            && diffs[0].0 == diffs[1].1
-            && diffs[0].1 == diffs[1].0
-        {
-            return;
-        }
-        for &(t, g) in &diffs[..n_diff] {
-            let e = self.char_confusions.entry((t, g)).or_insert(0);
-            *e = e.saturating_add(1).min(500);
-            self.dirty = true;
-        }
-    }
-
-    /// Personalized substitution log-prob bonus when the user has repeatedly made `(typed -> target)`.
-    #[inline]
-    pub fn personal_sub_log_prob(&self, typed_idx: usize, target_idx: usize) -> Option<f32> {
-        if typed_idx == target_idx || self.char_confusions.is_empty() {
-            return None;
-        }
-        let cnt = *self.char_confusions.get(&(typed_idx as u8, target_idx as u8))?;
-        if cnt < 3 {
-            return None;
-        }
-        // Smoothly relaxes from -3.15 (at 3 obs) up to -1.70 (frequent personal habit).
-        Some((-3.45 + (cnt as f32).ln() * 0.42).clamp(-3.15, -1.70))
-    }
-
-    /// Serialize entire personal brain + relative biometric spatial heatmaps + lifetime stats + personal confusions.
+    /// Serialize entire personal brain + relative biometric spatial heatmaps + lifetime stats.
     pub fn serialize(&self, spatial: &SpatialModel) -> Vec<u8> {
         let mut out = Vec::with_capacity(4096);
         out.extend_from_slice(FLB_MAGIC);
@@ -722,6 +690,8 @@ impl PersonalBrain {
             out.extend_from_slice(&u.kept.to_le_bytes());
             out.extend_from_slice(&u.replaced.to_le_bytes());
             out.extend_from_slice(&u.last_seen.to_le_bytes());
+            out.extend_from_slice(&u.since.to_le_bytes());
+            out.extend_from_slice(&u.after.to_le_bytes());
         }
 
         // 3. Top-25k Bigrams sorted by frequency.
@@ -795,18 +765,6 @@ impl PersonalBrain {
         out.extend_from_slice(&self.stats.total_reverts.to_le_bytes());
         out.extend_from_slice(&self.stats.total_chars.to_le_bytes());
         out.extend_from_slice(&self.stats.total_typing_ms.to_le_bytes());
-
-        // 9. Personal mistype confusion matrix (top 256 pairs).
-        let mut conf_vec: Vec<((u8, u8), u16)> =
-            self.char_confusions.iter().map(|(&k, &v)| (k, v)).collect();
-        conf_vec.sort_by(|a, b| b.1.cmp(&a.1));
-        conf_vec.truncate(256);
-        out.extend_from_slice(&(conf_vec.len() as u16).to_le_bytes());
-        for ((t, g), cnt) in conf_vec {
-            out.push(t);
-            out.push(g);
-            out.extend_from_slice(&cnt.to_le_bytes());
-        }
 
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -895,10 +853,11 @@ pub struct BrainSnapshot {
 
 impl BrainSnapshot {
     pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
-        let Some((body, stored)) = data.split_last_chunk::<4>().filter(|(body, _)| body.starts_with(FLB_MAGIC))
-        else {
+        let Some((body, stored)) = data.split_last_chunk::<4>() else { return Err("invalid FLB header") };
+        let from_1_10 = body.starts_with(FLB_1_10);
+        if !from_1_10 && !body.starts_with(FLB_MAGIC) {
             return Err("invalid FLB header");
-        };
+        }
         if crc32(body) != u32::from_le_bytes(*stored) {
             return Err("FLB checksum mismatch");
         }
@@ -948,13 +907,15 @@ impl BrainSnapshot {
             }
         }
 
-        for _ in 0..r.count(20)? {
+        for _ in 0..r.count(if from_1_10 { 20 } else { 36 })? {
             let (key, cased) = (r.str()?, r.str()?);
             let word = UnknownWord {
                 kept: r.u32()?.min(MAX_STORED_COUNT),
                 replaced: r.u32()?.min(MAX_STORED_COUNT),
                 cased: Some(cased).filter(|c| !c.is_empty()),
                 last_seen: r.u64()?,
+                since: if from_1_10 { 0 } else { r.u64()? },
+                after: if from_1_10 { 0 } else { r.u64()? },
             };
             brain.unknown_words.insert(key, word);
         }
@@ -981,6 +942,15 @@ impl BrainSnapshot {
             brain
                 .anti_corrections
                 .insert(key, pen.clamp(0.0, MAX_ANTI_PENALTY));
+        }
+
+        if from_1_10 {
+            // Every step of Swipe Down banned a correction then, also on the way back to it. Those that came
+            // about like that look like all others, except where the keys are a word of the user, or two words
+            // that had been merged: there, the user went back to exactly what they had typed.
+            brain.anti_corrections.retain(|(raw, _, _), _| {
+                raw.contains(' ') || brain.learned_words.contains_key(&alpha_key(raw))
+            });
         }
 
         // 6. App-scoped unigrams.
@@ -1010,12 +980,10 @@ impl BrainSnapshot {
             last_commit_ms: 0,
         };
 
-        // 9. Personal mistype confusion profile.
-        for _ in 0..r.u16()? {
-            let (t, g) = (r.u8()?, r.u8()?);
-            let cnt = r.u16()?;
-            if t < 26 && g < 26 && t != g && cnt > 0 {
-                brain.char_confusions.insert((t, g), cnt);
+        if from_1_10 {
+            // Pairs of keys that corrections had swapped. The touch model does that better.
+            for _ in 0..r.u16()? {
+                r.take(4)?;
             }
         }
 

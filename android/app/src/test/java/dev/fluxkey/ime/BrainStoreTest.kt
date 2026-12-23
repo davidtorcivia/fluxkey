@@ -129,8 +129,8 @@ class BrainStoreTest {
         assertEquals(BrainImport.OTHER_VERSION, store.importFrom("FLB6 one,two".byteInputStream()))
         assertEquals("<new>", words(current))
 
-        // A damaged file of the current format is.
-        for (bad in listOf("FLB7 cut o", "FLB", "")) {
+        // A damaged file of a format that can be read is.
+        for (bad in listOf("FLB7 cut o", "FLB8 cut o", "FLB", "")) {
             current.writeBytes(bad.toByteArray())
             assertEquals(BrainLoad.DAMAGED, store.openSession(FakeEngine()).load())
             assertTrue(store.hasDamagedFiles())

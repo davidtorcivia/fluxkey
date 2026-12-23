@@ -229,6 +229,8 @@ pub struct WordDecoder {
     pub lattice: Vec<LatticeSlot>,
     /// The user took back a correction of the word being typed and typed the same keys again.
     pub(crate) insisted: bool,
+    /// The same, but the keyboard had only changed the case of the letters.
+    pub(crate) keeps_case: bool,
     /// The words of the current sentence, up to 32.
     pub sentence_words: Vec<String>,
     /// True immediately after sentence-ending punctuation (`.`, `!`, `?`): suppresses cross-sentence
@@ -276,6 +278,7 @@ impl WordDecoder {
             revision: 0,
             lattice: Vec::with_capacity(LATTICE_HISTORY),
             insisted: false,
+            keeps_case: false,
             sentence_words: Vec::with_capacity(32),
             sentence_boundary: false,
             after_symbol: false,
@@ -440,7 +443,6 @@ impl WordDecoder {
         prefix: &str,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
         now_ms: u64,
     ) {
         self.clear_current_word();
@@ -459,7 +461,6 @@ impl WordDecoder {
                     if ch.is_ascii_uppercase() { LetterCase::Shift } else { LetterCase::Lower },
                     spatial,
                     lexicon,
-                    brain,
                 );
             }
         }
@@ -467,7 +468,7 @@ impl WordDecoder {
     }
 
     /// Pop the last character (apostrophe or tap) mid-word and rebuild incremental beam cleanly.
-    pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+    pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon) {
         if self.apostrophe_positions.last() == Some(&self.taps.len()) {
             self.apostrophe_positions.pop();
             self.revision += 1;
@@ -480,18 +481,18 @@ impl WordDecoder {
         let new_len = self.taps.len();
         self.apostrophe_positions.retain(|&p| p <= new_len);
         self.letter_cases.truncate(new_len);
-        self.replay_taps(spatial, lexicon, brain);
+        self.replay_taps(spatial, lexicon);
     }
 
     /// Rebuild the beam from the taps of the current word.
-    fn replay_taps(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+    fn replay_taps(&mut self, spatial: &SpatialModel, lexicon: &Lexicon) {
         let taps = std::mem::take(&mut self.taps);
         let apostrophes = std::mem::take(&mut self.apostrophe_positions);
         let cases = std::mem::take(&mut self.letter_cases);
         let seeded = self.seeded.min(taps.len());
         self.clear_current_word();
         for tap in taps {
-            self.push_tap(tap, spatial, lexicon, brain);
+            self.push_tap(tap, spatial, lexicon);
         }
         self.apostrophe_positions = apostrophes;
         self.letter_cases = cases;
@@ -504,13 +505,12 @@ impl WordDecoder {
         &mut self,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
         if self.taps.is_empty() {
             self.clear_current_word();
             return;
         }
-        self.replay_taps(spatial, lexicon, brain);
+        self.replay_taps(spatial, lexicon);
     }
 
     /// Add a letter and the case it was typed in.
@@ -520,22 +520,20 @@ impl WordDecoder {
         case: LetterCase,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
-        self.push_tap(tap, spatial, lexicon, brain);
+        self.push_tap(tap, spatial, lexicon);
         // An overlong word does not take any more taps.
         if self.taps.len() > self.letter_cases.len() {
             self.letter_cases.push(case);
         }
     }
 
-    /// Advance the A* heuristic spatial + cognitive + personal-confusion beam by 1 tap (`< 0.15 ms`).
+    /// Advance the A* heuristic spatial + cognitive beam by 1 tap (`< 0.15 ms`).
     fn push_tap(
         &mut self,
         tap: TapPoint,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
         // Bound max taps per word to prevent O(N^2) slowdown on key-mashing.
         if self.taps.len() >= 32 {
@@ -564,26 +562,14 @@ impl WordDecoder {
         self.key_certainty.push(certainty);
         let swap_penalty = PENALTY_TRANSPOSITION + SWAP_CLEAN_BONUS * (12.0 * certainty).exp();
 
-        // Top 8 spatially plausible keys + cognitive/phonetic + personal learned confusions of nearest key.
+        // Top 8 spatially plausible keys + cognitive/phonetic confusions of nearest key.
         // Tuple: `(key_idx, log_prob, is_pure_cognitive_sub)`.
         let mut active_keys: Vec<(usize, f32, bool)> = Vec::with_capacity(16);
         for &(k, lp) in ranked_keys.iter().take(8) {
             active_keys.push((k, lp, false));
         }
-        let has_personal_conf = !brain.char_confusions.is_empty();
         for k in 0..26 {
-            let personal_lp = if has_personal_conf {
-                brain.personal_sub_log_prob(nearest_k, k)
-            } else {
-                None
-            };
-            let sub_lp = match (cognitive_sub_log_prob(nearest_k, k), personal_lp) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(cog_lp) = sub_lp {
+            if let Some(cog_lp) = cognitive_sub_log_prob(nearest_k, k) {
                 let is_cog_only = k != nearest_k && cog_lp > key_lp[k] + 1.25;
                 if let Some(existing) = active_keys.iter_mut().find(|x| x.0 == k) {
                     if cog_lp > existing.1 {
@@ -1103,6 +1089,7 @@ impl WordDecoder {
         let typed = self.raw_literal(spatial);
         let raw_literal = typed.to_ascii_lowercase();
         let word_case = self.word_case();
+        let keeps_case = std::mem::take(&mut self.keeps_case);
 
         if taps.is_empty() {
             return CommitAction {
@@ -1142,7 +1129,7 @@ impl WordDecoder {
             };
         }
 
-        let (_, prev2) = self.preceding_words(0);
+        let (prev1, prev2) = self.preceding_words(0);
         let mut weighed = self.weigh(spatial, lexicon, lm, brain, app, now_ms);
         self.insisted = false;
 
@@ -1166,7 +1153,11 @@ impl WordDecoder {
             picked_up,
             is_derived,
         } = weighed;
+        // A correction that was turned down stays within reach of Swipe Down.
+        let turned_down = |c: &&Candidate| brain.is_anti_corrected(&raw_literal, &c.word, prev1.as_deref());
+        let turned_down = candidates.iter().skip(6).find(turned_down).cloned();
         candidates.truncate(6);
+        candidates.extend(turned_down);
 
         // 7b. Entropy-Gated Abstention ("First, Do No Harm"):
         // If `raw_literal` is a valid known English word tapped cleanly AND the top
@@ -1226,9 +1217,8 @@ impl WordDecoder {
         let capitalize = self.letter_case(0).is_upper();
         winner = apply_casing(&winner, capitalize, force_upper);
         // Shift overrules a casing that was only picked up from use.
-        let shift_wins = self.has_typed_title_case()
-            && winner.eq_ignore_ascii_case(&typed)
-            && picked_up_casing(&raw_alpha, lexicon, brain).is_some();
+        let shifted = self.has_typed_title_case() && picked_up_casing(&raw_alpha, lexicon, brain).is_some();
+        let shift_wins = (keeps_case || shifted) && winner.eq_ignore_ascii_case(&typed);
         if shift_wins {
             winner = typed.clone();
         }

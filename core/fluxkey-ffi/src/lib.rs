@@ -866,8 +866,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeBrainInspe
     handle: jlong,
 ) -> jstring {
     let json = with_engine(handle, "{}".to_string(), |eng| {
-        let (learned, learned_total, anti, anti_total, cal_keys, best_posture) =
-            eng.inspector_snapshot();
+        let (learned, anti, cal_keys, best_posture) = eng.inspector_snapshot();
         let st = &eng.brain.stats;
         let wpm = safe_f32(st.avg_wpm());
         let accept_pct = if st.total_autocorrects > 0 {
@@ -878,7 +877,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeBrainInspe
         };
         let mut s = String::with_capacity(2048);
         s.push_str(&format!(
-            "{{\"totalWords\":{},\"autocorrects\":{},\"reverts\":{},\"acceptPct\":{:.1},\"avgWpm\":{:.1},\"calibratedKeys\":{},\"posture\":{},\"neuralLoaded\":{},\"learnedTotal\":{},\"antiTotal\":{},\"learned\":[",
+            "{{\"totalWords\":{},\"autocorrects\":{},\"reverts\":{},\"acceptPct\":{:.1},\"avgWpm\":{:.1},\"calibratedKeys\":{},\"posture\":{},\"neuralLoaded\":{},\"learned\":[",
             st.total_words,
             st.total_autocorrects,
             st.total_reverts,
@@ -886,9 +885,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeBrainInspe
             wpm,
             cal_keys,
             best_posture as u8,
-            eng.model.is_loaded(),
-            learned_total,
-            anti_total
+            eng.model.is_loaded()
         ));
         for (i, (w, cnt, pin)) in learned.iter().enumerate() {
             if i > 0 {

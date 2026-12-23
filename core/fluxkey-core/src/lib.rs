@@ -167,7 +167,7 @@ mod tests {
         let oh_blob = oh_engine.save_brain_bytes();
         let mut inspector_eng = FluxKeyEngine::new();
         inspector_eng.load_brain_bytes(&oh_blob).expect("load one-handed");
-        let (_, _, _, _, cal_keys, best_posture) = inspector_eng.inspector_snapshot();
+        let (_, _, cal_keys, best_posture) = inspector_eng.inspector_snapshot();
         assert!(cal_keys >= 4);
         assert_eq!(best_posture, Posture::OneHandedLeft);
 
@@ -639,13 +639,12 @@ mod tests {
         inc_eng.set_incognito(false);
         assert_eq!(inc_eng.brain.stats.total_words, 0);
         assert!(inc_eng.brain.session_cache.is_empty());
-        assert!(inc_eng.brain.char_confusions.is_empty());
         assert!(inc_eng.brain.learned_words.is_empty());
         assert!(inc_eng.decoder.lattice.is_empty() && inc_eng.decoder.sentence_words.is_empty());
     }
 
     #[test]
-    fn astar_trie_heuristics_personal_confusions_bayesian_merge_and_sdot_accuracy() {
+    fn astar_trie_heuristics_bayesian_merge_and_sdot_accuracy() {
         // 1. A* subtree heuristics packed into FLX2 zero-parse 8-byte trie nodes!
         let lex = lexicon::Lexicon::built_in_minimal();
         assert!(lex.max_subtree_lp(0) > -5.0, "root subtree lp should equal max word prior");
@@ -711,30 +710,7 @@ mod tests {
         let rebuilt = engine.commit_word(900);
         assert_eq!(rebuilt.committed, "work");
 
-        // 3. Personal mistype confusion profile learns clean substitutions, ignores transpositions, & roundtrips!
-        for _ in 0..4 {
-            engine.brain.observe_accepted_correction("zork", "work");
-            engine.brain.observe_accepted_correction("teh", "the");
-        }
-        let z_idx = letter_idx('z').unwrap();
-        let w_idx = letter_idx('w').unwrap();
-        let e_idx = letter_idx('e').unwrap();
-        let h_idx = letter_idx('h').unwrap();
-        assert!(
-            engine.brain.personal_sub_log_prob(z_idx, w_idx).is_some(),
-            "personal confusion (z->w) must activate after >= 3 accepted corrections"
-        );
-        assert!(
-            engine.brain.personal_sub_log_prob(e_idx, h_idx).is_none()
-                && engine.brain.personal_sub_log_prob(h_idx, e_idx).is_none(),
-            "adjacent transpositions (teh->the) must NOT pollute char_confusions!"
-        );
-        let blob = engine.save_brain_bytes();
-        let mut engine2 = FluxKeyEngine::new();
-        engine2.load_brain_bytes(&blob).unwrap();
-        assert!(engine2.brain.personal_sub_log_prob(z_idx, w_idx).is_some());
-
-        // 4. ARM64 sdot 4-row blocked Q8_0 matvec numerical verification against exact scalar reference!
+        // 3. ARM64 sdot 4-row blocked Q8_0 matvec numerical verification against exact scalar reference!
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             let cols = 64usize;
@@ -897,9 +873,6 @@ mod reliability_tests {
         e.learn_word_explicit("McFluxy");
         e.brain.record_anti_correction("qork", "work", Some("the"));
         e.set_snippet("omw", "on my way \u{1F697}");
-        for _ in 0..4 {
-            e.brain.observe_accepted_correction("zork", "work");
-        }
         e.brain.observe_unknown_kept("Kaia", true, false);
         e.brain.observe_unknown_replaced("kaua");
         e
@@ -921,7 +894,6 @@ mod reliability_tests {
             sorted(b.anti_corrections.iter()),
             sorted(b.app_word_counts.iter().enumerate().flat_map(|(c, m)| m.iter().map(move |kv| (c, kv)))),
             sorted(b.snippets.iter()),
-            sorted(b.char_confusions.iter()),
         ];
         let mut stats = b.stats.clone();
         stats.last_commit_ms = 0; // session-only, not stored
@@ -959,6 +931,53 @@ mod reliability_tests {
         file[..4].copy_from_slice(b"FLB6");
         resign(&mut file);
         assert!(fresh.load_brain_bytes(&file).is_err(), "another format");
+    }
+
+    /// Written by version 1.10.1: a thumb that lands to the right, `Tadhg`, `kubectl` and `eBay` learned from use,
+    /// `Pallav`, `inthe` and `qork` taught, a snippet, and corrections turned down with Swipe Up (`inthe`), by
+    /// separating merged words (`week end`) and only by swiping down past them (`goimg`, `thr`).
+    #[test]
+    fn a_brain_from_before_the_update_keeps_what_was_learned() {
+        let file = include_bytes!("../tests/data/brain_flb7.flb");
+        let mut e = FluxKeyEngine::new();
+        e.load_brain_bytes(file).unwrap();
+        let mut words: Vec<(&str, u32, bool)> =
+            e.brain.learned_words.values().map(|w| (w.canonical.as_str(), w.count, w.pinned)).collect();
+        words.sort();
+        let taught = [("Pallav", 3, true), ("Tadhg", 2, false), ("eBay", 2, false), ("inthe", 4, true)];
+        assert_eq!(words, [&taught[..], &[("kubectl", 2, false), ("qork", 4, true)]].concat());
+        assert_eq!(e.brain.unknown_words.len(), 3);
+        assert_eq!(e.expand_snippet_trigger("omw").as_deref(), Some("on my way"));
+        assert_eq!((e.brain.stats.total_words, e.brain.stats.total_reverts), (258, 1));
+        assert!(!e.brain.bigrams.is_empty() && !e.brain.trigrams.is_empty());
+
+        // The touch calibration, bit for bit where it is stored as it is.
+        let stored = |at: usize| f32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        let mut calibrated = 0;
+        for (i, g) in e.spatial.gaussians.iter().flatten().enumerate() {
+            let at = 4 + i * 24;
+            assert_eq!(g.samples, u32::from_le_bytes(file[at + 20..at + 24].try_into().unwrap()));
+            if g.samples > 0 {
+                calibrated += 1;
+                assert!((g.mean_x - e.spatial.layout[i % 26].x - stored(at)).abs() < 1e-6);
+                assert_eq!((g.var_x, g.var_y, g.cov_xy), (stored(at + 8), stored(at + 12), stored(at + 16)));
+            }
+        }
+        assert!(calibrated >= 26, "{calibrated}");
+
+        let banned = |raw: &str, word: &str| e.brain.is_anti_corrected(raw, word, None);
+        assert!(banned("inthe", "in the") && banned("week end", "weekend"));
+        assert!(!banned("goimg", "going") && !banned("thr", "the"), "cannot be told apart from looking around");
+
+        // It is saved in the new format, which loses nothing more.
+        let saved = e.save_brain_bytes();
+        assert_eq!(&saved[..4], b"FLB8");
+        let mut again = FluxKeyEngine::new();
+        again.load_brain_bytes(&saved).unwrap();
+        assert_eq!(state(&again), state(&e));
+        for len in 0..file.len() {
+            assert!(again.load_brain_bytes(&file[..len]).is_err(), "accepted {len} bytes");
+        }
     }
 
     #[test]
@@ -1029,6 +1048,18 @@ mod reliability_tests {
         assert!(fresh.expand_snippet_trigger("huge").is_none());
         assert!(fresh.expand_snippet_trigger("omw").is_some());
         assert!(fresh.brain.learned_words.contains_key("mcfluxy"));
+    }
+
+    #[test]
+    fn the_inspector_lists_everything() {
+        let mut e = FluxKeyEngine::new();
+        let name = |i: usize| format!("w{}{}", (b'a' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char);
+        for i in 0..300 {
+            e.learn_word_explicit(&name(i));
+            e.brain.record_anti_correction(&name(i), "work", None);
+        }
+        let (learned, anti, ..) = e.inspector_snapshot();
+        assert_eq!((learned.len(), anti.len()), (300, 300));
     }
 
     #[test]
@@ -2180,6 +2211,168 @@ mod literal_tests {
         }
     }
 
+    /// The shipped lexicon with some of its words written differently.
+    fn engine_listing(words: &[&str]) -> FluxKeyEngine {
+        let mut e = shipped_engine();
+        let all: Vec<(String, f32)> = (0..e.lexicon.word_count())
+            .map(|i| {
+                let word = e.lexicon.word(i);
+                let listed = words.iter().find(|w| w.eq_ignore_ascii_case(word)).copied();
+                (listed.unwrap_or(word).to_string(), e.lexicon.word_lp(i).exp() * 1e9)
+            })
+            .collect();
+        e.set_lexicon(crate::lexicon::Lexicon::build_from_entries(all.iter().map(|(w, f)| (w.as_str(), *f as f64))));
+        e
+    }
+
+    /// Types a sentence, with shift for its capitals. Returns what is on the screen.
+    fn write(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        let words = text.split(' ').map(|word| {
+            let first = if word.starts_with(char::is_uppercase) { LetterCase::Shift } else { LetterCase::Lower };
+            type_cased(e, word, first);
+            e.commit_word(5_000).committed
+        });
+        let out = words.collect::<Vec<_>>().join(" ");
+        e.reset_sentence();
+        out
+    }
+
+    #[test]
+    fn a_capital_that_the_user_keeps_typing_is_learned_for_a_known_word() {
+        let mut e = engine_listing(&["rose", "bristol", "sarah"]);
+        for (n, text) in ["ask Rose about it", "met Bristol people", "with Rose today", "hi Sarah", "in Bristol now"].iter().enumerate() {
+            assert_eq!(write(&mut e, text), *text);
+            assert!(e.brain.learned_words.is_empty(), "{n}");
+        }
+        assert_eq!(write(&mut e, "ask rose"), "ask rose", "back in lower case");
+        for text in ["ask Rose about it", "with Rose today", "to Bristol then"] {
+            write(&mut e, text);
+        }
+        assert_eq!((casing(&e, "rose"), casing(&e, "bristol").as_deref()), (None, Some("Bristol")));
+        let mut e2 = engine_listing(&["rose", "bristol", "sarah"]);
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        assert_eq!(write(&mut e2, "is Rose's car here"), "is Rose's car here", "the run goes on after a restart");
+        assert_eq!(write(&mut e2, "for rose and bristol"), "for Rose and Bristol");
+        assert_eq!(casing(&e2, "sarah"), None);
+        // It is an ordinary word in all other ways.
+        assert!(!e2.brain.learned_words["rose"].pinned);
+        assert!(e2.forget_word_explicit("Rose"));
+        assert_eq!(write(&mut e2, "for rose"), "for rose");
+    }
+
+    #[test]
+    fn capitals_that_say_nothing_about_a_known_word_are_not_learned() {
+        let mut e = engine_listing(&["birthday", "rose", "bill", "frank"]);
+        for _ in 0..4 {
+            // Sentence starts, by the keyboard and by hand.
+            use_at_start(&mut e, "Rose");
+            write(&mut e, "Rose is here");
+            // Capitals throughout, titles, and always the same phrase.
+            write(&mut e, "a ROSE for me");
+            write(&mut e, "the ROSE is red");
+            write(&mut e, "see The Bill Of Rights");
+            write(&mut e, "read Frank Talk now");
+            write(&mut e, "Happy Birthday to you");
+        }
+        // After a comma, a quote or the like.
+        for before in ["so, ", "say \"", "no: ", "1. "] {
+            e.reset_sentence();
+            e.set_context_text(before);
+            type_cased(&mut e, "Rose", LetterCase::Shift);
+            e.commit_word(5_000);
+        }
+        e.reset_sentence();
+        assert!(e.brain.learned_words.is_empty(), "{:?}", e.brain.learned_words);
+        assert_eq!(write(&mut e, "a rose and bill and frank"), "a rose and bill and frank");
+        // `I` is no title.
+        for text in ["so I Rose", "do Rose I", "but I'm Rose"] {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "rose").as_deref(), Some("Rose"));
+    }
+
+    #[test]
+    fn an_everyday_word_needs_more_than_a_talk_about_somebody_of_that_name() {
+        let mut e = engine_listing(&["will"]);
+        let talk = ["ask Will", "with Will today", "is Will here", "and Will too", "hi Will", "to Will then"];
+        for text in talk {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "will"), None);
+        assert_eq!(write(&mut e, "it will be fine"), "it will be fine");
+        // Somebody who would have written it by now if they ever did.
+        write(&mut e, talk[0]);
+        for _ in 0..350 {
+            write(&mut e, "all good at home");
+        }
+        for text in talk {
+            write(&mut e, text);
+        }
+        assert_eq!(casing(&e, "will").as_deref(), Some("Will"));
+    }
+
+    /// Types `text`, swipes its last word away and types that again. Returns what the word is then.
+    fn insist_on_lower_case(e: &mut FluxKeyEngine, text: &str) -> String {
+        e.reset_sentence();
+        let (before, last) = text.rsplit_once(' ').unwrap();
+        e.set_context_text(&format!("{before} "));
+        tap_word(e, last, 0.0, 0.0);
+        let first = e.commit_word(5_000).committed;
+        assert!(first.starts_with(char::is_uppercase), "{first}");
+        e.on_word_deleted_matching(&first);
+        tap_word(e, last, 0.0, 0.0);
+        let second = e.commit_word(6_000).committed;
+        e.reset_sentence();
+        second
+    }
+
+    #[test]
+    fn a_listed_capital_goes_if_the_user_keeps_taking_it_back() {
+        let listing = ["March", "English", "Monday"];
+        let mut e = engine_listing(&listing);
+        assert_eq!(write(&mut e, "in march or on monday"), "in March or on Monday");
+        // The same keys again are kept as they are, and the second time they are learned.
+        assert_eq!(insist_on_lower_case(&mut e, "they march"), "march");
+        assert_eq!(write(&mut e, "in march"), "in March", "that may have been the other word");
+        assert_eq!(insist_on_lower_case(&mut e, "they march"), "march");
+        assert_eq!(casing(&e, "march"), None, "the capital was fine in between");
+        let mut e2 = engine_listing(&listing);
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        assert_eq!(insist_on_lower_case(&mut e2, "we march"), "march");
+        assert_eq!(write(&mut e2, "they march on monday"), "they march on Monday");
+        assert_eq!(write(&mut e2, "it is English and march"), "it is English and march");
+        // Shift still makes a capital, and brings the usual one back if it is always there.
+        for text in ["in March", "since March", "by March"] {
+            assert_eq!(write(&mut e2, text), text);
+        }
+        assert_eq!(write(&mut e2, "in march"), "in March");
+        assert_eq!(casing(&e2, "march"), None);
+
+        // Swipe Up settles it at once.
+        e2.set_context_text("my ");
+        tap_word(&mut e2, "english", 0.0, 0.0);
+        assert_eq!(e2.commit_word(5_000).committed, "English");
+        assert_eq!(e2.revert_and_learn_last().unwrap().1, "english");
+        assert_eq!(write(&mut e2, "speak english"), "speak english");
+        for text in ["in English", "speak English", "my English", "good English"] {
+            write(&mut e2, text);
+        }
+        assert_eq!(write(&mut e2, "speak english"), "speak english", "what is taught stays");
+    }
+
+    #[test]
+    fn a_learned_capital_goes_when_the_user_takes_it_back() {
+        let mut e = engine_listing(&["rose"]);
+        for text in ["ask Rose about it", "with Rose today", "hi Rose"] {
+            write(&mut e, text);
+        }
+        assert_eq!(write(&mut e, "a rose"), "a Rose");
+        assert_eq!(insist_on_lower_case(&mut e, "a rose"), "rose");
+        assert_eq!(write(&mut e, "a rose"), "a rose");
+        assert_eq!(casing(&e, "rose"), None);
+    }
+
     /// An engine that has learned `Tadhg` from three uses.
     fn knows_tadhg() -> FluxKeyEngine {
         let mut e = shipped_engine();
@@ -2331,6 +2524,151 @@ mod literal_tests {
         e.reset_sentence();
         assert_eq!(use_word(&mut e, &context, "natalka"), "natalka", "learned");
         assert_eq!(use_word(&mut e, &context, "natalia"), "Natalia", "still a word");
+    }
+
+    /// Slips that the keyboard corrects, and that stay corrected for whoever only looks at the alternatives.
+    const SLIPS: &[(&str, &str)] =
+        &[("thr", "the"), ("goimg", "going"), ("abput", "about"), ("knpw", "know"), ("thimgs", "things"), ("peiple", "people")];
+
+    /// Types `keys` after `before` and swipes down until `stop` says so. Returns the words swiped to.
+    fn swipe(e: &mut FluxKeyEngine, before: &str, keys: &str, mut stop: impl FnMut(&str) -> bool) -> Vec<String> {
+        e.reset_sentence();
+        e.set_context_text(before);
+        tap_word(e, keys, 0.0, 0.0);
+        e.commit_word(5_000);
+        let mut seen = Vec::new();
+        while !seen.last().is_some_and(|w: &String| stop(w)) {
+            assert!(seen.len() < 40, "{keys}: {seen:?}");
+            seen.push(e.cycle_next_candidate().unwrap().1);
+        }
+        seen
+    }
+
+    fn reloaded(e: &mut FluxKeyEngine) -> FluxKeyEngine {
+        let mut e2 = shipped_engine();
+        e2.load_brain_bytes(&e.save_brain_bytes()).unwrap();
+        e2
+    }
+
+    #[test]
+    fn looking_at_the_alternatives_does_not_end_a_correction() {
+        for &(keys, right) in SLIPS {
+            // All the way round, and to some other word.
+            for round in [true, false] {
+                let mut e = shipped_engine();
+                let stop = |w: &str| if round { w == right } else { w != right && w != keys };
+                let seen = swipe(&mut e, "with ", keys, stop);
+                assert!(!round || seen.iter().any(|w| w == keys), "{keys} is offered on the way: {seen:?}");
+                assert!(e.brain.anti_corrections.is_empty(), "nothing is settled yet");
+                e.reset_sentence();
+                assert!(e.brain.anti_corrections.is_empty(), "{:?}", e.brain.anti_corrections);
+                let mut e = reloaded(&mut e);
+                if round {
+                    assert_eq!(use_word(&mut e, &["with"], keys), right);
+                }
+                assert_ne!(use_word(&mut e, &["so"], keys), keys);
+            }
+        }
+    }
+
+    #[test]
+    fn only_going_back_to_the_keys_ends_a_correction_and_picking_the_word_brings_it_back() {
+        for &(keys, right) in SLIPS {
+            let mut e = shipped_engine();
+            swipe(&mut e, "with ", keys, |w| w == keys);
+            e.reset_sentence();
+            assert!(e.brain.is_anti_corrected(keys, right, None));
+            let mut e = reloaded(&mut e);
+            assert_eq!(use_word(&mut e, &["with"], keys), keys);
+            swipe(&mut e, "with ", keys, |w| w == right);
+            e.reset_sentence();
+            assert!(!e.brain.is_anti_corrected(keys, right, Some("with")), "{keys}");
+        }
+    }
+
+    #[test]
+    fn a_swipe_is_settled_once_whatever_comes_after_it() {
+        let banned = |e: &FluxKeyEngine| e.brain.anti_corrections.get(&("goimg".into(), "going".into(), 0)).copied();
+        let once = Some(4.5);
+        let to_keys = |e: &mut FluxKeyEngine| swipe(e, "with ", "goimg", |w| w == "goimg");
+
+        // The next word, or the cursor goes elsewhere.
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        tap_word(&mut e, "home", 0.0, 0.0);
+        assert_eq!(banned(&e), None);
+        e.commit_word(6_000);
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.discard_pending_observation();
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+
+        // Several times round.
+        let mut e = shipped_engine();
+        let mut seen = 0;
+        swipe(&mut e, "with ", "goimg", |w| {
+            seen += usize::from(w == "goimg");
+            seen == 3
+        });
+        e.reset_sentence();
+        assert_eq!(banned(&e), once);
+
+        // The word was deleted, so it was not what the user wanted after all. The same keys again are.
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.on_word_deleted_matching("goimg");
+        assert_eq!(use_word(&mut e, &["with"], "goimg"), "going");
+        let mut e = shipped_engine();
+        to_keys(&mut e);
+        e.on_word_deleted_matching("goimg");
+        tap_word(&mut e, "goimg", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "goimg");
+        // Another alternative that was deleted for the keys.
+        let mut e = shipped_engine();
+        let other = swipe(&mut e, "with ", "goimg", |w| w != "going" && w != "goimg").pop().unwrap();
+        e.on_word_deleted_matching(&other);
+        tap_word(&mut e, "goimg", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "goimg");
+        assert!(e.brain.is_anti_corrected("goimg", &other, None) && banned(&e) == once);
+
+        // Back at a word that was learned long ago.
+        let mut e = shipped_engine();
+        e.set_context_text("");
+        for word in ["goimg", "home"] {
+            tap_word(&mut e, word, 0.0, 0.0);
+            e.commit_word(5_000);
+        }
+        e.on_word_deleted_matching("home");
+        let uses = |e: &FluxKeyEngine| e.brain.session_cache.get("going").map_or(0.0, |u| u.0).round();
+        assert_eq!(uses(&e), 1.0);
+        while e.cycle_next_candidate().unwrap().1 != "going" {}
+        e.reset_sentence();
+        assert_eq!((uses(&e), banned(&e)), (1.0, None));
+    }
+
+    #[test]
+    fn swipe_up_after_swipe_down_turns_down_the_keyboards_word() {
+        let mut e = shipped_engine();
+        let other = swipe(&mut e, "with ", "goimg", |w| w != "going" && w != "goimg").pop().unwrap();
+        assert_eq!(e.revert_and_learn_last().unwrap(), (other.clone(), "goimg".into(), true));
+        assert!(e.brain.is_anti_corrected("goimg", "going", None));
+        e.reset_sentence();
+        assert!(!e.brain.is_anti_corrected("goimg", &other, None));
+        assert_eq!(e.brain.learned_words["goimg"].pinned, true);
+    }
+
+    #[test]
+    fn swiping_all_the_way_round_does_not_doubt_the_users_own_word() {
+        let mut e = knows_tadhg();
+        swipe(&mut e, "ask ", "tadhg", |w| w == "Tadhg");
+        e.reset_sentence();
+        assert_eq!(uses(&e, "tadhg"), 4);
+        swipe(&mut e, "ask ", "tadhg", |w| w != "Tadhg");
+        e.reset_sentence();
+        assert_eq!(uses(&e, "tadhg"), 2);
     }
 
     #[test]
