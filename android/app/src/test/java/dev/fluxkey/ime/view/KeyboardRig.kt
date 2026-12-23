@@ -58,6 +58,9 @@ class RecordingListener : KeyboardListener {
     override fun onFanTick() {}
     override fun onKeyTouchDown() { events += "keyDown" }
     override fun onOneHandedModeChanged(mode: Int) { events += "oneHanded $mode" }
+    override fun onVoiceKey() { events += "voice" }
+    override fun onVoiceDone() { events += "voiceDone" }
+    override fun onVoiceCancel() { events += "voiceCancel" }
 }
 
 /** A font with every emoji but those in [missing]. Without it the tests have no emoji at all. */

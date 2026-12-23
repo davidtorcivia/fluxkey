@@ -1,6 +1,10 @@
 package dev.fluxkey.ime
 
 import android.annotation.TargetApi
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -44,6 +48,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private lateinit var model: LanguageModel
     private var nextWordWanted: Boolean? = null
     private var isKeyboardOpen = false
+
+    /** What to record with. The tests have another one. */
+    internal var microphone: () -> Microphone = { DeviceMicrophone(this) }
+    private val voice = VoiceInput({ microphone() }, VoiceEvents())
+    /** Null unless the user is dictating. */
+    private var dictation: DictatedText? = null
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = endDictationNow()
+    }
 
     private var internalEditDepth = 0
     private var lastInternalEditMs = 0L
@@ -93,6 +106,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         data class OwnSpace(val place: String) : LastAction()
         /** The keyboard took back the space after a period. The text ends with [now] and a space, and would have been [split]. */
         data class JoinedWord(val now: String, val split: String) : LastAction()
+        /** The text ends with the dictated [text], which took the place of the selected text [replaced]. */
+        data class Dictation(val text: String, val replaced: String) : LastAction()
     }
 
     private var lastAction: LastAction = LastAction.None
@@ -145,6 +160,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onDestroy() {
+        endDictationNow()
+        voice.close()
         clipboardMonitor.stop()
         autofill?.onKeyboardHidden()
         mainHandler.removeCallbacksAndMessages(null)
@@ -166,12 +183,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND) model.free()
+        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND) {
+            model.free()
+            voice.free()
+        }
     }
 
     override fun onCreateInputView(): View {
         val view = KeyboardCanvasView(this, prefs, this)
         keyboardView = view
+        // The phone was turned meanwhile.
+        if (dictation != null) {
+            view.openVoice()
+            view.voicePanel.isFinishing = voice.state == VoiceInput.State.FINISHING
+        }
         return view
     }
 
@@ -204,6 +229,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun forgetWord() {
+        dropDictation()
         withInternalEdit { currentInputConnection?.finishComposingText() }
         // The next report is not an echo of our own edit.
         lastInternalEditMs = 0L
@@ -245,6 +271,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onStartInput(attribute, restarting)
         withInternalEdit { currentInputConnection?.finishComposingText() }
         startField(attribute, sameVisit = restarting)
+        keepDictating(restarting)
         if (!restarting) autofill?.onFieldChanged()
         filledText.onInputStarted(attribute, icBridge.isPasswordField, restarting, lastTrackedCursor, currentInputConnection)
         engine.flushPendingObs()
@@ -283,6 +310,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         icBridge.onStartInput(info, prefs.correctEverywhere, sameVisit, currentInputConnection, prefs::wantsCorrections)
         if (icBridge.recheckLearnedProse(currentInputConnection)) rememberField(null)
         updateNextWordWanted()
+        keyboardView?.canDictate = speechEngine() != null
     }
 
     private fun mayShowNextWord() =
@@ -393,6 +421,16 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val now = SystemClock.uptimeMillis()
 
         val mayBeOurEdit = internalEditDepth > 0 || (now - lastInternalEditMs) < 240L
+        dictation?.let { dictated ->
+            val ic = currentInputConnection
+            if (mayBeOurEdit || ic != null && dictated.isThere(ic)) {
+                if (!mayBeOurEdit && candidatesStart < 0) dictated.composingLost = true
+                lastTrackedCursor = newSelStart
+                return
+            }
+            // The user has moved on, or the app has sent the text.
+            dropDictation()
+        }
         val fieldClearedToStart = newSelStart == 0 && newSelEnd == 0 && oldSelStart > 0 && when {
             // The app emptied the field (Send) while a word was composing. Read it to be sure that this is
             // not the late echo of an earlier edit.
@@ -440,7 +478,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 !composingBroken &&
                 // In front of a word, only the exact place tells our own space from a tap.
                 (!afterWordChar || ownSpace() != null) &&
-                (lastTrackedCursor < 0 || cursorDelta in -4..32) &&
+                (lastTrackedCursor < 0 || cursorDelta in -4..32 || lastAction is LastAction.Dictation && cursorDelta > 0) &&
                 isEchoOfLastAction(before)
             ) {
                 lastTrackedCursor = newSelStart
@@ -479,6 +517,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     icBridge.endsWithSpaceAware(before, act.currentPunct)
             LastAction.LiteralSpace -> icBridge.endsWithSpaceAware(before, " ")
             is LastAction.JoinedWord -> icBridge.endsWithSpaceAware(before, "${act.now} ")
+            is LastAction.Dictation -> icBridge.endsWithSpaceAware(before, act.text.takeLast(before.length))
             else -> false
         }
     }
@@ -498,6 +537,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        endDictationNow()
         isKeyboardOpen = false
         if (activeRawWord.isNotEmpty()) {
             withInternalEdit { currentInputConnection?.finishComposingText() }
@@ -560,6 +600,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     ) {
         val ic = currentInputConnection ?: return
         val kv = keyboardView ?: return
+        if (lastAction is LastAction.Dictation) separateFromDictation(ic)
         // Two capitalized words can be a name.
         if (lastAction == LastAction.LiteralSpace && kv.shiftMode == ShiftMode.LOWER) startCorrectingProse(ic)
         val mark = currentMark()
@@ -1159,12 +1200,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (fromRepeat) haptics.tap()
         val ic = currentInputConnection ?: return
         val mark = currentMark()
+        val dictated = lastAction as? LastAction.Dictation
         suppressDoubleSpaceOnce = false
         knownAtCleanWordBoundary = false
         lastAction = LastAction.None
         currentHudAction = HudAction.None
         deletedWordStack.clear()
         contextEpoch++
+        // Someone who holds the key wants to take away the end, and to see where to stop.
+        if (dictated != null && !fromRepeat && takeBackDictation(ic, dictated)) return
 
         if (activeRawWord.isNotEmpty()) {
             val (raw, _) = engine.popTap()
@@ -1376,7 +1420,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             val restored = deletedWordStack.removeLast()
             withInternalEdit { ic.commitText(restored, 1) }
             knownAtCleanWordBoundary = restored.endsWith(' ')
-            if (restored.any { it.isLetterOrDigit() } && !filledText.isActive && !icBridge.isRawField) {
+            // Not a whole dictation, which is no word.
+            if (restored.any { it.isLetterOrDigit() } && restored.trim().none { it.isWhitespace() } &&
+                !filledText.isActive && !icBridge.isRawField
+            ) {
                 engine.onWordRestored(restored.trim())
                 syncLastActionFromLattice(ic, showHud = false)
             }
@@ -1622,6 +1669,162 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             HudAction.Undo -> onSwipeUpUndoOrLearn(null)
             HudAction.None -> {}
         }
+    }
+
+    // ---- Dictation ----
+
+    /** Null if there is nothing to dictate with, or nowhere to: not in password fields, and not after a row of crashes. */
+    private fun speechEngine(): (() -> SpeechEngine)? =
+        if (icBridge.isPasswordField || CrashGuard.basic) null else SpeechEngine.provider(applicationContext)
+
+    override fun onVoiceKey() {
+        val ic = currentInputConnection ?: return
+        val kv = keyboardView ?: return
+        val create = speechEngine() ?: return
+        if (dictation != null) return
+        haptics.learnOrUndo()
+        if (!MicPermissionActivity.isAllowed(this)) {
+            if (!MicPermissionActivity.ask(this)) kv.showGhostHud(MicPermissionActivity.ALLOW, "", null, 2400L)
+            return
+        }
+        val userShift = if (shiftIsAuto || activeRawWord.isNotEmpty()) null else kv.shiftMode
+        endWordAsTyped()
+        currentHudAction = HudAction.None
+        kv.clearGhostHud()
+        dictation = DictatedText(
+            icBridge,
+            ic,
+            startsSentence = { before -> userShift?.let { it != ShiftMode.LOWER } ?: icBridge.shouldAutoCapitalizeFromText(before) },
+            isLowerWord = engine::isUsuallyLowerCase,
+        )
+        registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        // Not announced: the microphone would hear it. The buzz says it.
+        kv.openVoice()
+        voice.start(create)
+    }
+
+    override fun onVoiceDone() = voice.finish()
+
+    override fun onVoiceCancel() {
+        voice.stop()
+        val dictated = closeDictation() ?: return
+        val ic = currentInputConnection ?: return
+        val text = dictated.shown
+        if (withInternalEdit { dictated.remove(ic) } && text.isNotEmpty()) offerDictationBack(text)
+        onDictationEnded(ic, LastAction.None)
+    }
+
+    private inner class VoiceEvents : VoiceInput.Listener {
+        override fun onVoiceState(state: VoiceInput.State) {
+            keyboardView?.voicePanel?.isFinishing = state == VoiceInput.State.FINISHING
+        }
+
+        override fun onVoiceLevel(level: Float) {
+            keyboardView?.voicePanel?.level = level
+        }
+
+        override fun onVoiceText(text: String) {
+            val ic = currentInputConnection
+            if (ic == null || dictation?.let { withInternalEdit { it.show(ic, text) } } == false) {
+                dropDictation()
+                onDictationEnded(ic ?: return, LastAction.None)
+            }
+        }
+
+        override fun onVoiceEnd(text: String, problem: VoiceInput.Problem?) {
+            haptics.tap()
+            commitDictation(text)
+            when (problem) {
+                VoiceInput.Problem.MICROPHONE_IN_USE -> "The microphone is in use"
+                VoiceInput.Problem.NOTHING_HEARD -> "Didn't catch that"
+                null -> return
+            }.let { keyboardView?.showGhostHud(it, "", null, 2400L) }
+        }
+    }
+
+    /** The keyboard closes, or the screen does. What is written so far stays. */
+    private fun endDictationNow() {
+        if (dictation != null) commitDictation(voice.stop())
+    }
+
+    private fun commitDictation(text: String) {
+        val dictated = closeDictation() ?: return
+        val ic = currentInputConnection ?: return
+        val isDone = withInternalEdit { dictated.commit(ic, text).also { if (!it) ic.finishComposingText() } }
+        val last = if (isDone && text.isNotEmpty()) LastAction.Dictation(dictated.shown, dictated.replaced) else LastAction.None
+        onDictationEnded(ic, last)
+    }
+
+    /** Something else has happened to the field. What is written stays, and what is still to come has no place to go. */
+    private fun dropDictation() {
+        if (dictation == null) return
+        voice.stop()
+        closeDictation()
+        withInternalEdit { currentInputConnection?.finishComposingText() }
+    }
+
+    /** Some apps start the input anew after each change, in the same field. */
+    private fun keepDictating(restarting: Boolean) {
+        val dictated = dictation ?: return
+        val ic = currentInputConnection
+        if (restarting && !icBridge.isPasswordField && ic != null && dictated.isThere(ic)) dictated.composingLost = true else dropDictation()
+    }
+
+    private fun closeDictation(): DictatedText? {
+        val dictated = dictation ?: return null
+        dictation = null
+        unregisterReceiver(screenOff)
+        keyboardView?.closeVoice()
+        return dictated
+    }
+
+    /** What was dictated is neither corrected nor learned, but it is what the next word follows. */
+    private fun onDictationEnded(ic: InputConnection, last: LastAction) {
+        lastAction = last
+        contextEpoch++
+        rereadContext()
+        val before = icBridge.readContextBeforeCursor(ic, 96)
+        // The next letter brings a space.
+        setAutoShiftFromText(if (last is LastAction.Dictation && needsSpaceAfter(before)) "$before " else before)
+    }
+
+    /** The word being typed stays as it is, and what the keyboard knew about the text before is over. */
+    private fun endWordAsTyped() {
+        if (activeRawWord.isNotEmpty()) {
+            withInternalEdit { currentInputConnection?.finishComposingText() }
+            activeRawWord.clear()
+            engine.clearWord()
+        }
+        midWordRawEdit = false
+        isWordLiteral = false
+        markSpacing = null
+        deletedWordStack.clear()
+        lastAction = LastAction.None
+        suppressDoubleSpaceOnce = false
+        knownAtCleanWordBoundary = false
+        contextEpoch++
+    }
+
+    /** The user goes on typing right behind the dictated text. */
+    private fun separateFromDictation(ic: InputConnection) {
+        val before = icBridge.readContextBeforeCursor(ic, 96)
+        if (icBridge.isRawField || !needsSpaceAfter(before)) return
+        withInternalEdit { ic.commitText(" ", 1) }
+        noteTextBefore(" ")
+        knownAtCleanWordBoundary = true
+    }
+
+    /** Backspace right after a dictation. Returns false if the text is not there any more as it was. */
+    private fun takeBackDictation(ic: InputConnection, dictated: LastAction.Dictation): Boolean {
+        if (!withInternalEdit { icBridge.replaceBeforeCursor(ic, dictated.text, dictated.replaced, "") }) return false
+        offerDictationBack(dictated.text)
+        onDictationEnded(ic, LastAction.None)
+        return true
+    }
+
+    private fun offerDictationBack(text: String) {
+        pushUndoWord(text)
+        keyboardView?.showGhostHud("Deleted", "Up undo", null, 1500L)
     }
 
     override fun onFanTick() {

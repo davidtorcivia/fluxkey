@@ -193,6 +193,36 @@ internal class KeyIcons {
         c.drawPath(path, strokePaint)
     }
 
+    /** [level] fills it from below, from 0 to 1. The lines get thicker with a [size] above that of the keys. */
+    fun drawMicrophone(c: Canvas, cx: Float, cy: Float, size: Float, color: Int, level: Float = 0f) {
+        val keyStroke = strokePaint.strokeWidth
+        strokePaint.strokeWidth = size * 0.17f
+        strokePaint.color = color
+        val top = cy - size
+        val bottom = cy + size * 0.22f
+        val half = size * 0.36f
+        tmpRect.set(cx - half, top, cx + half, bottom)
+        if (level > 0f) {
+            fillPaint.color = color
+            c.save()
+            c.clipRect(cx - half, bottom - (bottom - top) * level, cx + half, bottom)
+            c.drawRoundRect(tmpRect, half, half, fillPaint)
+            c.restore()
+        }
+        c.drawRoundRect(tmpRect, half, half, strokePaint)
+        val reach = size * 0.68f
+        tmpRect.set(cx - reach, cy - size * 0.78f, cx + reach, cy + size * 0.58f)
+        c.drawArc(tmpRect, 0f, 180f, false, strokePaint)
+        c.drawLine(cx, tmpRect.bottom, cx, cy + size, strokePaint)
+        strokePaint.strokeWidth = keyStroke
+    }
+
+    /** A quarter of a circle, from [start] degrees. */
+    fun drawArc(c: Canvas, circle: RectF, start: Float, color: Int) {
+        strokePaint.color = color
+        c.drawArc(circle, start, 90f, false, strokePaint)
+    }
+
     /** Shown on the space bar in fields where nothing is learned. */
     fun drawPadlock(c: Canvas, cx: Float, cy: Float, s: Float, bodyRadius: Float, color: Int) {
         strokePaint.color = color

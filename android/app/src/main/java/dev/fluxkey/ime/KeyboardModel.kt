@@ -69,4 +69,8 @@ interface KeyboardListener {
     fun onFanTick()
     fun onKeyTouchDown() {}
     fun onOneHandedModeChanged(mode: Int) {}
+    /** The emoji key was held, where [KeyboardCanvasView.canDictate] is true. */
+    fun onVoiceKey() {}
+    fun onVoiceDone() {}
+    fun onVoiceCancel() {}
 }
