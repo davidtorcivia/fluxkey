@@ -363,6 +363,30 @@ class FluxKeyImeServiceTest {
         }
     }
 
+    @Test fun `swipe up takes an unwanted capital back, and it stays away`() {
+        for (end in listOf(" ", ", ")) {
+            startClean()
+            open(text = "the ")
+            type("monday$end")
+            assertEquals("the Monday$end|", ed.toString())
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("the monday$end|", ed.toString())
+            assertEquals("Learned \"monday\" | saved to brain", hud())
+            type("monday ")
+            assertEquals("the monday${end}monday |", ed.toString())
+        }
+    }
+
+    @Test fun `a digit flicked after a name is a digit`() {
+        for (end in listOf(" ", ", ")) {
+            startClean()
+            open(text = "the ")
+            type("monday$end")
+            ime.onSwipeUpUndoOrLearn("5")
+            assertTrue(ed.toString(), ed.toString().startsWith("the Monday${end}5"))
+        }
+    }
+
     @Test fun `private and literal fields take capitals but learn nothing`() {
         for (type in listOf(
             TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,

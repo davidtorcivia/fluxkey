@@ -966,7 +966,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     currentPunct = text,
                     cycleIdx = idx,
                     isFromDoubleSpace = false,
-                    priorCorrected = priorCommitted?.takeIf { it.wasAutocorrected || it.retroNew != null },
+                    priorCorrected = priorCommitted?.takeIf {
+                        it.wasAutocorrected || it.retroNew != null || it.currentWord != it.rawLiteral
+                    },
                     ownSpace = ownSpace,
                 )
                 currentHudAction = if (priorCommitted?.retroNew != null) HudAction.Undo else HudAction.CycleCandidate
@@ -1259,7 +1261,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     lastAction = act.copy(priorCorrected = left, ownSpace = act.ownSpace?.let { icBridge.readPlace(ic) })
                     return
                 }
-                if (prior != null) {
+                // A flicked digit wins over an undo that would only change capitals.
+                if (prior != null && (prior.wasAutocorrected || topRowDigit == null)) {
                     val res = engine.revertAndLearn()
                     if (res != null) {
                         val (oldW, learned) = res
@@ -1272,7 +1275,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                             keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1600L)
                         }
                         lastAction = LastAction.None
-                        noteReverted()
+                        if (prior.wasAutocorrected) noteReverted()
                     }
                     return
                 }
