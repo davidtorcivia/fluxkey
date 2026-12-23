@@ -322,6 +322,10 @@ open class InputConnectionBridgeTest {
             assertTrue(caps(type, "really? "))
             assertTrue(caps(type, "one\n"))
             assertFalse(caps(type, "hello    "))
+            // Without a space, or after an abbreviation, no sentence has ended.
+            assertFalse(caps(type, "example."))
+            assertFalse(caps(type, "at 5 p.m. "))
+            assertTrue(caps(type, "at 5 pm. "))
         }
     }
 
@@ -453,7 +457,7 @@ open class InputConnectionBridgeTest {
 
     @Test fun `punctuation at the end of the text`() {
         ed.set("hello |")
-        assertTrue(bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true))
+        assertEquals(PunctSpaces("hello", tookBefore = true, addedAfter = true), bridge.commitSmartPunctuation(ic, ",", autoSpaceAfter = true))
         assertEquals("hello, |", ed.toString())
         val place = bridge.readPlace(ic)
         assertTrue(bridge.isAtPlace(ic, place))
@@ -477,7 +481,7 @@ open class InputConnectionBridgeTest {
 
     @Test fun `punctuation in numbers and raw fields adds no space`() {
         ed.set("3|")
-        assertFalse(bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true))
+        assertEquals(PunctSpaces("3", tookBefore = false, addedAfter = false), bridge.commitSmartPunctuation(ic, ".", autoSpaceAfter = true))
         assertEquals("3.|", ed.toString())
         val literal = on(TEXT or NO_SUGGESTIONS)
         ed.set("foo |")

@@ -16,6 +16,9 @@ enum class FieldKind {
     EMAIL,
 }
 
+/** What [InputConnectionBridge.commitSmartPunctuation] did: the text [before] the mark, and the spaces it changed. */
+data class PunctSpaces(val before: String, val tookBefore: Boolean, val addedAfter: Boolean)
+
 /** Single-IPC snapshot of text surrounding the cursor (before, after, selection flag). */
 data class SurroundingSnapshot(
     val before: String,
@@ -684,7 +687,7 @@ class InputConnectionBridge {
             if (before.length < 2 || !isSpaceOrNbsp(before[before.length - 1])) return false
             val charBeforeSpace = before[before.length - 2]
             val blocked = isWhitespaceOrNbsp(charBeforeSpace) ||
-                charBeforeSpace in ".?!,:;-/\\([{"
+                charBeforeSpace in ".?!,:;-/\\([{" || endsWithSmiley(before.dropLast(1))
             if (blocked) return false
             ic.deleteSurroundingText(1, 0)
             ic.commitText(". ", 1)
@@ -731,10 +734,16 @@ class InputConnectionBridge {
      *   closing brackets (`) ] }`), percent (`%`), and closing quotes (`"`).
      * - Preserves numeric formats (`3.14`, `1,000`, `10:30`) without inserting unwanted spaces.
      *
-     * Returns whether it put a space after [punct].
+     * @param afterOwnSpace the keyboard put the space before the cursor there after another mark, and the user did not
+     * press Space since. Then a closing quote goes to that mark: `"hello," they said`.
      */
-    fun commitSmartPunctuation(ic: InputConnection?, punct: String, autoSpaceAfter: Boolean): Boolean {
-        ic ?: return false
+    fun commitSmartPunctuation(
+        ic: InputConnection?,
+        punct: String,
+        autoSpaceAfter: Boolean,
+        afterOwnSpace: Boolean = false,
+    ): PunctSpaces {
+        ic ?: return PunctSpaces("", tookBefore = false, addedAfter = false)
         ic.beginBatchEdit()
         try {
             ic.finishComposingText()
@@ -744,7 +753,8 @@ class InputConnectionBridge {
             val precededByDigit = before.isNotEmpty() && before.last().isDigit()
             val endsWithAttachableSpace = before.length >= 2 &&
                 isSpaceOrNbsp(before[before.length - 1]) &&
-                (before[before.length - 2].isLetterOrDigit() || before[before.length - 2] in ")]}\"'%.?!")
+                (before[before.length - 2].isLetterOrDigit() || before[before.length - 2] in ")]}\"'%.?!" ||
+                    afterOwnSpace && before[before.length - 2] in ",;:")
 
             var retractedSpace = false
             val isClausePunct = punct in setOf(".", ",", "!", "?", ";", ":", "...")
@@ -760,6 +770,7 @@ class InputConnectionBridge {
             val suppressNumericSpace = precededByDigit && (punct == "." || punct == ":" || punct == ",")
             val addTrailingSpace = when {
                 isRawField -> false
+                punct == "." && !retractedSpace && isUnfinishedAddress(before) -> false
                 isClausePunct -> autoSpaceAfter && !suppressNumericSpace
                 isCloserOrPercent || isClosingQuote -> autoSpaceAfter && retractedSpace
                 else -> false
@@ -770,7 +781,7 @@ class InputConnectionBridge {
             }
             val out = if (addTrailingSpace) "$punct " else punct
             ic.commitText(out, 1)
-            return addTrailingSpace
+            return PunctSpaces(if (retractedSpace) before.dropLast(1) else before, retractedSpace, addTrailingSpace)
         } finally {
             ic.endBatchEdit()
         }
@@ -828,8 +839,8 @@ class InputConnectionBridge {
         }
         val trimmedEnd = before.trimEnd { isSpaceOrNbsp(it) }
         if (trimmedEnd.isEmpty()) return true
-        // No smart space follows a period here, so `foo.bar` must not become `foo.Bar`.
-        if (isRawField && trimmedEnd.length == before.length && trimmedEnd.last() != '\n') return false
+        // `foo.bar` must not become `foo.Bar`, and `p.m.` ends no sentence.
+        if (trimmedEnd.length == before.length && trimmedEnd.last() != '\n' || endsWithInitials(trimmedEnd)) return false
         val last = trimmedEnd.last()
         return last == '.' || last == '!' || last == '?' || last == '\n'
     }

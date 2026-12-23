@@ -11,6 +11,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
 - **Fleksy-Class Gestures & Hardened Incognito:**
   - **Swipe Left:** Delete previous word (hold to repeat; Swipe Up restores up to 10 deleted words).
   - **Swipe Right / Space:** Commit word + space; **Double Space / Double Swipe Right** inserts `. ` atomically.
+  - **Automatic Spaces:** A space follows a mark like `.` or `:`. If what you type next makes it a smiley, an address or an abbreviation (`:)`, `example.com`, `p.m.`), the text stays as typed.
   - **Swipe Down:** Cycle autocorrect alternatives or trailing punctuation in-place.
   - **Swipe Up:** Revert autocorrect & learn word permanently, take back a change to the word before, restore deleted words, or quick-flick digits on `Q..P`.
   - **Shift Inside a Word:** Capitalizes the next letter (`iPhone`, `McDonald`, `PDFs`). Such words are kept exactly as typed and learned with their capitals.
