@@ -8,9 +8,12 @@ class SpokenWordsTest {
     private val written = ArrayList<String>()
     private var now = 0L
 
+    /** The first word in the line of the pen. */
+    private var open = 0
+
     /** Writes everything down at once and tells what had to be done for it. */
     private fun write(isBegun: Boolean = true, areFirstsMissing: Boolean = false): String {
-        val changes = said.changes(written.toList(), if (isBegun) written.size else 0, areFirstsMissing, now)
+        val changes = said.changes(written.toList(), if (isBegun) written.size else 0, open, areFirstsMissing, now)
         for (change in changes) {
             repeat(change.until - change.from) { written.removeAt(change.from) }
             written.addAll(change.from, change.words)
@@ -101,5 +104,36 @@ class SpokenWordsTest {
         assertEquals("18-18 w399 w400", write(areFirstsMissing = true))
         said.hear(all.toMutableList().also { it[2] = "other"; it[390] = "new" }.joinToString(" "), 2000L, true)
         assertEquals("10-11 new", write(areFirstsMissing = true))
+    }
+
+    @Test
+    fun `a finished line changes only when it is sure, and the pen goes on meanwhile`() {
+        hear("until January 2", final = true)
+        open = 3
+        assertEquals("3-3 and", hear("until January 6th. and to"))
+        assertEquals("until January 2 and", page)
+        assertEquals("what is only spelt differently is the same word", "4-4 to; 2-3 6th", hear("until January 6th and to contact"))
+        // Capitals and marks alone have to be the same twice.
+        assertEquals("5-5 contact", hear("until January 6th, and to contact Priya"))
+        assertEquals("6-6 Priya; 2-3 6th,", hear("until January 6th, and to contact Priya Raman"))
+    }
+
+    @Test
+    fun `the pen does not wait forever for the engine to make up its mind`() {
+        hear("at Priya", final = true)
+        open = 1
+        assertEquals("", hear("atria.raman then", 600))
+        assertEquals("", hear("Pria.roman then", 600))
+        assertEquals("0-2 Priya.roman then", hear("Priya.roman then", 600))
+    }
+
+    @Test
+    fun `the next word can be guessed before it is written`() {
+        hear("Write a short.")
+        assertEquals("short", said.guess("a", now))
+        assertEquals("it is the same word, heard anew", null, said.guess("short", now))
+        assertEquals("another one is in the way", null, said.guess("Write", now))
+        now += SpokenWords.WORD_MS
+        assertEquals("it is written by now", null, said.guess("a", now))
     }
 }

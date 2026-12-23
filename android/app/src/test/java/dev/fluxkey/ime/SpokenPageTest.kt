@@ -36,7 +36,7 @@ class SpokenPageTest {
 
     private fun draw(): Bitmap = bitmap.also {
         it.eraseColor(0)
-        page.draw(Canvas(it), 60f, 420f, Color.BLACK, Color.WHITE, 1f, 0f, Paint())
+        page.draw(Canvas(it), 60f, 420f, Color.BLACK, Color.WHITE, 1f, 0f, 1f, Paint())
     }
 
     private fun ink() = IntArray(1080 * 480).also { draw().getPixels(it, 0, 1080, 0, 0, 1080, 480) }.count { it != 0 }
@@ -53,6 +53,88 @@ class SpokenPageTest {
         620L to "Write a short out of office message saying, \"I'm away until January 6th and to contact Priya.\"",
         1200L to "Write a short out of office message saying, \"I'm away until January 6th and to contact Priya Ramon.\"",
     )
+
+    /** Plays [live] and looks at the page after every frame. */
+    private fun play(look: () -> Unit) {
+        fun wait(ms: Long) {
+            val until = now + ms
+            while (now < until) {
+                now += 16
+                page.step(16, now, isHeard = true)
+                look()
+            }
+        }
+        for ((wait, text) in live) {
+            page.hear(text, now, final = false, moves = true)
+            look()
+            wait(wait)
+        }
+        page.hear(live.last().second.removeSuffix(".\"") + " at northwind.", now, final = true, moves = true)
+        look()
+        wait(2500)
+        assertTrue(page.isDone)
+    }
+
+    @Test
+    fun `no line between two words that stay gets shorter`() {
+        var before = emptyList<Triple<String, Float, Int>>()
+        var most = 0
+        play {
+            val links = page.links()
+            for ((words, length, line) in before) {
+                // As often as they are said, in the same line.
+                val same = links.filter { it.first == words && it.third == line }
+                if (same.size == 1) assertTrue("$words: $length ${same[0].second} at $now", same[0].second > length - 0.6f)
+            }
+            before = links
+            most = maxOf(most, links.count { it.second > 0f })
+        }
+        assertTrue("$most", most > 3)
+    }
+
+    @Test
+    fun `there is one pen, it does not go back a line, and it waits while something else changes`() {
+        var line = 0
+        var ink = 0f
+        var writes: String? = null
+        var changes = 0
+        var isChanging = false
+        play {
+            assertTrue(page.line >= line)
+            line = page.line
+            val inkNow = page.inkOfPen
+            if (page.changing > 0 && isChanging && page.writes == writes) assertTrue("$writes at $now", inkNow <= ink)
+            if (page.changing > 0 && !isChanging) changes++
+            isChanging = page.changing > 0
+            writes = page.writes
+            ink = inkNow
+        }
+        assertTrue("$changes", changes in 1..12)
+        assertTrue(line >= 3)
+    }
+
+    @Test
+    fun `the page has moved before the line lies down there`() {
+        var turns = 0
+        play {
+            if (page.turn > 0.01f) {
+                assertEquals(page.line.toFloat(), page.scrolled)
+                turns++
+            }
+        }
+        assertTrue(turns > 20)
+    }
+
+    @Test
+    fun `the voice is not to be seen where words are taken away`() {
+        hear("I am on the check", 2000)
+        assertEquals(1f, page.voice)
+        page.hear("I am on it now", now, final = false, moves = true)
+        frames(150)
+        assertTrue("${page.voice}", page.voice < 0.2f)
+        frames(1500)
+        assertEquals(1f, page.voice)
+    }
 
     @Test
     fun `every word is written soon after it is known`() {
@@ -135,10 +217,10 @@ class SpokenPageTest {
 
     @Test
     fun `a mark that comes when the pen is on the next line is only added`() {
-        hear("at northwind.io for anything urgent.", 2000, final = true)
+        hear("at northwind.io for anything urgent.", 2000)
         val line = page.line
-        frames(600, isHeard = true)
-        assertEquals("there was too little room", line + 1, page.line)
+        hear("at northwind.io for anything urgent. Congratulations", 600)
+        assertEquals("the next word has no room, although nobody has written it yet", line + 1, page.line)
         page.hear("at northwind.io for anything urgent.\"", now, final = true, moves = true)
         assertEquals(line + 1, page.line)
         frames(500)

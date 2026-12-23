@@ -20,11 +20,16 @@ internal class SpokenWords {
 
     /** When the last text came. */
     private var heardAt = 0L
-    private var isFinal = false
+
+    /** Since when words are kept back that change what was written in a finished line. 0 if there are none. */
+    private var doubtSince = 0L
+    var isFinal = false
+        private set
 
     fun clear() {
         before = emptyList()
         now = emptyList()
+        doubtSince = 0L
         isFinal = false
     }
 
@@ -34,6 +39,7 @@ internal class SpokenWords {
         if (now.size != before.size || letters(now.lastOrNull()) != letters(before.lastOrNull())) lastSince = at
         heardAt = at
         isFinal = final
+        guessedAfter = null
     }
 
     /** Nothing more will be heard but the final text, and nothing better than this for a while. */
@@ -52,6 +58,18 @@ internal class SpokenWords {
 
     private fun isLastHeldBack(at: Long) = !isFinal && now.isNotEmpty() && at < lastSince + WORD_MS
 
+    /** The last word if it comes after the [written] one but is not to be written yet, as it was heard. */
+    fun guess(written: String, at: Long): String? {
+        if (!isLastHeldBack(at) || now.size < 2) return null
+        if (written !== guessedAfter) {
+            guessedAfter = written
+            guess = if (letters(written) == letters(now[now.size - 2])) now.last().trimEnd { it in MARKS }.ifEmpty { null } else null
+        }
+        return guess
+    }
+    private var guessedAfter: String? = null
+    private var guess: String? = null
+
     /** What to write as it is known at the time [at]. */
     fun words(at: Long): List<String> {
         if (isFinal || now.isEmpty()) return now
@@ -67,9 +85,11 @@ internal class SpokenWords {
 
     /**
      * How to get from [written] to what should be there, from right to left. [firsts] are missing if words before the first one of
-     * [written] have left the page. Words from [begun] on are not written yet and can change without anybody seeing it.
+     * [written] have left the page. Words from [begun] on are not written yet and can change without anybody seeing it. Those from
+     * [open] on are in the line of the pen, and it has to put right at once what it is writing there. A finished line is not touched
+     * before it is sure.
      */
-    fun changes(written: List<String>, begun: Int, areFirstsMissing: Boolean, at: Long): List<Change> {
+    fun changes(written: List<String>, begun: Int, open: Int, areFirstsMissing: Boolean, at: Long): List<Change> {
         val all = words(at)
         // Only the end can still be seen.
         val skipped = if (areFirstsMissing) (all.size - written.size - AHEAD).coerceAtLeast(0) else 0
@@ -85,6 +105,7 @@ internal class SpokenWords {
             }
         }
         val out = ArrayList<Change>()
+        var isDoubted = false
         var i = n
         var j = m
         while (i > 0 || j > 0) {
@@ -99,29 +120,40 @@ internal class SpokenWords {
             val end = j
             while (i > 0 || j > 0) {
                 if (i == 0 && areFirstsMissing) break
-                if (i > 0 && j > 0 && cost[i][j] == cost[i - 1][j - 1] + unlike(written[i - 1], next[j - 1])) {
-                    if (written[i - 1] == next[j - 1]) break
+                val isLike = i > 0 && j > 0 && cost[i][j] == cost[i - 1][j - 1] + unlike(written[i - 1], next[j - 1])
+                if (isLike && written[i - 1] == next[j - 1]) break
+                // What is said last is new rather than another word for what is there.
+                if (j > 0 && cost[i][j] == cost[i][j - 1] + GAP) j-- else {
+                    // The pen can go on in an empty line whatever becomes of the one before.
+                    if (i == n && n == open && j < end) break
                     i--
-                    j--
-                } else if (i > 0 && cost[i][j] == cost[i - 1][j] + GAP) i-- else j--
+                    if (isLike) j--
+                }
             }
             val isAtEnd = until == n
             // A last word that is wrong stays until it is known what it is instead.
             if (isAtEnd && j == end && isLastHeldBack(at)) continue
-            val isSure = isFinal || at >= heardAt + MARK_MS
-            if (isAtEnd || i >= begun || isSure || isSaidTwice(next, j, end)) out += Change(i, until, next.subList(j, end).toList())
+            val isUnderPen = i >= open && (isAtEnd || until >= begun)
+            val isSure = isFinal || at >= heardAt + MARK_MS || isAtEnd && doubtSince != 0L && at >= doubtSince + DOUBT_MS
+            if (isUnderPen || i >= begun || isSure || isSaidTwice(next, j, end, isOnlySpelling(written, i, until, next, j, end))) out += Change(i, until, next.subList(j, end).toList())
+            else if (isAtEnd) isDoubted = true
         }
+        if (!isDoubted) doubtSince = 0L else if (doubtSince == 0L) doubtSince = at
         return out
     }
 
-    /** Whether the last text had the same words here, between the same ones. */
-    private fun isSaidTwice(next: List<String>, from: Int, until: Int): Boolean {
+    /** Only capitals and marks change, not the words. */
+    private fun isOnlySpelling(written: List<String>, i: Int, until: Int, next: List<String>, j: Int, end: Int) =
+        until - i == end - j && (0 until end - j).all { letters(written[i + it]) == letters(next[j + it]) }
+
+    /** Whether the last text had the same words here, between the same ones. How they are spelt matters if it [isSpelling] that changes. */
+    private fun isSaidTwice(next: List<String>, from: Int, until: Int, isSpelling: Boolean): Boolean {
         val first = maxOf(from - 1, 0)
         val last = minOf(until + 1, next.size)
         for (start in 0..before.size - (last - first)) {
             if ((first until last).all { k ->
                     val old = before[start + k - first]
-                    if (k in from until until) old == next[k] else letters(old) == letters(next[k])
+                    if (isSpelling && k in from until until) old == next[k] else letters(old) == letters(next[k])
                 }
             ) return true
         }
@@ -143,6 +175,9 @@ internal class SpokenWords {
 
         /** A sentence that has ended. */
         const val MARK_MS = 1300L
+
+        /** The engine cannot make up its mind, and the pen has to go on. */
+        const val DOUBT_MS = 900L
 
         private const val MARKS = ".,;:!?\"”’…"
         private const val GAP = 4

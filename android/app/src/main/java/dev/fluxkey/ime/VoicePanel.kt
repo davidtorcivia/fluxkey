@@ -4,7 +4,6 @@ import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -69,8 +68,11 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var tapped: RectF? = null
     private var closedAt = -LATE_MS
 
+    /** Closed with the words in the text field, not thrown away. */
+    private var isKept = true
+
     private val type = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-    private val page = SpokenPage({ hand(kb) }, type)
+    val page = SpokenPage({ hand(kb) }, type)
     private val line = VoiceLine()
     private val pose = VoiceLine.Pose()
     private var moves = true
@@ -95,6 +97,19 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private val flat = Glide()
     private val lost = Glide()
 
+    /** What is left of the lines above the last one on the way out. */
+    private val above = Glide()
+
+    /** There are words, and the voice beside them is only a ripple. */
+    private val whisper = Glide()
+
+    /** Thrown away or on its way round the bend, the line goes with the ink, and comes back as the straight one that falls. */
+    private var isCut = false
+    private var wasCut = false
+
+    /** How much there is of the drop of ink with which it all begins. */
+    private var drop = 0f
+
     /** Everything is written, and what is left of the line has gone into the pen. */
     private val drawnIn = Glide()
 
@@ -116,7 +131,6 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var softInk = 0
     private val plate = RectF()
     private val bar = RectF()
-    private val swell = Path()
 
     /** The keys are on their way back, and can be typed on already. */
     val isLeaving: Boolean
@@ -140,8 +154,12 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         staysUntil = 0L
         pressed = null
         tapped = null
+        isCut = false
+        wasCut = false
         flat.set(0f)
         lost.set(0f)
+        above.set(1f)
+        whisper.set(0f)
         drawnIn.set(0f)
         ink.go(1f, 50)
         // Nobody sees the line cross a letter: it waits for the lowest rows to go, and they go first.
@@ -159,6 +177,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     fun close(isKept: Boolean = true) {
         if (!isOpen) return
         isOpen = false
+        this.isKept = isKept
         pressed = null
         level = 0f
         closedAt = SystemClock.uptimeMillis()
@@ -178,22 +197,24 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
     private fun leave(isKept: Boolean) {
         staysUntil = 0L
+        isCut = page.turn > 0f || !isKept && !page.isEmpty
+        wasCut = isCut
         // What is thrown away does not wait.
-        val hold = if (page.isEmpty) 0 else if (isKept) 130 else 50
-        if (isKept) flat.go(1f, 190, 0, SINK) else lost.go(1f, 70)
+        val hold = if (page.isEmpty) 0 else if (isKept) 160 else 50
+        if (isKept) flat.go(1f, 160, 0, SINK) else lost.go(1f, 70)
+        above.go(0f, 90)
         drawnIn.go(0f, 150, 0, DROP)
-        rise.go(0f, 190, hold, DROP)
-        stretch.go(0f, 190, hold, DROP)
-        ink.go(0f, 90, hold + 150)
-        val top = topRow()
-        for (i in gone.indices) gone[i].go(0f, 140, hold + if (i == 0) 130 else if (i == 1) 115 else 40 * (top - i).coerceAtLeast(0))
-        grown.go(0f, 200, hold + 20, DROP)
-        covered.go(0f, 80, hold + 160)
+        rise.go(0f, 180, hold, DROP)
+        stretch.go(0f, 180, hold, DROP)
+        ink.go(0f, 90, hold + 110)
+        // The row of the space bar is there before the line comes down on it.
+        // Five rows at most: what is above them must not keep the panel from being gone.
+        for (i in gone.indices) gone[i].go(0f, 120, max(0, hold - 60) + if (i == 0) 0 else 85 + 35 * min(i, 4))
+        grown.go(0f, 150, max(0, hold - 110), DROP)
+        covered.go(0f, 80, max(0, hold - 60) + 60)
         if (!moves) settle()
         kb.invalidate()
     }
-
-    private fun topRow(): Int = kb.keyLayout.keys.let { if (it.isEmpty()) 0 else it[it.lastIndex].row }
 
     private fun settle() {
         if (!isOpen) staysUntil = 0L
@@ -201,6 +222,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         finished.settle()
         flat.settle()
         lost.settle()
+        above.settle()
+        whisper.settle()
         drawnIn.settle()
     }
 
@@ -289,28 +312,27 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         val theme = kb.paints.theme
         canvas.save()
         canvas.clipRect(0f, 0f, kb.width.toFloat(), cancelRect.top - PAD * kb.density + (kb.height - cancelRect.top) * max(1f - rise.at, flat.at))
-        page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, kb.paints.fill)
+        page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, above.at, kb.paints.fill)
         drawLines(canvas)
         canvas.restore()
         if (moves && (isOpen || isLeaving)) kb.postInvalidateOnAnimation()
     }
 
     /** Pulled straight, the letters become the line, which is there already. */
-    private fun seenOfPage() = (1f - lost.at) * (1f - VoiceLine.smooth((flat.at - 0.55f) / 0.45f))
+    private fun seenOfPage() = (1f - lost.at) * (1f - VoiceLine.smooth((flat.at - 0.7f) / 0.3f))
 
     private fun drawLines(canvas: Canvas) {
         val layout = kb.keyLayout
         val density = kb.density
         val theme = kb.paints.theme
         val resting = VoiceLine.blend(theme.specialKeyBgColor, theme.hintTextColor, KeyboardRenderer.SPACE_BAR_ALPHA / 255f)
-        // Nothing is certain yet of what is heard.
-        softInk = VoiceLine.blend(theme.bgColor, theme.keyTextColor, SOFT)
+        // Nothing is certain yet of what is heard, and beside words it is not to be read.
+        softInk = VoiceLine.blend(theme.bgColor, theme.keyTextColor, SOFT + (SOFTER - SOFT) * whisper.at + (1f - SOFTER) * flat.at)
         pose.color = VoiceLine.blend(resting, softInk, ink.at)
         pose.density = density
         pose.tall = tall
-        // Smooth round the bend.
-        val turns = VoiceLine.smooth(page.turn / 0.2f) * VoiceLine.smooth((1f - page.turn) / 0.35f)
-        pose.play = if (moves) stretch.at * (1f - flat.at) * (1f - turns) else 0f
+        pose.whisper = whisper.at
+        pose.play = if (moves) stretch.at * (1f - max(flat.at, lost.at)) * page.voice else 0f
         // Two halves of a split keyboard have a line each, which meet in the middle and are one from there on.
         var isDrawn = false
         if (!kb.incognito) for (i in layout.keys.indices) {
@@ -323,68 +345,60 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         if (!isDrawn) {
             val center = (layout.dockLeft + layout.dockRight) * 0.5f
             bar.set(center - 36f * density, cancelRect.top, center + 36f * density, cancelRect.bottom)
-            drawLine(canvas)
+            drawLine(canvas, isHome = false)
         }
     }
 
-    /** From the [bar], or from one of them, to where it is now. */
-    private fun drawLine(canvas: Canvas) {
+    /** From the [bar], or from one of them, to where it is now. Where there is none, not [isHome], it comes from nowhere and goes there. */
+    private fun drawLine(canvas: Canvas, isHome: Boolean = true) {
         val density = kb.density
         val round = 0.5f * VoiceLine.BARE_DP * density
         // The rest of the line comes back from under the words.
-        val start = page.start * (1f - max(flat.at, lost.at))
+        val isTurning = page.turn > 0f
+        val start = (if (isTurning) page.left else page.start) * (1f - max(flat.at, lost.at))
         pose.left = bar.left + round + (left + start - bar.left - round) * stretch.at
         // Too little of it to write on is only a dash.
         val room = width - start
-        val rest = if (page.turn > 0f) 1f else VoiceLine.smooth((room / tall - 1.8f) / 2.4f) * (1f - drawnIn.at)
-        pose.right = bar.right - round + (left + start + room * rest - bar.right + round) * stretch.at
+        val rest = VoiceLine.smooth((room / tall - 3.5f) / 2.5f) * (1f - drawnIn.at) * page.grown
+        pose.reached = room * rest
+        pose.right = bar.right - round + (left + start + (if (isTurning) room else pose.reached) - bar.right + round) * stretch.at
         pose.thick = VoiceLine.BARE_DP * density + (hair - VoiceLine.BARE_DP * density) * stretch.at
-        val from = level() + page.below(if (page.turn > 0f) page.line - 1f else page.line.toFloat())
+        val from = level() + page.below(if (isTurning) page.line - 1f else if (isOpen) page.line.toFloat() else page.lastLine.toFloat())
         var y = bar.centerY() + (from - bar.centerY()) * rise.at
-        if (rise.at == 1f && page.turn == 0f) y = Math.round(y - 0.5f * hair) + 0.5f * hair
+        if (rise.at == 1f && !isTurning) y = Math.round(y - 0.5f * hair) + 0.5f * hair
         pose.level = y
         pose.turn = page.turn
-        pose.first = left
+        pose.first = left + page.start
         pose.below = pitch
         pose.bulge = min(0.5f * pitch, (kb.keyLayout.dockRight - left - width) * 0.6f)
         // The little that is left of it behind a full stop would be one more.
         val color = pose.color
-        val seen = VoiceLine.smooth((pose.right - pose.left) / (2f * tall))
-        if (page.turn == 0f) pose.color = VoiceLine.blend(kb.paints.theme.bgColor, color, seen)
+        val seen = max(VoiceLine.smooth(pose.reached / (2.4f * tall) - 0.5f), max(VoiceLine.smooth(page.turn * 3f - 0.2f), 1f - stretch.at))
+        // On the way out the letters become the line, so it is not to be seen before them.
+        val isInLetters = !isOpen && staysUntil == 0L && flat.at < 1f && lost.at == 0f && !page.isEmpty && isKept
+        val left = when {
+            isCut -> 1f - max(lost.at, min(1f, 1.6f * flat.at))
+            wasCut -> VoiceLine.smooth((1f - rise.at) * 3f)
+            isInLetters -> VoiceLine.smooth(1.5f * flat.at - 0.2f)
+            else -> 1f
+        }
+        pose.color = VoiceLine.blend(kb.paints.theme.bgColor, color, min(seen, if (isHome) left else min(left, VoiceLine.smooth(1.8f * stretch.at - 0.7f))))
         line.draw(canvas, pose)
-        drawDrop(canvas, if (page.isOnLine) 1f else seen)
         pose.color = color
+        drawDrop(canvas)
     }
 
-    /**
-     * Ink gathers at the pen while it rests, and more of it while something is heard: a drop on the empty page. After words a
-     * drop would be a full stop, so there the line swells, as if the pen were pressed.
-     */
-    private fun drawDrop(canvas: Canvas, seen: Float) {
-        val gathers = seen * if (moves) page.rest * stretch.at * stretch.at * (1f - flat.at) * (1f - drawnIn.at) else stretch.at
-        if (gathers < 0.01f) return
+    /** A drop of ink waits where the first word will begin. It goes up to it as soon as it is known, and becomes its first stroke. */
+    private fun drawDrop(canvas: Canvas) {
+        val there = drop * stretch.at * stretch.at * (1f - max(flat.at, lost.at)) * (1f - drawnIn.at)
+        if (there < 0.01f) return
         val loud = if (moves) line.loudness else level
         val breath = 0.5f - 0.5f * cos(clock % 3200L * (2f * PI.toFloat() / 3200f))
-        kb.paints.fill.color = VoiceLine.blend(pose.color, kb.paints.theme.keyTextColor, gathers)
-        if (page.isEmpty) {
-            val size = 1.7f + 2.6f * loud + 0.5f * breath * (1f - loud)
-            canvas.drawCircle(pose.penX, pose.penY, 0.5f * pose.thick + (size * kb.density - 0.5f * hair) * gathers, kb.paints.fill)
-            return
-        }
-        if (page.turn > 0f) return
-        val high = 0.5f * hair + (0.35f * breath * (1f - loud) + 1.5f * loud) * kb.density * gathers
-        val wide = 0.85f * tall
-        val from = pose.penX - if (page.isOnLine) 0.9f * wide else 0f
-        val y = pose.penY
-        swell.rewind()
-        swell.moveTo(from, y - 0.5f * hair)
-        swell.cubicTo(from + 0.5f * wide, y - 0.5f * hair, from + 0.6f * wide, y - high, from + wide, y - high)
-        swell.cubicTo(from + 1.4f * wide, y - high, from + 1.5f * wide, y - 0.5f * hair, from + 2f * wide, y - 0.5f * hair)
-        swell.lineTo(from + 2f * wide, y + 0.5f * hair)
-        swell.cubicTo(from + 1.5f * wide, y + 0.5f * hair, from + 1.4f * wide, y + high, from + wide, y + high)
-        swell.cubicTo(from + 0.6f * wide, y + high, from + 0.5f * wide, y + 0.5f * hair, from, y + 0.5f * hair)
-        swell.close()
-        canvas.drawPath(swell, kb.paints.fill)
+        val size = (DROP_DP + 0.5f * max(loud, 0.6f * breath)) * kb.density
+        val thin = 1.2f * hair
+        val y = pose.level
+        kb.paints.fill.color = kb.paints.theme.keyTextColor
+        canvas.drawCircle(pose.left + page.penX, y + page.penY, 0.5f * (thin + (size * there - thin) * (1f - page.drop * page.drop * page.drop)), kb.paints.fill)
     }
 
     private fun advance(millis: Int) {
@@ -394,10 +408,19 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         finished.move(millis)
         flat.move(millis)
         lost.move(millis)
+        above.move(millis)
+        if (isCut && (lost.at == 1f || flat.at == 1f)) {
+            isCut = false
+            page.straighten()
+        }
+        whisper.go(if (page.isEmpty) 0f else 1f, 300)
+        whisper.move(millis)
         drawnIn.move(millis)
         if (!isOpen && covered.at == 0f) finished.set(0f)
         if (!isLeavingScreen()) page.step(millis, clock, level > HEARD)
-        line.move(seconds, if (isOpen) level else 0f, isFinishing && isOpen && finishingFor > 0.35f && page.rest > 0.8f)
+        // It becomes the first letter, or a letter grows out of the line where it was.
+        drop = if (page.isBlank) 1f else if (page.penX != 0f) 0f else max(0f, drop - seconds / 0.1f)
+        line.move(seconds, if (isOpen) level else 0f, whisper.at, isFinishing && isOpen && finishingFor > 0.35f && page.rest > 0.8f)
         if (staysUntil != 0L) {
             if (!page.isDone && clock < staysAtMostUntil) staysUntil = max(staysUntil, clock + READ_MS)
             else if (clock >= staysUntil) {
@@ -586,8 +609,12 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         /** No frame for so long: something else is in front of it. */
         private const val HIDDEN_MS = 150L
 
-        /** The ink of the line, by that of the words. */
+        /** The ink of the line, by that of the words: on the empty page, and beside them. */
         private const val SOFT = 0.62f
+        private const val SOFTER = 0.42f
+
+        /** How large the drop at the beginning is. */
+        private const val DROP_DP = 3f
 
         /** Louder than a quiet room. */
         private const val HEARD = 0.12f
@@ -599,22 +626,22 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
         // The page, in dp.
         private const val MARGIN_DP = 24f
-        private const val TOP_DP = 7f
-        private const val BOTTOM_DP = 6f
-        private const val SMALLEST_DP = 13f
-        private const val LARGEST_DP = 21f
+        private const val TOP_DP = 10f
+        private const val BOTTOM_DP = 12f
+        private const val SMALLEST_DP = 14f
+        private const val LARGEST_DP = 18f
         private const val MOST_ROWS = 3
 
         // By the height of a small letter: how far others reach above and below the line, from one line to the next, and across.
         private const val UP = 2.32f
-        private const val DOWN = 1.05f
+        private const val DOWN = 1.2f
         private const val PITCH = 3.45f
         private const val WIDEST = 36f
 
         private val LINEAR: TimeInterpolator = LinearInterpolator()
         private val SETTLE = PathInterpolator(0.35f, 0f, 0.1f, 1f)
-        private val DROP = PathInterpolator(0.3f, 0f, 0.2f, 1f)
-        private val SINK = PathInterpolator(0.5f, 0f, 0.6f, 1f)
+        private val DROP = PathInterpolator(0.15f, 0.4f, 0.25f, 1f)
+        private val SINK = PathInterpolator(0.5f, 0f, 0.9f, 0.7f)
 
         private var loaded: Calligraphy? = null
 

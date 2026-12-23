@@ -230,6 +230,28 @@ class VoicePanelTest {
     }
 
     @Test
+    fun aLineThrownAwayOnItsWayRoundTheBendFallsStraight() {
+        rig.view.openVoice()
+        frames(400)
+        panel.level = 1f
+        val words = "There is more than one line of this to be written down here".split(" ")
+        var said = 1
+        var wait = 0
+        while (panel.page.turn !in 0.2f..0.8f) {
+            assertTrue("it never turned", wait++ < 400)
+            if (wait % 8 == 0) said = minOf(words.size, said + 1)
+            panel.text = words.take(said).joinToString(" ")
+            frames(16)
+        }
+        rig.view.closeVoice(false)
+        assertTrue("it is still seen", panel.page.turn > 0f)
+        frames(160)
+        assertEquals(0f, panel.page.turn)
+        frames(600)
+        assertFalse(panel.isLeaving)
+    }
+
+    @Test
     fun whoSwitchedAnimationsOffHasTheWordsAndTheKeysInOneFrame() {
         val scale = ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
         scale.invoke(null, 0f)

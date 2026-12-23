@@ -8,13 +8,12 @@ import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 import kotlin.math.sin
 
 /**
  * The line the words are written from. It lies ahead of the pen and is as long as there is room for more. What is heard enters at
- * its far end and runs along it to the pen, which takes about as long as it takes to understand it: strokes that are no letters
- * yet, but stand on the line and lean like them, with their weight on the way down.
+ * its far end and runs along it. On the empty page it is written in loops that are no letters yet, but lean like them, with their
+ * weight on the way down, and it gets to the pen about when it is understood. Beside words it is only a ripple far from the pen.
  *
  * At the end of a line of text it runs round the bend and lies down under what is written, from the right to the left.
  */
@@ -65,10 +64,10 @@ internal class VoiceLine {
         waits = -1f
     }
 
-    fun move(seconds: Float, level: Float, isWaiting: Boolean) {
+    fun move(seconds: Float, level: Float, whisper: Float, isWaiting: Boolean) {
         val loud = smooth((level - 0.06f) / 0.8f)
         heard += (loud - heard) * (1f - exp(-seconds / if (loud > heard) 0.035f else 0.16f))
-        gone += seconds * SPEED
+        gone += seconds * (SPEED + (SPEED_LOW - SPEED) * whisper)
         // A stroke still grows with the voice on its way up. Then it is what it is.
         if (gone - starts[last] < 0.62f * widths[last]) heights[last] = max(heights[last], height())
         while (gone >= starts[last] + widths[last]) begin(starts[last] + widths[last])
@@ -93,7 +92,7 @@ internal class VoiceLine {
         val accent = chance()
         tallness = if (accent > 0.86f && heard > 0.5f && before < 1f) 1.45f + 0.35f * chance() else 0.72f + 0.42f * chance()
         heights[last] = height()
-        widths[last] = if (heard < 0.04f) 0.25f else (0.78f + 0.62f * chance()) * (0.75f + 0.25f * tallness)
+        widths[last] = if (heard < 0.04f) 0.25f else (0.95f + 0.5f * chance()) * (0.75f + 0.25f * tallness)
     }
 
     private fun chance(): Float {
@@ -116,11 +115,15 @@ internal class VoiceLine {
         var tall = 1f
         var density = 1f
 
-        /** How much of the voice there is to see. */
+        /** How much of the voice there is to see, and how much of that is only a ripple because there are words. */
         var play = 1f
+        var whisper = 0f
 
         /** On its way to the next line, from 0 to 1. [first] is where that line begins and [below] by how much it is lower. */
         var turn = 0f
+
+        /** How much of the line there was to see before that. */
+        var reached = 0f
         var first = 0f
         var below = 0f
 
@@ -164,8 +167,9 @@ internal class VoiceLine {
         val bend = PI.toFloat() * 0.5f * (radius + pose.bulge)
         val whole = pose.right - pose.first
         // The front starts first, and the end is drawn after it.
-        val front = rest + (bend + whole) * ease(pose.turn / 0.9f)
-        val end = (rest + bend) * ease((pose.turn - 0.06f) / 0.94f)
+        val from = min(pose.reached, rest)
+        val front = from + (rest - from + bend + whole) * ease(pose.turn / SpokenPage.BEGINS)
+        val end = (rest + bend) * smooth((pose.turn - 0.12f) / 0.88f)
         for (i in 0 until POINTS) {
             val at = front + (end - front) * i / (POINTS - 1)
             if (at < rest) {
@@ -187,18 +191,21 @@ internal class VoiceLine {
     private fun weigh(pose: Pose, length: Float) {
         val dp = pose.density
         val room = smooth(length / (110f * dp))
-        val high = pose.play * room * HIGH * pose.tall
-        val rest = pose.play * room * 0.075f * pose.tall
-        val shade = 0.15f * pose.tall * pose.play * room
+        // They get smaller first and lose their loops then: the other way round they would be spikes.
+        val quiet = pose.whisper
+        val loops = 1f - quiet * quiet * quiet
+        val high = pose.play * room * (HIGH_LOW + (HIGH - HIGH_LOW) * (1f - quiet) * (1f - quiet)) * pose.tall
+        val rest = pose.play * room * 0.06f * pose.tall * loops
+        val shade = 0.15f * pose.tall * pose.play * room * loops
+        val slant = SLANT * (0.5f + 0.5f * loops)
         var stroke = last
         var passed = 0
         for (i in POINTS - 1 downTo 0) {
             val at = length * i / (POINTS - 1)
             val far = length - at
-            // The pen needs room for the letter it is writing.
-            var ends = smooth(at / (2.6f * pose.tall) - 0.5f) * smooth(far / (1.6f * pose.tall))
-            // Nothing that leans goes round the bend.
-            if (pose.turn > 0f) ends *= smooth((pose.right - x[i]) / (1.6f * pose.tall))
+            // The pen needs room for the letter it is writing, and quiet if there are words.
+            val near = smooth(at / (2.6f * pose.tall) - 0.5f)
+            val ends = (near + (smooth((at / length - CALM) / (0.9f - CALM)) - near) * pose.whisper) * smooth(far / (1.6f * pose.tall))
             // The shape goes along as it is.
             val place = gone - far / pose.tall
             while (passed < STROKES - 1 && place < starts[stroke]) {
@@ -206,11 +213,10 @@ internal class VoiceLine {
                 passed++
             }
             val loud = heights[stroke] * ends
-            val part = ((place - starts[stroke]) / widths[stroke]).coerceIn(0f, 1f)
-            // Up with a light hand and in more time than down.
-            val angle = if (part < 0.58f) part / 0.58f * 0.5f else 0.5f + (part - 0.58f) / 0.42f * 0.5f
-            var up = high * loud * 0.5f * (1f - cos(TURN * angle))
-            var weight = if (angle > 0.5f) shade * smooth(1.1f * loud) * max(0f, sin(TURN * (angle - 0.5f))).pow(0.85f) else 0f
+            val angle = TURN * ((place - starts[stroke]) / widths[stroke]).coerceIn(0f, 1f)
+            var up = high * loud * 0.5f * (1f - cos(angle))
+            val aside = LOOP * loops * pose.play * room * min(1f, 3f * loud) * widths[stroke] * pose.tall * sin(angle)
+            var weight = if (angle > 0.5f * TURN) shade * smooth(1.1f * loud) * max(0f, -sin(angle)) else 0f
             up += rest * (1f - min(1f, loud)) * ends * sin(at / (52f * dp) + calm)
             if (waits >= 0f) {
                 val beside = (at - length * (1f - waits) * 1.1f) / (15f * dp)
@@ -218,7 +224,7 @@ internal class VoiceLine {
                 up += 0.34f * pose.tall * wave
                 weight += 0.05f * pose.tall * wave
             }
-            x[i] += SLANT * up
+            x[i] += slant * up + aside
             y[i] -= up
             half[i] = 0.5f * (pose.thick + weight)
         }
@@ -265,16 +271,24 @@ internal class VoiceLine {
         /** The thickness of the line on the space bar, in dp. */
         const val BARE_DP = 2.5f
 
-        private const val POINTS = 480
+        private const val POINTS = 720
         private const val TURN = 2f * PI.toFloat()
         private const val STROKES = 256
 
-        // By the height of a small letter: how fast what is heard goes, and how high it is.
-        private const val SPEED = 13f
-        private const val HIGH = 0.9f
+        // By the height of a small letter: how fast what is heard goes, and how high it is, on the empty page and beside words.
+        private const val SPEED = 12f
+        private const val SPEED_LOW = 8f
+        private const val HIGH = 1.6f
+        private const val HIGH_LOW = 0.45f
+
+        /** How far a loop reaches ahead on its way up and back on its way down, by its width. */
+        private const val LOOP = 0.29f
+
+        /** The part of the line ahead that stays straight beside words. */
+        private const val CALM = 0.6f
 
         /** As the letters lean. */
-        private const val SLANT = 0.82f
+        private const val SLANT = 0.6f
 
         fun smooth(t: Float): Float = t.coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
 

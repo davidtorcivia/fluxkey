@@ -4,13 +4,15 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * A page of lines on which a pen writes what is said, as in a letter. The pen goes from word to word in one motion, faster if it
- * has fallen behind. A wrong word at the end is taken back into the pen; one further back fades, and the right one is written in
- * its place while the pen goes on. A word stays in the line in which it was once written: the others make room for a longer one.
+ * A page of lines on which a pen writes what is said, as in a letter. There is one pen, which goes from word to word in one motion,
+ * faster if it has fallen behind, and never back to a line that is finished. A wrong word under the pen is taken back into it. One
+ * further back stands until the pen is between two words, and then gives way to the right one where it stands. A word stays in the
+ * line in which it was once written: the others make room for a longer one.
  *
  * What has left the page is forgotten. All lengths are in pixels, from the left margin and the line of the first words.
  */
@@ -23,17 +25,24 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         var line = 0
         var x = 0f
         private var from = 0f
-        var movedAt = NEVER
+        private var movedAt = NEVER
 
         /** How much of it the pen has written, as a distance. */
         var ink = 0f
         var isDone = false
 
-        /** It is written, or fades, by itself, from then on. */
+        /** When it began to come, or to go, without the pen, and how long that takes. */
         var since = NEVER
-        private var firstInk = 0f
-        var takes = 1f
-            private set
+        var takes = CHANGE_MS
+
+        /** As much of it was there already. */
+        var kept = 0f
+
+        /** The line that leads to it was there already. */
+        var isLinkKept = false
+
+        /** How far the line behind it reaches, if it is on its way out. */
+        var tail = 0f
 
         /** The time by which it should be there. */
         var due = 0L
@@ -53,23 +62,26 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             x = to
         }
 
+        fun standAt(to: Float) {
+            x = to
+            movedAt = NEVER
+        }
+
         fun xAt(now: Long): Float {
             val part = (now - movedAt) / MOVE_MS
             return if (part >= 1f) x else from + (x - from) * VoiceLine.smooth(part)
         }
 
-        fun writeBySelf(from: Float, at: Long, time: Float) {
-            takes = time
-            firstInk = from
-            ink = from
-            since = at
+        /** It is there from [now] on, all at once. */
+        fun appear(now: Long, kept: Float) {
+            this.kept = kept
+            since = now
+            isDone = true
+            way = WHOLE
         }
 
-        fun inkAt(now: Long, tall: Float): Float {
-            if (isDone) return Float.MAX_VALUE
-            if (since == NEVER) return ink
-            return firstInk + (length(tall) - firstInk) * VoiceLine.smooth((now - since) / takes)
-        }
+        /** From 0 to 1 as it comes or goes. */
+        fun part(now: Long) = VoiceLine.smooth((now - since).toFloat() / takes)
     }
 
     /** What is on the page and what the pen has yet to write, up to [at]. */
@@ -84,6 +96,10 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private val fading = ArrayList<Word>()
     private val said = SpokenWords()
     private var areFirstsMissing = false
+
+    /** There is more to say about the words than is done yet. */
+    private var isDue = false
+    private var nextAt = 0L
 
     // The page.
     private var width = 0f
@@ -100,23 +116,25 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private var speed = 0f
     private var waitsUntil = NEVER
 
-    /** The line up to which the page has moved. It does not go back if the pen does. */
-    private var lowest = 0
-
     /** The line it is in, and how far it is on its way to the next one. */
     var line = 0
         private set
     var turn = 0f
         private set
-    private var turnTime = TURN_S
+
+    /** The line up to which the page has moved, or is moving. It does not go back if the pen does. */
+    private var lowest = 0
+    private var scrolledFrom = 0f
+    private var scrolledFor = 0f
 
     /** The line the page shows last, on its way. */
     var scrolled = 0f
         private set
-    private var scrolledFrom = 0f
 
-    /** Where the line ahead of the pen begins. */
+    /** Where the line ahead of the pen begins, and where it began in the line that the pen is leaving. */
     var start = 0f
+        private set
+    var left = 0f
         private set
     private var reach = 0f
 
@@ -126,20 +144,46 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     /** From 0 while it writes to 1 when it has rested a while. */
     var rest = 1f
         private set
+
+    /** How much of the line ahead there is, and how much of the voice is to be seen on it. Both are gone while words are taken away. */
+    val grown: Float get() = VoiceLine.smooth((now - growsFrom) / GROW_MS)
+    val voice: Float get() = VoiceLine.smooth(voicePart)
+    private var voicePart = 1f
+    private var growsFrom = NEVER
+    private var voiceFrom = NEVER
+
+    /** When the voice is on a new line although there is nothing in it yet. */
+    private var listensFrom = NEVER
+
+    /** The pen has nothing in this line yet. */
+    private var isLineNew = false
+    private var isOver = false
     private var now = 0L
 
     val isEmpty: Boolean get() = words.isEmpty() && undone.isEmpty() && fading.isEmpty()
 
-    /** The pen is on the line, not somewhere behind the last word. */
-    val isOnLine: Boolean get() = words.isEmpty() || goesOn()
-
     /** There is nothing left to write. */
     val isDone: Boolean
         get() {
-            if (at < words.size || undone.isNotEmpty() || turn != 0f || fading.isNotEmpty()) return false
-            for (i in words.indices) if (!words[i].isDone) return false
+            if (at < words.size || isDue || undone.isNotEmpty() || turn != 0f || fading.isNotEmpty() || scrolled != lowest.toFloat()) return false
+            for (i in words.indices) if (now - words[i].since < words[i].takes) return false
             return true
         }
+
+    /** The last line there is something in. */
+    val lastLine: Int get() = if (at > 0) words[at - 1].line else line
+
+    // Where the first word begins, seen from the left end of the first line.
+    private var dropX = 0f
+    private var dropY = 0f
+
+    /** How far the drop is on its way to the first word, from 0 to 1, and where it is. */
+    val drop: Float get() = if (words.isEmpty() || at > 0) 0f else min(1f, words[0].way)
+    val penX: Float get() = dropX * VoiceLine.smooth(drop)
+    val penY: Float get() = dropY * VoiceLine.smooth(drop)
+
+    /** Nothing is written yet. */
+    val isBlank: Boolean get() = isEmpty || at == 0 && fading.isEmpty() && undone.isEmpty() && words[0].ink == 0f
 
     fun resize(newWidth: Float, newTall: Float, newPitch: Float, newRows: Int, newHair: Float) {
         if (width == newWidth && tall == newTall && rows == newRows) return
@@ -150,27 +194,40 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         hair = newHair
         type.textSize = newTall / 0.53f
         val all = said.words(Long.MAX_VALUE / 2)
-        if (all.isNotEmpty()) stand(all, 0L)
+        if (all.isNotEmpty()) stand(all)
     }
 
     fun clear() {
-        words.clear()
-        undone.clear()
+        empty()
         fading.clear()
         said.clear()
-        at = 0
-        line = 0
-        lowest = 0
-        turn = 0f
+        guess = null
         scrolled = 0f
-        scrolledFrom = 0f
         start = 0f
         reach = 0f
         speed = 0f
         rest = 1f
-        ahead = 0f
+        voicePart = 1f
+        growsFrom = NEVER
+        voiceFrom = NEVER
+        listensFrom = NEVER
+        waitsUntil = NEVER
         isOver = false
+        isDue = false
+        nextAt = 0L
         areFirstsMissing = false
+    }
+
+    private fun empty() {
+        words.clear()
+        undone.clear()
+        fading.clear()
+        at = 0
+        line = 0
+        lowest = 0
+        turn = 0f
+        ahead = 0f
+        isLineNew = false
         narrow.fill(1f)
         narrowGoal.fill(1f)
     }
@@ -193,30 +250,55 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     fun hurry(millis: Long) {
         val due = now + millis
         for (word in words) if (word.due > due) word.due = due
-        if (wanted() > 1.4f * FASTEST * tall) writeRest(millis)
+        if (wanted() > 1.2f * FASTEST * tall) writeRest()
     }
 
-    /** More than one hand can do: every word is written by itself, one soon after the other. */
-    private fun writeRest(millis: Long) {
-        for (word in undone) fade(word)
+    /** More than one hand can do: what is missing is there all at once. */
+    private fun writeRest() {
+        for (word in undone) fade(word, CHANGE_MS)
         undone.clear()
-        val first = at
-        for (i in first until words.size) {
+        for (i in at until words.size) {
             if (!words[i].isLaid) lay(i)
-            val from = words[i].ink
-            words[i].writeBySelf(from, now + millis * (i - first) / (words.size - first), REWRITE_MS)
+            words[i].appear(now, words[i].ink)
         }
         at = words.size
         line = words[at - 1].line
-        lowest = max(lowest, line)
         turn = 0f
         reach = 0f
         ahead = 0f
+        raise(line)
         forget()
     }
 
-    /** What can be read on the page once everything is written, from the top. For tests. */
+    /** Everything is said: the last word ends by itself. */
+    fun end() {
+        isOver = true
+        ahead = 0f
+        words.lastOrNull()?.isFree = true
+    }
+
+    /** There will be nothing in the line to which the pen is on its way. */
+    fun straighten() {
+        turn = 0f
+        start = 0f
+    }
+
+    // ---- For tests ----
+
+    /** What can be read on the page once everything is written, from the top. */
     fun lines(): List<String> = words.groupBy { it.line }.values.map { line -> line.joinToString(" ") { it.text } }
+
+    /** Between which words there is a line, how long it is, and in which line of the page they are. */
+    fun links(): List<Triple<String, Float, Int>> =
+        (0 until words.size - 1).filter { it < at }.map { Triple(words[it].text + " " + words[it + 1].text, link(it), words[it].line) }
+
+    /** The word the pen is writing. */
+    val writes: String? get() = words.getOrNull(at)?.takeIf { it.ink > 0f && undone.isEmpty() }?.text
+
+    val inkOfPen: Float get() = words.getOrNull(at)?.ink ?: 0f
+
+    /** Words that are changing without the pen. */
+    val changing: Int get() = words.count { now - it.since < it.takes }
 
     // ---- What to write ----
 
@@ -224,102 +306,199 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         nextAt = said.nextAt(now)
         if (width <= 0f) return
         if (!moves) {
-            stand(said.words(Long.MAX_VALUE / 2), now)
+            stand(said.words(Long.MAX_VALUE / 2))
             return
         }
-        val changes = said.changes(words.map { it.text }, begun(), areFirstsMissing, now)
-        for (change in changes) if (change.until == words.size) changeEnd(change) else changeWithin(change)
+        isDue = false
+        val written = begun()
+        val first = firstInLine()
+        val changes = said.changes(words.map { it.text }, written, first, areFirstsMissing, now)
+        // Whatever the pen has to do with comes first. That is the last one, or two.
+        var n = 0
+        while (n < changes.size && changes[n].until >= written) {
+            val change = changes[n++]
+            if (change.from >= written) changeUnseen(change) else if (change.from >= first) changeUnderPen(change) else {
+                if (!isFree(isPenWrong = true)) {
+                    isDue = true
+                    return
+                }
+                changeAcross(change, first)
+            }
+        }
+        if (n == changes.size) return
+        if (!isFree(isPenWrong = false)) {
+            isDue = true
+            return
+        }
+        // One after the other as they are read, or all at once if there are many. From the right, so that the numbers stay right.
+        var many = 0
+        for (i in n until changes.size) many += max(changes[i].words.size, changes[i].until - changes[i].from)
+        val until = if (many > 2 || said.isFinal) n else changes.size - 1
+        for (i in until until changes.size) changeWritten(changes[i])
+        flow(max(0, changes.last().from - 1))
+        isDue = until > n
+        waitsUntil = now + CHANGE_MS
+        returnIfBlank()
     }
-    private var nextAt = 0L
+
+    /** Nothing else is going on that a change of written words would disturb. */
+    private fun isFree(isPenWrong: Boolean): Boolean {
+        if (now < waitsUntil || undone.isNotEmpty() || turn != 0f) return false
+        return isPenWrong || said.isFinal || at >= words.size || words[at].ink == 0f
+    }
 
     /** The first word nothing is written of yet. */
-    private fun begun() = if (at < words.size && words[at].ink > 0f) at + 1 else at
+    private fun begun() = if (at < words.size && words[at].ink > 0f && undone.isEmpty()) at + 1 else at
+
+    /** The first word that is in the line of the pen, or will be. */
+    private fun firstInLine(): Int {
+        var i = at
+        while (i > 0 && words[i - 1].line == line) i--
+        return i
+    }
 
     private fun fresh(text: String) = Word(text).also { it.due = now + DUE_MS }
 
-    private fun changeEnd(change: SpokenWords.Change) {
-        val written = begun()
-        val behind = at - change.from
-        if (behind in 1..3 && written == at && undone.isEmpty() && change.words.isNotEmpty() && line > words[at - 1].line) {
-            // The pen has gone to the next line already, and stays there.
-            while (words.size > at) words.removeAt(words.size - 1)
-            changeWithin(SpokenWords.Change(change.from, at, change.words.take(behind)))
-            for (text in change.words.drop(behind)) words += fresh(text)
-            return
-        }
-        if (change.from < written) {
-            val old = words.subList(change.from, written).toList()
-            val keepsPen = undone.isEmpty() && turn == 0f && old.size <= 3 && old.first().line == line && old.all { it.since == NEVER || it.isDone }
-            if (keepsPen) {
-                undone += old
-                for (word in old) if (word.isDone) {
-                    word.ink = word.length(tall)
-                    word.isDone = false
-                }
-                kept = 0f
-                ahead = 0f
-            } else {
-                for (word in old) fade(word)
-                for (word in undone) fade(word)
-                undone.clear()
-                reach = 0f
-                turn = 0f
-                // Not over what is still fading.
-                waitsUntil = now + FADE_MS.toLong() * 3 / 4
-                line = (if (change.from > 0) words[change.from - 1] else old.first()).line
-            }
-            at = change.from
-        }
-        while (words.size > change.from) words.removeAt(words.size - 1)
-        for (text in change.words) words += fresh(text)
-        if (undone.isNotEmpty() && change.from < words.size) {
-            val old = undone[0].writing
-            lay(change.from)
-            val new = words[change.from]
-            if (old != null && new.line == undone[0].line) new.writing?.let {
-                kept = min(old.shared(it), undone[undone.size - 1].let { w -> if (undone.size == 1) w.ink else Float.MAX_VALUE })
-                new.ink = it.shared(old).let { all -> if (kept < old.shared(it)) min(all, kept) else all }
-                new.way = Float.MAX_VALUE
-            }
-        }
-        if (change.from > 0) join(change.from - 1)
+    private fun changeUnseen(change: SpokenWords.Change) {
+        // The pen may be on its way there.
+        if (change.from == at && at < words.size && at > 0 && words[at].way < WHOLE) ahead = max(ahead, words[at].way)
+        words.subList(change.from, change.until).clear()
+        for ((i, text) in change.words.withIndex()) words.add(change.from + i, fresh(text))
+        for (i in change.from until words.size) words[i].isLaid = false
+        if (change.from == at) goOn()
     }
 
-    /** Words between others: those next to them stay, and the pen is not disturbed. */
-    private fun changeWithin(change: SpokenWords.Change) {
-        val from = change.from
-        if (from >= begun()) {
-            // Nobody has seen it yet.
-            repeat(change.until - from) { words.removeAt(from) }
-            for ((i, text) in change.words.withIndex()) words.add(from + i, fresh(text))
-            for (i in from until words.size) words[i].isLaid = false
-            return
+    /** The last words of the line the pen is in: it takes them back, and goes on from there. */
+    private fun changeUnderPen(change: SpokenWords.Change) {
+        val written = begun()
+        val old = words.subList(change.from, written).toList()
+        val link = if (change.from > 0) link(change.from - 1) else 0f
+        var far = 0f
+        for (word in old) far += if (word.isDone) word.length(tall) else word.ink
+        if (turn == 0f && far < FARTHEST_BACK * tall) {
+            for (word in old) if (word.isDone) {
+                word.ink = word.length(tall)
+                word.isDone = false
+            }
+            undone.addAll(0, old)
+            kept = 0f
+        } else {
+            for (word in old) fade(word, TAKE_MS)
+            for (word in undone) fade(word, TAKE_MS)
+            undone.clear()
+            reach = 0f
+            takeAway()
         }
-        val old = words.subList(from, change.until).toList()
-        val isAllWritten = change.until <= at
-        if (!isAllWritten) {
-            // The pen is in the middle of it. It goes on from here with what is right.
-            changeEnd(SpokenWords.Change(from, words.size, change.words + words.subList(change.until, words.size).map { it.text }))
-            return
-        }
-        repeat(old.size) { words.removeAt(from) }
-        // One after the other: it is one hand that does it.
-        val takes = min(REWRITE_MS, REWRITES_MS / max(1, change.words.size))
-        for ((i, text) in change.words.withIndex()) {
-            val new = fresh(text)
-            write(new)
-            new.isLaid = true
+        words.subList(change.from, change.until).clear()
+        for ((i, text) in change.words.withIndex()) words.add(change.from + i, fresh(text))
+        at = change.from
+        for (i in at until words.size) words[i].isLaid = false
+        ahead = if (link > 0f) link else 0f
+        goOn()
+        // What was a word is a line now, or the beginning of another word.
+        if (at < words.size && link > 0f && joins(words[at - 1], words[at]) && words[at].line == words[at - 1].line) words[at].way = WHOLE
+        returnIfBlank()
+    }
+
+    /** From a finished line into that of the pen: what is up there changes where it is, and the pen writes the rest anew. */
+    private fun changeAcross(change: SpokenWords.Change, first: Int) {
+        // As many of the new words as there is room for above.
+        var n = 0
+        var before: Word? = null
+        for (text in change.words) {
+            val word = Word(text)
+            write(word)
             // The first one begins where the old one did.
-            val before = old.getOrNull(i)
-            new.line = if (i == 0 && before != null) before.line else NOWHERE
-            new.x = before?.x ?: Float.NaN
-            val same = before?.writing
-            new.writeBySelf(if (same == null) 0f else new.writing?.shared(same) ?: 0f, now + 60 + (i * takes).toLong(), takes)
-            words.add(from + i, new)
+            val beside = if (n == 0) words[change.from].x else before!!.x + next(before, word)
+            word.line = if (n == 0) words[change.from].line else before!!.line
+            word.x = beside
+            if (beside + right(word) > width && (n > 0 || change.from > 0 && words[change.from - 1].line == word.line)) {
+                if (++word.line >= line) break
+                word.x = hang(word)
+            }
+            before = word
+            n++
         }
-        for (word in old) fade(word)
+        val below = SpokenWords.Change(first, change.until, change.words.drop(n))
+        if (first < begun()) changeUnderPen(below) else changeUnseen(below)
+        changeWritten(SpokenWords.Change(change.from, first, change.words.take(n)), 1)
+        flow(max(0, change.from - 1))
+        waitsUntil = now + CHANGE_MS
+        returnIfBlank()
+    }
+
+    /** Words that are written and behind the pen: the right ones come where they are as they go. [flow] finds the places, and
+     * the first ones, [stay] of them, keep to the line if they can. */
+    private fun changeWritten(change: SpokenWords.Change, stay: Int = Int.MAX_VALUE) {
+        val old = words.subList(change.from, change.until).toList()
+        val isLinked = change.from > 0 && link(change.from - 1) > 0f
+        for (i in change.from until change.until) words[i].tail = link(i)
+        words.subList(change.from, change.until).clear()
+        for ((i, text) in change.words.withIndex()) {
+            val word = fresh(text)
+            write(word)
+            word.isLaid = true
+            val before = old.getOrNull(i)
+            word.line = if (before != null && i < stay) before.line else NOWHERE
+            word.standAt(if (word.line == NOWHERE) Float.NaN else before!!.xAt(now))
+            word.appear(now, if (i == 0) before?.writing?.let { word.writing?.shared(it) } ?: 0f else 0f)
+            word.isLinkKept = isLinked && i == 0
+            words.add(change.from + i, word)
+        }
+        for (word in old) fade(word, CHANGE_MS)
         at += change.words.size - old.size
-        flow(max(0, from - 1))
+    }
+
+    /** Finds the place of the word the pen is at, and what is left of the ones that go back into it. */
+    private fun goOn() {
+        val word = words.getOrNull(at)
+        if (word != null) lay(at) else if (at > 0) join(at - 1)
+        if (undone.isEmpty()) return
+        val old = undone[0]
+        kept = 0f
+        val before = old.writing ?: return
+        val after = word?.writing ?: return
+        if (word.line != old.line) return
+        val all = before.shared(after)
+        // Too little to begin with.
+        if (all < tall) return
+        kept = if (undone.size == 1) min(all, old.ink) else all
+        word.ink = if (kept < all) kept else after.shared(before)
+        word.way = WHOLE
+        if (at == 0 || abs(word.x - old.x) < 0.5f) return
+        val x = word.x
+        word.standAt(old.xAt(now))
+        word.moveTo(x, now, true)
+        old.moveTo(x, now, true)
+    }
+
+    /** Where something is taken away, the line is gone for a moment. Then it grows, and only then the voice comes back. */
+    private fun takeAway() {
+        waitsUntil = now + TAKE_MS
+        growsFrom = now + TAKE_MS
+        voiceFrom = now + TAKE_MS + GROW_MS.toLong()
+        voicePart = 0f
+        start = min(goal(), width)
+    }
+
+    /** A line without a word above that of the pen would be a hole. */
+    private fun returnIfBlank() {
+        if (line == 0 || turn != 0f && at > 0) return
+        val above = if (at > 0) words[at - 1].line else if (areFirstsMissing) lowest - rows else -1
+        if (line <= above + 1) return
+        line = max(above + 1, lowest - rows + 1)
+        turn = 0f
+        isLineNew = false
+        for (word in undone) fade(word, TAKE_MS)
+        undone.clear()
+        for (i in at until words.size) {
+            words[i].isLaid = false
+            words[i].ink = 0f
+            words[i].way = 0f
+        }
+        reach = 0f
+        ahead = 0f
+        takeAway()
     }
 
     /**
@@ -327,8 +506,8 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
      * little closer if there has to be. Only one for which even that is not enough goes to the next line.
      */
     private fun flow(from: Int) {
-        var first = from
-        while (first > 0 && words[first - 1].line == words[first].line) first--
+        var first = min(from, words.size)
+        while (first > 0 && first < words.size && words[first - 1].line == words[first].line) first--
         // By how much the lines have moved up.
         var up = 0
         var i = first
@@ -353,33 +532,29 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
                 }
             }
             word.line = to
-            if (word.x.isNaN()) word.x = x else if (was == NOWHERE || was == to) word.moveTo(x, now, was != NOWHERE) else {
-                if (i < at || word.ink > 0f) {
+            if (word.x.isNaN()) word.standAt(x) else if (was == NOWHERE || was == to) word.moveTo(x, now, was != NOWHERE) else {
+                if (i < at) {
+                    if (now != word.since) fading += trace(word, was)
+                    word.appear(now, 0f)
+                } else if (word.ink > 0f) {
                     fading += trace(word, was)
-                    if (i < at) word.writeBySelf(0f, now + 60, REWRITE_MS) else word.ink = 0f
-                    word.isDone = false
+                    word.ink = 0f
                 }
-                word.x = x
-                word.movedAt = NEVER
-                word.way = Float.MAX_VALUE
+                word.standAt(x)
+                word.way = if (i < at) WHOLE else 0f
             }
             if (i > first) join(i - 1)
             i++
         }
-        var last = -1
-        for (k in first until i) {
-            val word = words[k]
-            if (k == i - 1 || words[k + 1].line != word.line) {
-                narrowGoal[word.line and 15] = min(1f, (width + 0.25f * tall) / (word.x + right(word)))
-                last = word.line
-            }
+        if (i > first) join(i - 1)
+        for (k in first until i) if (k == i - 1 || words[k + 1].line != words[k].line) squeeze(words[k])
+        // The pen goes along if a word has been pushed beyond it. It does not go back.
+        if (at > 0 && words[at - 1].line > line) {
+            line = words[at - 1].line
+            turn = 0f
+            for (k in at until words.size) words[k].isLaid = false
         }
-        // Words that go back into the pen, and the pen itself, go along.
-        val place = if (at < i) words[at] else if (i > 0 && i == words.size) words[i - 1] else null
-        if (undone.isNotEmpty() || turn > 0f || place == null) return
-        // It may have gone on to the next line, where there is nothing yet.
-        if (at >= i && last >= 0) line = line.coerceIn(place.line, place.line + 1) else if (place.line < line) line = place.line
-        lowest = max(lowest, line)
+        raise(line)
     }
 
     /** What is left of [word] in the line where it [was]. */
@@ -387,52 +562,39 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         it.writing = word.writing
         it.width = word.width
         it.line = was
-        it.x = word.xAt(now)
-        it.ink = word.inkAt(now, tall)
+        it.standAt(word.xAt(now))
+        it.ink = if (word.isDone) WHOLE else word.ink
         it.since = now
     }
 
-    private fun fade(word: Word) {
-        word.ink = word.inkAt(now, tall)
+    private fun fade(word: Word, millis: Long) {
+        if (word.isDone) word.ink = WHOLE
         word.isDone = false
-        word.x = word.xAt(now)
-        word.movedAt = NEVER
+        word.standAt(word.xAt(now))
         word.since = now
+        word.takes = millis
         fading += word
     }
 
     /** Everything as it is in the end, without a pen: only as many words as there is room for. */
-    private fun stand(all: List<String>, now: Long) {
-        clear0()
+    private fun stand(all: List<String>) {
+        empty()
+        isDue = false
         val seen = (rows * width / (1.6f * tall) / 3f).toInt() + 4
         areFirstsMissing = all.size > seen
         for (text in all.takeLast(seen)) words += Word(text)
-        for (i in words.indices) {
-            lay(i)
-            words[i].isDone = true
+        while (at < words.size) {
+            lay(at)
+            words[at].isDone = true
+            words[at].way = WHOLE
+            line = words[at++].line
         }
-        at = words.size
-        if (words.isNotEmpty()) line = words.last().line
         lowest = line
-        for (i in words.indices) if (i < words.size - 1) join(i)
+        for (i in 0 until words.size - 1) join(i)
         scrolled = line.toFloat()
-        this.now = now
         if (goesOn()) ahead = AHEAD * tall
         start = goal()
         forget()
-    }
-
-    private fun clear0() {
-        words.clear()
-        undone.clear()
-        fading.clear()
-        at = 0
-        line = 0
-        lowest = 0
-        turn = 0f
-        ahead = 0f
-        narrow.fill(1f)
-        narrowGoal.fill(1f)
     }
 
     // ---- Where it is ----
@@ -471,27 +633,39 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         return first.joins(b.writing ?: return false)
     }
 
-    /** Finds the place of the word [i], whose neighbour before has one. */
+    /** Whether [word] can stand in the same line as the one before, [last]. For a line that is short without it they stand a little closer. */
+    private fun fits(last: Word, word: Word): Boolean {
+        write(word)
+        val room = if (last.x + right(last) < SHORT * width) width / CLOSER else width
+        return last.x + next(last, word) + right(word) <= room
+    }
+
+    private fun squeeze(last: Word) {
+        narrowGoal[last.line and 15] = min(1f, (width + 0.25f * tall) / (last.x + right(last)))
+    }
+
+    /** Finds the place of the word [i], whose neighbour before has one. The pen does not go back a line for it. */
     private fun lay(i: Int) {
         val word = words[i]
         write(word)
         word.isLaid = true
-        if (i == 0) {
-            word.line = line
-            word.x = hang(word)
-            return
-        }
-        val before = words[i - 1]
-        word.x = before.x + next(before, word)
-        word.line = before.line
-        // The pen may have gone to the next line already.
-        if (word.x + right(word) > width || before.line < line && i == at && turn == 0f && undone.isEmpty()) {
-            word.line = before.line + 1
-            word.x = hang(word)
+        val before = words.getOrNull(i - 1)
+        if (before != null && (i > at || before.line == line) && fits(before, word)) {
+            word.line = before.line
+            word.standAt(before.x + next(before, word))
+            squeeze(word)
+        } else {
+            word.line = if (before == null) line else max(before.line + 1, line)
+            word.standAt(hang(word))
             narrow[word.line and 15] = 1f
             narrowGoal[word.line and 15] = 1f
         }
-        join(i - 1)
+        if (i == 0) word.writing?.let {
+            it.place(0f)
+            dropX = if (it.fromLine) 0f else word.x + it.penX
+            dropY = if (it.fromLine) 0f else it.penY - it.level
+        }
+        if (before != null) join(i - 1)
     }
 
     /** How the word [i] ends, now that it is known what comes after it. */
@@ -500,30 +674,45 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         val writing = word.writing ?: return
         val next = words.getOrNull(i + 1)
         if (next == null && isOver) return
-        word.isFree = next != null && next.isLaid && (next.line != word.line || !joins(word, next))
+        word.isFree = if (next != null && next.isLaid) next.line != word.line || !joins(word, next) else word.line != line && i < at
         // Still nothing to see of it.
-        if (!word.isDone && word.ink < 0.5f * writing.length) writing.free = if (word.isFree) 1f else 0f
+        if (!word.isDone && word.ink < 0.5f * writing.length || now == word.since) writing.free = if (word.isFree) 1f else 0f
+    }
+
+    /** How long the line from the word [i] to the next one is, as far as the pen has come. */
+    private fun link(i: Int): Float {
+        val word = words[i]
+        val writing = word.writing ?: return 0f
+        if (!word.isDone || word.isFree) return 0f
+        val next: Word? = if (i + 1 == at && undone.isNotEmpty()) undone[0] else if (i < at) words.getOrNull(i + 1) else null
+        if (next == null || !next.isLaid || next.line != word.line || !joins(word, next)) return 0f
+        val from = word.xAt(now) + writing.end
+        val whole = next.xAt(now) - from
+        return max(0f, if (next.way == WHOLE || next.ink > 0f || next.isDone) whole else min(whole, next.way))
     }
 
     // ---- The pen ----
 
     fun step(millis: Int, at: Long, isHeard: Boolean) {
         now = at
-        if (nextAt != 0L && now >= nextAt) revise(true)
         val seconds = millis * 0.001f
         for (i in words.indices) {
-            val word = words[i]
-            word.writing?.let {
-                val goal = if (word.isFree) 1f else 0f
+            words[i].writing?.let {
+                val goal = if (words[i].isFree) 1f else 0f
                 if (it.free != goal) it.free += (goal - it.free).coerceIn(-seconds / FREE_S, seconds / FREE_S)
             }
-            if (!word.isDone && word.since != NEVER && now - word.since >= word.takes) word.isDone = true
         }
-        while (fading.isNotEmpty() && now - fading[0].since >= FADE_MS) fading.removeAt(0)
+        for (i in fading.indices.reversed()) if (now - fading[i].since >= fading[i].takes) fading.removeAt(i)
         for (i in narrow.indices) if (narrow[i] != narrowGoal[i]) {
             narrow[i] += (narrowGoal[i] - narrow[i]) * (1f - exp(-seconds / 0.05f))
             if (abs(narrow[i] - narrowGoal[i]) < 0.0005f) narrow[i] = narrowGoal[i]
         }
+        if (scrolled != lowest.toFloat()) {
+            scrolledFor += millis
+            val part = scrolledFor / if (isOver) SCROLL_FAST_MS else SCROLL_MS
+            scrolled = if (part >= 1f) lowest.toFloat() else scrolledFrom + (lowest - scrolledFrom) * VoiceLine.smooth(part)
+        }
+        if (nextAt != 0L && now >= nextAt || isDue && isFree(isPenWrong = false)) revise(true)
         // One word for each frame: that takes a moment.
         for (i in this.at until min(this.at + 3, words.size)) if (!words[i].isLaid) {
             lay(i)
@@ -533,11 +722,38 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         follow(seconds, isHeard)
     }
 
+    /** The page moves up until [to] is its last line. */
+    private fun raise(to: Int) {
+        if (to <= lowest) return
+        lowest = to
+        scrolledFrom = scrolled
+        scrolledFor = 0f
+    }
+
+    private fun turnTo(next: Int) {
+        raise(next)
+        line = next
+        left = start
+        start = 0f
+        reach = 0f
+        ahead = 0f
+        turn = 1e-4f
+        isLineNew = true
+        listensFrom = now + VOICE_MS
+    }
+
     private fun go(seconds: Float) {
         var time = seconds
-        val slow = SLOWEST * tall
-        val wanted = wanted().coerceIn(slow, FASTEST * tall)
+        val wanted = wanted().coerceIn(SLOWEST * tall, FASTEST * tall)
         speed += (wanted - speed) * (1f - exp(-seconds / 0.06f))
+        if (turn > 0f) {
+            // The page makes room before the line lies down there.
+            if (scrolled != lowest.toFloat()) return
+            turn += seconds / if (isOver) TURN_FAST_S else TURN_S
+            // The pen begins as soon as the line has come to the margin, while its other end is still on its way.
+            if (turn < BEGINS) return
+            if (turn >= 1f) turn = 0f
+        }
         while (time > 0f) {
             if (undone.isNotEmpty()) {
                 val word = undone[undone.size - 1]
@@ -546,26 +762,11 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
                 val step = min(word.ink - until, BACK * tall * time)
                 word.ink -= step
                 time -= step / (BACK * tall)
+                voiceFrom = now + GROW_MS.toLong()
                 if (word.ink > until + 0.01f) return
                 undone.removeAt(undone.size - 1)
                 reach = 0f
                 continue
-            }
-            if (turn > 0f) {
-                turn = min(1f, turn + time / turnTime)
-                // The page makes room before the line lies down there.
-                scrolled = scrolledFrom + (lowest - scrolledFrom) * VoiceLine.smooth(turn / 0.6f)
-                if (turn < 1f) return
-                scrolled = lowest.toFloat()
-                turn = 0f
-                reach = 0f
-                start = 0f
-                time = 0f
-                continue
-            }
-            if (scrolled != lowest.toFloat()) {
-                scrolled += (lowest - scrolled) * (1f - exp(-seconds / 0.05f))
-                if (abs(scrolled - lowest) < 0.004f) scrolled = lowest.toFloat()
             }
             if (at >= words.size || now < waitsUntil) {
                 speed *= exp(-seconds / 0.05f)
@@ -575,54 +776,74 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
             if (!word.isLaid) lay(at)
             if (word.line > line) {
                 turnTo(word.line)
-                continue
+                return
             }
-            if (word.line < line) line = word.line
             val before = if (at > 0) words[at - 1] else null
             if (ahead > 0f) {
                 word.way = max(word.way, ahead)
                 ahead = 0f
             }
-            if (before != null && before.line == word.line && word.way < Float.MAX_VALUE) {
-                // From the word before, along the line or through the air.
-                val joins = joins(before, word)
-                val far = word.x - before.x - (before.writing?.end ?: before.width)
-                val step = min(far * (if (joins) 1f else AIR) - word.way, speed * time)
+            if (word.way < WHOLE) {
+                val step = if (before == null) {
+                    // The drop goes to where the first word begins, and becomes its first stroke.
+                    if (word.line == 0 && hypot(dropX, dropY) > 0.5f * tall && word.way < 1f) {
+                        word.way = min(1f, word.way + time / DROP_S)
+                        return
+                    }
+                    0f
+                } else if (before.line == word.line) {
+                    // From the word before, along the line or through the air.
+                    val far = word.x - before.x - (before.writing?.end ?: before.width)
+                    min(far * (if (joins(before, word)) 1f else AIR) - word.way, speed * time)
+                } else 0f
                 if (step > 0f) {
                     word.way += step
                     time -= step / speed
                     if (time <= 0f) return
                 }
-                word.way = Float.MAX_VALUE
+                word.way = WHOLE
             }
             val length = word.length(tall)
             val step = min(length - word.ink, speed * time)
             word.ink += step
             time -= step / speed
+            isLineNew = false
+            // The page moves while the last letters of the line are written, so that nobody waits for it.
+            if (endsLine(at) && length - word.ink < speed * (SCROLL_MS * 0.0008f)) raise(line + 1)
             if (word.ink < length - 0.01f) return
             word.isDone = true
             at++
             forget()
+            // Between two words there is time to put something right.
+            if (isDue) return
         }
     }
 
-    private fun turnTo(next: Int) {
-        scrolledFrom = scrolled
-        line = next
-        lowest = max(lowest, next)
-        turn = 1e-4f
-        turnTime = if (wanted() > 1.6f * SLOWEST * tall) TURN_FAST_S else TURN_S
+    /** Whether it is known by now that what comes after the word [i] has no room in its line. */
+    private fun endsLine(i: Int): Boolean {
+        val next = words.getOrNull(i + 1)
+        if (next != null) return next.isLaid && next.line > words[i].line
+        return !isOver && !fitsGuess(words[i])
     }
+
+    /** The last word heard is not written yet, but whether there is room for it can be said. */
+    private fun fitsGuess(last: Word): Boolean {
+        val text = said.guess(last.text, now) ?: return true
+        val word = guess?.takeIf { it.text == text } ?: Word(text).also { guess = it }
+        return fits(last, word)
+    }
+    private var guess: Word? = null
 
     /** How fast it has to be for each word to be there in time. */
     private fun wanted(): Float {
         var most = 0f
         var far = 0f
+        var turns = if (turn > 0f) (1f - turn) * TURN_S else 0f
         for (i in at until words.size) {
             val word = words[i]
             far += (if (word.isLaid) word.length(tall) else word.text.length * LETTER * tall) - word.ink + 0.6f * tall
-            if (word.isLaid && word.line > line) far += 12f * tall
-            most = max(most, far / max(0.09f, (word.due - now) * 0.001f))
+            if (word.isLaid && word.line > (if (i > 0) words[i - 1].line else line)) turns += TURN_S
+            most = max(most, far / max(0.09f, (word.due - now) * 0.001f - turns))
         }
         // It comes to a stop as softly as it goes.
         return if (far < 5f * tall) most * (0.5f + 0.1f * far / tall) else most
@@ -632,14 +853,19 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private fun follow(seconds: Float, isHeard: Boolean) {
         val isResting = undone.isEmpty() && at >= words.size && turn == 0f
         rest += ((if (isResting) 1f else 0f) - rest) * (1f - exp(-seconds / if (isResting) 0.12f else 0.03f))
-        if (turn > 0f) return
+        // The new line stays plain until there is something in it, but if nothing comes it has to show that it listens.
+        val isQuiet = turn > 0f || undone.isNotEmpty() || now < voiceFrom || isLineNew && now < listensFrom
+        voicePart = (voicePart + if (isQuiet) -seconds / 0.09f else seconds / 0.12f).coerceIn(0f, 1f)
+        if (turn > 0f && turn < BEGINS) return
         if (isResting && !isOver) ahead += ((if (goesOn()) AHEAD * tall else 0f) - ahead) * (1f - exp(-seconds / 0.16f))
         val goal = min(goal(), width)
         start += (goal - start) * (1f - exp(-seconds / if (goal > start) 0.014f else 0.03f))
         if (abs(goal - start) < 0.1f) start = goal
-        // With no room for a word there is none for the voice either.
-        if (isResting && isHeard && words.isNotEmpty() && width - start < ROOM * tall) {
-            words[words.size - 1].isFree = true
+        // Without room for the next word there is nothing left to do in this line.
+        if (!isResting || isOver || isDue || words.isEmpty() || now < waitsUntil) return
+        val last = words[words.size - 1]
+        if (last.line == line && (isHeard && width - start < ROOM * tall || !fitsGuess(last))) {
+            last.isFree = true
             turnTo(line + 1)
         }
     }
@@ -647,15 +873,16 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     private fun goal(): Float {
         val narrow = narrow[line and 15]
         if (undone.isNotEmpty()) return narrow * foot(undone[undone.size - 1])
-        if (at < words.size && words[at].line == line && words[at].ink > 0f) {
-            reach = max(reach, foot(words[at]))
+        val next = words.getOrNull(at)
+        if (next != null && next.isLaid && next.line == line && next.ink > 0f) {
+            reach = max(reach, foot(next))
             return narrow * reach
         }
         reach = 0f
         val last = words.getOrNull(at - 1) ?: return 0f
         if (last.line < line) return 0f
         val writing = last.writing
-        if (writing != null && writing.toLine && !last.isFree) return narrow * (last.xAt(now) + writing.end + ahead)
+        if (writing != null && writing.toLine && !last.isFree) return narrow * (last.xAt(now) + writing.end + max(ahead, link(at - 1)))
         // Not so close that it could be a full stop.
         return narrow * (last.xAt(now) + right(last) + (if (at >= words.size) 0.9f else 0.45f) * tall)
     }
@@ -666,19 +893,12 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
         return last.line == line && !last.isFree && last.writing?.toLine == true
     }
 
-    /** Everything is said: the last word ends by itself. */
-    fun end() {
-        isOver = true
-        ahead = 0f
-        words.lastOrNull()?.isFree = true
-    }
-    private var isOver = false
-
     /** Where the pen would be if it went down to the line along the slant. */
     private fun foot(word: Word): Float {
-        val writing = word.writing ?: return word.x + word.width * (word.ink / word.length(tall))
+        val x = word.xAt(now)
+        val writing = word.writing ?: return x + word.width * (word.ink / word.length(tall))
         writing.place(word.ink)
-        return word.x + min(writing.penX + LEAN * (writing.penY - writing.level), writing.end) + 0.12f * tall
+        return x + min(writing.penX + LEAN * (writing.penY - writing.level), writing.end) + 0.12f * tall
     }
 
     private fun forget() {
@@ -696,46 +916,75 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
     /** How far the line [which] is below the last one. */
     fun below(which: Float) = (which - scrolled) * pitch
 
-    /** [level] is where the line of the last words is. [flat] pulls the letters straight, from 0 to 1. */
-    fun draw(canvas: Canvas, left: Float, level: Float, ink: Int, ground: Int, seen: Float, flat: Float, fill: Paint) {
+    /**
+     * [level] is where the line of the last words is. On the way out the words of the last line are pulled [flat], and there is only
+     * [above] left of the others, both from 0 to 1.
+     */
+    fun draw(canvas: Canvas, left: Float, level: Float, ink: Int, ground: Int, seen: Float, flat: Float, above: Float, fill: Paint) {
         if (seen <= 0f) return
+        this.ink = ink
+        this.ground = ground
+        this.fill = fill
+        val last = lastLine
+        val shown = min(if (undone.isEmpty()) at + 1 else at, words.size)
+        // Of a word that goes and the one that comes the fainter is drawn first: it must not paint over the other.
+        drawFading(canvas, left, level, seen, isFaint = true)
+        for (i in 0 until shown) {
+            val word = words[i]
+            if (!word.isLaid) break
+            val isLast = word.line == last
+            // The line to the next word comes with it.
+            val next = if (i + 1 < at) words[i + 1] else null
+            val linkSeen = if (next == null || next.isLinkKept) 1f else next.part(now)
+            draw(canvas, word, if (word.isDone) WHOLE else word.ink, left, level, seen * if (isLast) 1f else above, if (isLast) flat else 0f, link(i), linkSeen)
+        }
+        for (i in undone.indices) {
+            val word = undone[i]
+            val next = undone.getOrNull(i + 1)
+            val link = if (next != null && joins(word, next)) next.x - word.x - word.writing!!.end else 0f
+            draw(canvas, word, word.ink, left, level, seen, flat, link)
+        }
+        drawFading(canvas, left, level, seen, isFaint = false)
+        for (i in 0 until shown) {
+            val word = words[i]
+            if (word.kept > 0f && now - word.since < word.takes) draw(canvas, word, word.kept, left, level, seen, flat, 0f, isWhole = true)
+        }
+    }
+    private var ink = 0
+    private var ground = 0
+    private var fill = type
+
+    private fun drawFading(canvas: Canvas, left: Float, level: Float, seen: Float, isFaint: Boolean) {
         for (i in fading.indices) {
             val word = fading[i]
-            draw(canvas, word, word.ink, left, level, ink, ground, seen * (1f - (now - word.since) / FADE_MS), flat, null, fill)
-        }
-        for (i in undone.indices) draw(canvas, undone[i], undone[i].ink, left, level, ink, ground, seen, flat, undone.getOrNull(i + 1), fill)
-        for (i in 0 until min(at + 1, words.size)) {
-            val word = words[i]
-            if (!word.isLaid) return
-            if (undone.isNotEmpty() && i >= at) return
-            val next = if (i + 1 < words.size && i + 1 <= at && undone.isEmpty()) words[i + 1] else if (i + 1 == at) undone.firstOrNull() else null
-            draw(canvas, word, word.inkAt(now, tall), left, level, ink, ground, seen, flat, next, fill)
+            val part = word.part(now)
+            if (part > 0.5f == isFaint) draw(canvas, word, word.ink, left, level, seen * (1f - part), 0f, word.tail)
         }
     }
 
     private fun draw(
-        canvas: Canvas, word: Word, inked: Float, left: Float, level: Float, ink: Int, ground: Int, seen: Float, flat: Float, next: Word?, fill: Paint,
+        canvas: Canvas, word: Word, inked: Float, left: Float, level: Float, seen: Float, flat: Float, link: Float, linkSeen: Float = 1f,
+        isWhole: Boolean = false,
     ) {
         // The oldest line fades as it goes.
-        val alpha = seen * (rows - (scrolled - word.line)).coerceIn(0f, 1f)
-        if (alpha <= 0f) return
-        val color = if (alpha == 1f) ink else VoiceLine.blend(ground, ink, alpha)
+        val most = seen * (rows - (scrolled - word.line)).coerceIn(0f, 1f)
+        if (most <= 0f) return
+        val comes = if (word.isDone && !isWhole) word.part(now) else 1f
+        val color = shade(most * comes)
         val writing = word.writing
         val narrow = narrow[word.line and 15]
         // On the grid of the screen, so that lines meet without a seam.
-        var y = level + below(word.line.toFloat()) * (1f - flat)
-        if (scrolled == word.line.toFloat() || turn == 0f && scrolled == lowest.toFloat()) y = Math.round(y - 0.5f * hair) + 0.5f * hair
+        var y = level + below(word.line.toFloat())
+        if (scrolled == lowest.toFloat()) y = Math.round(y - 0.5f * hair) + 0.5f * hair
         canvas.save()
         canvas.translate(left, y)
         canvas.scale(narrow, 1f - flat)
         val x = word.xAt(now)
-        if (next != null && writing != null && next.line == word.line && joins(word, next)) {
-            val from = x + writing.end
-            val to = if (next.way == Float.MAX_VALUE || next.ink > 0f || next.isDone) next.xAt(now) else from + next.way
-            if (writing.free < 0.5f && to > from && inked >= writing.length - 0.5f) {
-                fill.color = color
-                canvas.drawRect(from - 0.5f, -0.5f * hair, to + 0.5f, 0.5f * hair, fill)
-            }
+        // Where the pen waits for the next word.
+        val tail = if (link > 0f || at < words.size || at == 0 || word !== words[at - 1]) link else ahead
+        if (tail > 0f && writing != null && writing.free < 0.5f && inked >= writing.length - 0.5f) {
+            fill.color = shade(most * min(comes, linkSeen))
+            canvas.drawRect(x + writing.end - 0.5f, -0.5f * hair, x + writing.end + tail + 0.5f, 0.5f * hair, fill)
         }
         if (inked > 0f) {
             if (writing != null) {
@@ -743,47 +992,70 @@ internal class SpokenPage(private val hand: () -> Calligraphy, private val type:
                 writing.draw(canvas, min(inked, writing.length), color)
             } else {
                 type.color = color
-                val shown = if (inked == Float.MAX_VALUE) 1f else inked / word.length(tall)
+                val shown = if (inked == WHOLE) 1f else inked / word.length(tall)
                 if (shown < 1f) canvas.clipRect(x - tall, -4f * tall, x + word.width * shown, 2f * tall)
                 canvas.drawText(word.text, x, 0f, type)
             }
         }
-        if (ahead > 0f && at >= words.size && word === words[words.size - 1] && writing != null && word.isDone) {
-            fill.color = color
-            canvas.drawRect(writing.end - 0.5f, writing.level - 0.5f * hair, writing.end + ahead, writing.level + 0.5f * hair, fill)
-        }
         canvas.restore()
     }
 
+    private fun shade(alpha: Float) = if (alpha >= 1f) ink else VoiceLine.blend(ground, ink, alpha)
+
     companion object {
         private const val NOWHERE = -1
+        private const val WHOLE = Float.MAX_VALUE
 
         /** How close the words of a line can stand, by how they should. */
         private const val NARROWEST = 0.87f
+        private const val CLOSER = 0.93f
+
+        /** The part of the page a line should fill. */
+        private const val SHORT = 0.66f
 
         /** Long ago. */
         private const val NEVER = Long.MIN_VALUE / 4
 
         /** What the pen has for a word after it is known. */
         private const val DUE_MS = 620L
+
+        /** One word gives way to another, and those behind it to them. */
+        private const val CHANGE_MS = 160L
         private const val MOVE_MS = 200f
-        private const val FADE_MS = 120f
-        private const val REWRITE_MS = 280f
-        private const val REWRITES_MS = 420f
+
+        // Words are taken away, the line grows, and then the voice is there again.
+        private const val TAKE_MS = 100L
+        private const val GROW_MS = 140f
+
+        /** So long a new line can stay empty before the voice is on it. */
+        private const val VOICE_MS = 1100L
+
+        // To the next line: the page moves, and then the line lies down.
+        private const val SCROLL_MS = 200f
+        private const val SCROLL_FAST_MS = 140f
+        private const val TURN_S = 0.26f
+        private const val TURN_FAST_S = 0.2f
+
+        /** The part of the turn after which the line has come to the margin. */
+        const val BEGINS = 0.72f
+
+        /** The drop on its way to the first word. */
+        private const val DROP_S = 0.13f
         private const val FREE_S = 0.14f
-        private const val TURN_S = 0.34f
-        private const val TURN_FAST_S = 0.26f
 
         // By the height of a small letter: a letter is as long as 5.5 of them.
         private const val LETTER = 5.5f
         private const val SLOWEST = 56f
         private const val FASTEST = 260f
         private const val BACK = 300f
+
+        /** More than that goes at once, not back into the pen. */
+        private const val FARTHEST_BACK = 90f
         private const val AIR = 0.3f
         private const val LEAN = 0.82f
 
-        /** What the shortest words need. */
-        private const val ROOM = 3.4f
+        /** Less than any word needs. */
+        private const val ROOM = 1.5f
         private const val AHEAD = 0.8f
     }
 }
