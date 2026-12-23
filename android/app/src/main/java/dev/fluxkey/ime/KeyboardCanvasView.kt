@@ -365,7 +365,7 @@ class KeyboardCanvasView(
                 exitEmojiSearch()
                 setMode(KeyboardMode.EMOJI)
             }
-            KeyAction.SPACE -> exitEmojiSearch()
+            KeyAction.SPACE -> if (emojiSearch.isQueryEmpty) exitEmojiSearch() else emojiSearch.append(' ')
             else -> {}
         }
     }

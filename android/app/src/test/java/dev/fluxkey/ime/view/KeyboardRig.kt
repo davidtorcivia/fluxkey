@@ -3,6 +3,7 @@ package dev.fluxkey.ime.view
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
@@ -12,7 +13,10 @@ import dev.fluxkey.ime.KeyboardListener
 import dev.fluxkey.ime.KeyboardMode
 import dev.fluxkey.ime.ShiftMode
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowPaint
 import java.util.concurrent.TimeUnit
 
 const val PHONE = "w411dp-h891dp-port-notnight-420dpi"
@@ -54,6 +58,17 @@ class RecordingListener : KeyboardListener {
     override fun onFanTick() {}
     override fun onKeyTouchDown() { events += "keyDown" }
     override fun onOneHandedModeChanged(mode: Int) { events += "oneHanded $mode" }
+}
+
+/** A font with every emoji but those in [missing]. Without it the tests have no emoji at all. */
+@Implements(Paint::class)
+class EmojiFont : ShadowPaint() {
+    @Implementation
+    fun hasGlyph(text: String): Boolean = text !in missing
+
+    companion object {
+        var missing = emptySet<String>()
+    }
 }
 
 /** Lays out a real [KeyboardCanvasView] and feeds it multi-pointer touch streams on the paused main looper. */

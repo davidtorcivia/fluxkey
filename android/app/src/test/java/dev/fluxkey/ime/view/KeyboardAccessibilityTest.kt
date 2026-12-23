@@ -26,9 +26,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
+@Config(shadows = [EmojiFont::class])
 class KeyboardAccessibilityTest {
 
     /** Stands in for the view root: collects what the keyboard sends to the screen reader. */
@@ -135,10 +138,11 @@ class KeyboardAccessibilityTest {
 
     @Test
     fun everyEmojiHasASpokenName() {
-        val all = EmojiCatalog.CATEGORIES.flatMap { it.emojis }.toSet()
-        for (e in all) {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
+        for (e in EmojiCatalog.CATEGORIES.flatMap { it.emojis } + EmojiCatalog.DEFAULT_RECENTS) {
             val name = EmojiCatalog.spokenName(e)
-            assertTrue("$e -> $name", name != "emoji" && name.all { it.code < 128 })
+            // Country names have letters such as the one in Åland.
+            assertTrue("$e -> $name", name != "emoji" && name.any { it.isLetter() } && name.none { it.isSurrogate() })
         }
         assertEquals("face with tears of joy", EmojiCatalog.spokenName("\uD83D\uDE02"))
         assertEquals("red heart", EmojiCatalog.spokenName("\u2764\uFE0F"))
@@ -323,6 +327,7 @@ class KeyboardAccessibilityTest {
 
     @Test
     fun emojiPanelIsNavigable() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
         val rig = rig()
         rig.view.setMode(KeyboardMode.EMOJI)
         rig.click("Smileys")
@@ -345,13 +350,29 @@ class KeyboardAccessibilityTest {
 
     @Test
     fun emojiSearchReportsResults() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
         val rig = rig()
         rig.view.setMode(KeyboardMode.EMOJI)
         rig.click("Search emoji")
         for (c in "pizza") rig.click(c.toString())
-        assertEquals("pizza, first result: slice of pizza", announcements().last())
-        rig.click("slice of pizza")
+        assertEquals("pizza, first result: pizza", announcements().last())
+        rig.click("pizza")
         assertEquals(listOf("emoji \uD83C\uDF55"), rig.listener.edits)
+    }
+
+    @Test
+    fun skinTonesAreActionsOfTheEmoji() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
+        val rig = rig()
+        rig.view.setMode(KeyboardMode.EMOJI)
+        rig.click("People")
+        val grid = rig.ids().first { rig.node(it)!!.isScrollable }
+        val wave = childIds(rig.node(grid)!!).first()
+        val tone = rig.node(wave)!!.actionList.first { it.label == "Insert waving hand: dark skin tone" }
+        assertTrue(rig.perform(wave, tone.id))
+        assertEquals(listOf("emoji \uD83D\uDC4B\uD83C\uDFFF"), rig.listener.edits)
+        assertEquals("waving hand: dark skin tone", rig.node(wave)!!.contentDescription)
+        assertFalse(rig.perform(wave, tone.id + 100))
     }
 
     @Test

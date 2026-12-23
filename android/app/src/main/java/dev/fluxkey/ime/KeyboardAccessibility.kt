@@ -203,6 +203,12 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         return if (index in kb.emojiPanel.currentList().indices) index else -1
     }
 
+    /** The other skin tones and persons of the emoji in a cell. */
+    private fun cellVariants(id: Int): List<String> {
+        val emoji = kb.emojiPanel.currentList().getOrNull(cellIndex(id)) ?: return emptyList()
+        return EmojiCatalog.variants(emoji).flatten()
+    }
+
     private fun boundsOf(id: Int, out: RectF): Boolean {
         val layout = kb.keyLayout
         val inEmoji = kb.mode == KeyboardMode.EMOJI
@@ -309,6 +315,11 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         val key = keyById(virtualViewId)
         if (key == null) {
             node.className = "android.widget.Button"
+            if (isCell) {
+                cellVariants(virtualViewId).forEachIndexed { i, form ->
+                    node.addAction(AccessibilityAction(INSERT_VARIANT + i, "Insert ${EmojiCatalog.spokenName(form)}"))
+                }
+            }
         } else {
             node.isTextEntryKey = true
             longClickLabel(key)?.let {
@@ -481,6 +492,10 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
     }
 
     private fun performCustom(id: Int, action: Int): Boolean {
+        if (id >= CELL) {
+            kb.emojiPanel.pickVariant(cellVariants(id).getOrNull(action - INSERT_VARIANT) ?: return false)
+            return true
+        }
         val key = keyById(id) ?: return false
         val mark = kb.punctuationFan.options.getOrNull(action - INSERT_PUNCTUATION)
         if (mark != null && key.action == KeyAction.DOT && !kb.emojiSearch.isActive) {
@@ -585,6 +600,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         /** Custom action ids need a non-zero top byte, or they are read as built-in action flags. */
         const val CUSTOM_ACTION = 0x7F100000
         const val INSERT_PUNCTUATION = CUSTOM_ACTION + 0x100
+        const val INSERT_VARIANT = CUSTOM_ACTION + 0x200
 
         const val KEY_CLASS = "android.inputmethodservice.Keyboard\$Key"
         const val TOUCH_EXPLORATION_HUD_MS = 8000L

@@ -211,7 +211,7 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
     }
 
     fun append(c: Char) {
-        if (query.length >= 18) return
+        if (query.length >= 18 || (c == ' ' && query.endsWith(' '))) return
         query.append(c)
         refresh()
     }
@@ -222,8 +222,8 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
         refresh()
     }
 
-    private fun refresh() {
-        results = EmojiCatalog.search(query.toString())
+    fun refresh() {
+        results = EmojiCatalog.search(query.toString()).map(kb.emojiPanel::preferred)
         kb.invalidate()
         kb.accessibility.onSearchResults(query.toString(), results)
     }
