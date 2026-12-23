@@ -145,6 +145,10 @@ class BrainStore internal constructor(
             // The replaced brain becomes the .bak, so it should be up to date.
             flushLive(except = null)
             if (!write(bytes)) return BrainImport.SAVE_FAILED
+            // What was damaged has been made up for. Still kept, but no longer reported.
+            for (f in dir.listFiles().orEmpty()) if (f.name.startsWith("$FILE_NAME.corrupt")) {
+                f.renameTo(File(dir, f.name.replace("corrupt", "replaced")))
+            }
             onImported(bytes)
             onLiveStale?.invoke()
         }

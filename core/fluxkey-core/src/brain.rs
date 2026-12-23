@@ -849,6 +849,7 @@ pub struct BrainSnapshot {
     brain: PersonalBrain,
     /// Means relative to the key centre; `None` for uncalibrated keys.
     gaussians: [[Option<KeyGaussian>; 26]; Posture::COUNT],
+    pub(crate) from_1_10: bool,
 }
 
 impl BrainSnapshot {
@@ -993,6 +994,7 @@ impl BrainSnapshot {
         Ok(Self {
             brain,
             gaussians,
+            from_1_10,
         })
     }
 }

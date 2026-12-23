@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::brain::{alpha_key, has_inner_capital, BrainSnapshot, PersonalBrain};
-use crate::decoder::{picked_up_casing, recased, LatticeSlot, WordDecoder, LATTICE_HISTORY};
+use crate::decoder::{picked_up_casing, LatticeSlot, WordDecoder, LATTICE_HISTORY};
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
 use crate::model_worker::{Inline, Job, ModelLink, When};
@@ -35,6 +35,10 @@ fn context_words(text: &str) -> Vec<String> {
         .map(|w| w.trim_matches(|c| !is_word_char(c)).to_string())
         .filter(|w| !w.is_empty())
         .collect()
+}
+
+fn has_lower(word: &str) -> bool {
+    word.contains(|c: char| c.is_ascii_lowercase())
 }
 
 fn word_count(text: &str) -> usize {
@@ -287,7 +291,7 @@ impl FluxKeyEngine {
         }
         let (last, others) = self.decoder.other_last_words(&self.lexicon, &self.brain);
         let with = |other: String| {
-            let window = with_last_word(&job.window, &last, &recased(&other, &last))?;
+            let window = with_last_word(&job.window, &last, &other)?;
             Some((other, window))
         };
         job.others = others.into_iter().filter_map(with).collect();
@@ -322,7 +326,17 @@ impl FluxKeyEngine {
 
     /// Swap in a brain that was already parsed (off the engine lock).
     pub fn install_brain(&mut self, snapshot: BrainSnapshot) {
+        let from_1_10 = snapshot.from_1_10;
         self.brain.install(snapshot, &mut self.spatial);
+        if from_1_10 {
+            // Learned from use because that lexicon lacked them. This one knows how they are written.
+            let listed = |key: &str, word: &str| {
+                self.lexicon.lookup_alpha(key).is_some_and(|f| f.1 != word && f.1.eq_ignore_ascii_case(word))
+            };
+            self.brain.learned_words.retain(|key, lw| {
+                lw.pinned || has_inner_capital(&lw.canonical) || !listed(key, &lw.canonical)
+            });
+        }
         self.unconfirmed_save = None;
     }
 
@@ -889,13 +903,25 @@ impl FluxKeyEngine {
     fn learn_first_case(&mut self, obs: &PendingBrainObs) {
         let word = obs.word.strip_suffix("'s").unwrap_or(&obs.word);
         let key = alpha_key(word);
-        // An automatic capital says nothing, nor does a word in capitals.
-        if obs.auto_capital || key.len() < 2 || key.len() != word.len() || word[1..] != key[1..] {
+        if obs.auto_capital || key.len() < 2 || key.len() != word.len() {
             return;
         }
         let Some((_, listed, lp)) = self.lexicon.lookup_alpha(&key) else { return };
         let listed = listed.to_string();
         let learned = self.brain.learned_words.get(&key);
+        if !has_lower(&listed) && listed.len() == key.len() && learned.is_none() {
+            // `atm` instead of `ATM`.
+            if word == listed {
+                self.brain.forget_first_case(&key);
+            } else if word == key && self.brain.count_first_case(word, None).0 >= LOWER_TO_LEARN {
+                self.brain.set_casing(&key, word, false);
+            }
+            return;
+        }
+        // An automatic capital says nothing, nor does a word in capitals.
+        if word[1..] != key[1..] {
+            return;
+        }
         let usual = learned.map_or(&listed, |lw| &lw.canonical);
         let front_only = |w: &str| w.len() == key.len() && w[1..] == key[1..];
         if learned.is_some_and(|lw| lw.pinned) || !front_only(&listed) || !front_only(usual) {
@@ -1158,13 +1184,14 @@ impl FluxKeyEngine {
         } else {
             None
         };
-        let slot = self.decoder.lattice.last_mut()?;
+        let slot = self.decoder.lattice.last()?;
         if slot.raw_literal.is_empty() {
             return None;
         }
 
         let old_word = slot.committed.clone();
         let raw_cased = slot.raw_literal.clone();
+        let by_hand = slot.by_hand.clone();
         if !self.incognito && !old_word.eq_ignore_ascii_case(&raw_cased) {
             self.brain.stats.record_revert();
         }
@@ -1177,13 +1204,14 @@ impl FluxKeyEngine {
         // Never persist anything to PersonalBrain in password / incognito fields!
         if !self.incognito {
             if !raw_cased.contains(' ') {
-                self.brain
-                    .learn_word(&raw_cased, rejected, prev_word.as_deref());
+                let word = self.without_auto_capital(&raw_cased, &by_hand);
+                self.brain.learn_word(&word, rejected, prev_word.as_deref());
             } else if let Some(rej) = rejected {
                 self.brain
                     .record_anti_correction(&raw_cased, rej, prev_word.as_deref());
             }
         }
+        let slot = self.decoder.lattice.last_mut()?;
         slot.committed = raw_cased.clone();
         slot.user_locked = true;
         slot.changed_from = None;
@@ -1197,6 +1225,15 @@ impl FluxKeyEngine {
 
         let learned_new = !self.incognito && !raw_cased.contains(' ');
         Some((old_word, raw_cased, learned_new))
+    }
+
+    /// How to learn `typed`. A capital that the keyboard added says nothing, so there the known casing counts.
+    fn without_auto_capital(&self, typed: &str, by_hand: &str) -> String {
+        if typed == by_hand {
+            return typed.to_string();
+        }
+        let known = self.brain.canonical_override(typed).or_else(|| self.lexicon.lookup_alpha(&alpha_key(typed)).map(|f| f.1));
+        known.filter(|word| word.eq_ignore_ascii_case(typed)).unwrap_or(by_hand).to_string()
     }
 
     /// `old` in front of the last `skip` words is now `new`. Either can be two words.
@@ -1248,7 +1285,10 @@ impl FluxKeyEngine {
         if self.incognito {
             return;
         }
-        self.brain.learn_word(word, None, None);
+        let is_typed = !self.decoder.is_empty() && self.decoder.raw_literal(&self.spatial) == word;
+        let by_hand = if is_typed { self.decoder.typed_by_hand(&self.spatial) } else { word.to_string() };
+        let word = self.without_auto_capital(word, &by_hand);
+        self.brain.learn_word(&word, None, None);
     }
 
     pub fn forget_word_explicit(&mut self, word: &str) -> bool {

@@ -1636,7 +1636,7 @@ mod literal_tests {
         let kept = [
             "will", "mark", "may", "march", "polish", "turkey", "nerf", "apple", "rose", "grace", "hope", "bill",
             "sun", "sat", "mar", "slack", "rust", "swift", "academy", "buffalo", "annex", "congress",
-            "outlook", "treasury", "rn", "ur", "ty", "imo", "ok", "al", "pr", "covid",
+            "outlook", "treasury", "atm", "rn", "ur", "ty", "imo", "ok", "al", "pr", "covid",
         ];
         assert_typed(&kept.map(|w| (w, w)));
     }
@@ -1679,6 +1679,70 @@ mod literal_tests {
             let mut e = shipped_engine();
             e.load_brain_bytes(&saved).unwrap();
             assert_eq!(use_cased(&mut e, word).committed, word, "after a restart");
+        }
+    }
+
+    /// Its first capital is the keyboard's, so Swipe Up says only that the letters are right.
+    #[test]
+    fn swipe_up_at_a_sentence_start_teaches_no_capital() {
+        for (word, later) in [("Were", "were"), ("Its", "its"), ("Goimg", "goimg"), ("Tadhg", "tadhg"), ("Monday", "Monday")] {
+            for in_the_middle in [false, true] {
+                let mut e = shipped_engine();
+                type_cased(&mut e, word, LetterCase::Auto);
+                if in_the_middle {
+                    e.learn_word_explicit(word);
+                    e.clear_current_word();
+                } else {
+                    e.commit_word(5_000);
+                    assert_eq!(e.revert_and_learn_last().unwrap().1, word);
+                }
+                assert_eq!(use_cased(&mut e, &later.to_ascii_lowercase()).committed, later, "{in_the_middle}");
+            }
+        }
+        let mut e = shipped_engine();
+        e.set_context_words(&["ask".to_string()]);
+        type_cased(&mut e, "Tadhg", LetterCase::Shift);
+        e.commit_word(5_000);
+        e.revert_and_learn_last();
+        assert_eq!(use_cased(&mut e, "tadhg").committed, "Tadhg");
+    }
+
+    /// 1.10 had to learn many names from use, and wrote them as they were typed.
+    #[test]
+    fn listed_capitals_win_over_what_1_10_picked_up() {
+        let mut old = FluxKeyEngine::new();
+        for word in ["gta", "Javascript", "kubectl", "etsy"] {
+            old.learn_word_explicit(word);
+        }
+        for (key, word) in old.brain.learned_words.iter_mut() {
+            word.pinned = key == "etsy";
+        }
+        let bytes = old.save_brain_bytes();
+        for (from_1_10, want) in [(true, ["GTA", "JavaScript"]), (false, ["gta", "Javascript"])] {
+            let mut snapshot = crate::brain::BrainSnapshot::parse(&bytes).unwrap();
+            snapshot.from_1_10 = from_1_10;
+            let mut e = shipped_engine();
+            e.install_brain(snapshot);
+            for (keys, want) in ["gta", "javascript", "kubectl", "etsy"].iter().zip(want.iter().chain(&["kubectl", "etsy"])) {
+                assert_eq!(use_cased(&mut e, keys).committed, *want, "{from_1_10}");
+            }
+        }
+    }
+
+    /// `toni ght`: the capital of the name Toni is not one of the user's.
+    #[test]
+    fn a_merged_word_takes_no_capital_from_the_lexicon() {
+        let mut e = shipped_engine();
+        for (first, rest, want) in [("toni", "ght", "tonight"), ("howe", "ver", "however"), ("stu", "dent", "student")] {
+            e.reset_sentence();
+            e.set_context_words(&["the".to_string()]);
+            type_cased(&mut e, first, LetterCase::Lower);
+            e.commit_word(5_000);
+            type_cased(&mut e, rest, LetterCase::Lower);
+            let act = e.commit_word(6_000);
+            assert!(act.merged_prev_word, "{first} {rest}");
+            assert_eq!(act.committed, want);
+            e.brain = Default::default();
         }
     }
 
@@ -2339,6 +2403,17 @@ mod literal_tests {
         let second = e.commit_word(6_000).committed;
         e.reset_sentence();
         second
+    }
+
+    #[test]
+    fn listed_initials_can_be_taken_back() {
+        let mut e = engine_listing(&["ATM"]);
+        for _ in 0..2 {
+            assert_eq!(write(&mut e, "the atm"), "the ATM");
+            assert_eq!(insist_on_lower_case(&mut e, "busy atm"), "atm");
+        }
+        assert_eq!(insist_on_lower_case(&mut e, "busy atm"), "atm");
+        assert_eq!(write(&mut e, "busy atm"), "busy atm");
     }
 
     #[test]

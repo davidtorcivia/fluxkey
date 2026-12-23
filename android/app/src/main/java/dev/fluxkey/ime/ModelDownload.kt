@@ -123,6 +123,7 @@ object ModelDownloader {
         val tmp = ModelFile.temporary(app, "part")
         val checked = ModelFile.temporary(app, "download")
         val error = try {
+            if (!CrashGuard.modelAllowed(app)) throw IOException("the language model is off after a crash")
             // Packing writes the file a second time.
             if (app.filesDir.usableSpace < 2 * model.sizeBytes + ModelFile.SPACE_MARGIN) throw IOException("ENOSPC")
             val conn = open(model.url)

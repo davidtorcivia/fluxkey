@@ -111,6 +111,8 @@ struct BeamState {
 pub struct LatticeSlot {
     pub committed: String,
     pub raw_literal: String,
+    /// The same without automatic capitals.
+    pub by_hand: String,
     pub taps: Vec<TapPoint>,
     pub candidates: Vec<Candidate>,
     /// True if user manually chose this word via Swipe-Up or Swipe-Down (locks against retroactive edits).
@@ -125,6 +127,7 @@ impl LatticeSlot {
         Self {
             committed: word.to_string(),
             raw_literal: word.to_string(),
+            by_hand: word.to_string(),
             taps: Vec::new(),
             candidates: Vec::new(),
             user_locked: true,
@@ -1087,6 +1090,7 @@ impl WordDecoder {
     ) -> CommitAction {
         let taps = self.taps.clone();
         let typed = self.raw_literal(spatial);
+        let by_hand = self.typed_by_hand(spatial);
         let raw_literal = typed.to_ascii_lowercase();
         let word_case = self.word_case();
         let keeps_case = std::mem::take(&mut self.keeps_case);
@@ -1342,12 +1346,8 @@ impl WordDecoder {
                                     merged_old_prev = prev_slot.committed.clone();
                                     unmerged_pair_literal =
                                         format!("{} {}", prev_slot.committed, winner);
-                                    let prev_was_cap = prev_slot
-                                        .committed
-                                        .chars()
-                                        .next()
-                                        .map(|c| c.is_uppercase())
-                                        .unwrap_or(false);
+                                    // As typed: the word can owe its capital to the lexicon (`Toni`).
+                                    let prev_was_cap = prev_slot.raw_literal.starts_with(char::is_uppercase);
                                     winner =
                                         apply_casing(merged_canon, prev_was_cap, force_upper);
                                     candidates = vec![
@@ -1412,7 +1412,7 @@ impl WordDecoder {
                 }
 
                 if let Some((new_prev, _)) = best_alt {
-                    let new_word = recased(&new_prev.word, &cur_prev_word);
+                    let new_word = new_prev.word.clone();
                     retroactive = Some(RetroactiveEdit { words_back: 1, old_word: cur_prev_word, new_word });
                 }
             }
@@ -1443,6 +1443,7 @@ impl WordDecoder {
         self.lattice.push(LatticeSlot {
             committed: winner.clone(),
             raw_literal: slot_raw,
+            by_hand,
             taps,
             candidates: candidates.clone(),
             user_locked: word_case == WordCase::Mixed,
@@ -1668,11 +1669,6 @@ pub(crate) fn picked_up_casing<'a>(alpha: &str, lexicon: &Lexicon, brain: &'a Pe
     let word = brain.learned_words.get(alpha).filter(|lw| !lw.pinned)?;
     let listed = lexicon.lookup_alpha(alpha).is_some_and(|found| found.1 == word.canonical);
     (!listed).then_some(word.canonical.as_str())
-}
-
-/// `word` to stand in place of `old`.
-pub(crate) fn recased(word: &str, old: &str) -> String {
-    apply_casing(word, old.starts_with(char::is_uppercase), false)
 }
 
 /// `iphone` at a sentence start becomes `iPhone`, not `IPhone`.

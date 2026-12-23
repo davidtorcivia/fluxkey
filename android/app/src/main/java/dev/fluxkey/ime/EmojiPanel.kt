@@ -60,7 +60,9 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     }
 
     fun reloadRecents() {
+        // An imported backup may have brought others.
         recents = kb.prefs.getRecentEmojis()
+        choices = kb.prefs.getEmojiChoices()
     }
 
     fun onShown() {
@@ -215,6 +217,8 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
                 val idx = event.findPointerIndex(pointerId)
                 if (idx >= 0 && downY in gridTop..gridBottom) {
                     val y = event.getY(idx)
+                    // A swipe to the side holds nothing.
+                    if (abs(event.getX(idx) - downX) > DRAG_DP * kb.density) kb.mainHandler.removeCallbacks(holdEmoji)
                     if (!dragging && abs(y - downY) > DRAG_DP * kb.density) {
                         dragging = true
                         kb.mainHandler.removeCallbacks(holdEmoji)

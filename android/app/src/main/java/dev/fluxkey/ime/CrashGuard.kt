@@ -40,6 +40,7 @@ internal object CrashGuard {
     private val openings = Unfinished("opening")
     private val trials = Unfinished("model_trial")
     private var shown = false
+    private var opening = false
     private val main = Handler(Looper.getMainLooper())
 
     // ---- The keyboard ----
@@ -48,7 +49,7 @@ internal object CrashGuard {
     fun onKeyboardCreated(app: Context) = orElse(Unit) {
         val failed = openings.count(app)
         if (failed >= LIMIT && level(app) != BASIC) {
-            val crashes = repeatedCrashes(app)
+            val crashes = repeatedCrashes(app, store(app).getLong(OPENED, 0L))
             if (!knowsExits() || crashes.isNotEmpty()) {
                 // The model is native code, so if it was only exceptions it is not to blame.
                 val maybeModel = level(app) == NORMAL && ModelFile.installed(FluxPrefs(app)) != null &&
@@ -58,15 +59,33 @@ internal object CrashGuard {
         }
         basic = level(app) == BASIC
         shown = false
+        opening = false
         // Android 10 does not say whether a keyboard that was never shown crashed or was only cleared away.
         if (knowsExits()) openings.begin(app)
+    }
+
+    /** Everything is loaded. Until the keyboard is about to be shown, a crash is one of the settings. */
+    fun onKeyboardLoaded(app: Context) = orElse(Unit) {
+        if (!opening) openings.takeBack(app)
+    }
+
+    /** Before the view is made. */
+    fun onKeyboardOpening(app: Context) = orElse(Unit) {
+        opening = true
+        if (!shown && knowsExits()) openings.begin(app)
     }
 
     fun onKeyboardShown(app: Context): Unit = orElse(Unit) {
         if (shown) return
         shown = true
+        opening = true
         openings.begin(app)
-        main.postDelayed({ orElse(Unit) { openings.end(app) } }, openings, SETTLED_MS)
+        main.postDelayed({
+            orElse(Unit) {
+                openings.end(app)
+                store(app).edit().putLong(OPENED, System.currentTimeMillis()).apply()
+            }
+        }, openings, SETTLED_MS)
     }
 
     fun onKeyboardDestroyed(app: Context) = orElse(Unit) {
@@ -78,7 +97,7 @@ internal object CrashGuard {
 
     /** To ask before each load of a model. Not for the main thread. */
     fun modelAllowed(app: Context): Boolean = orElse(true) {
-        val tooMany = level(app) == NORMAL && if (knowsExits()) repeatedCrashes(app).isNotEmpty() else trials.count(app) >= LIMIT
+        val tooMany = level(app) == NORMAL && if (knowsExits()) repeatedCrashes(app).any { it.reason != ApplicationExitInfo.REASON_CRASH } else trials.count(app) >= LIMIT
         if (tooMany) trip(app, NO_MODEL)
         level(app) == NORMAL
     }
@@ -136,8 +155,8 @@ internal object CrashGuard {
     }
 
     /** The crashes of this version, if two of them were close together. Those that had consequences no longer count. */
-    private fun repeatedCrashes(app: Context): List<ApplicationExitInfo> {
-        val since = maxOf(updated(app), store(app).getLong(SINCE, 0L))
+    private fun repeatedCrashes(app: Context, after: Long = 0L): List<ApplicationExitInfo> {
+        val since = maxOf(after, updated(app), store(app).getLong(SINCE, 0L))
         // For a while the system lists a native crash twice: once from when it heard of it, once from the end of the process.
         val crashes = exits(app).filter { isCrash(it) && it.timestamp > since }.distinctBy { it.pid }.sortedBy { it.timestamp }
         val repeated = crashes.zipWithNext().any { (first, second) -> second.timestamp - first.timestamp <= WINDOW_MS }
@@ -210,5 +229,6 @@ internal object CrashGuard {
     private const val LEVEL = "level"
     private const val VERSION = "version"
     private const val SINCE = "since"
+    private const val OPENED = "opened"
     private const val TOLD = "told"
 }

@@ -199,6 +199,44 @@ class CrashGuardTest {
         assertEquals(CrashGuard.BASIC, opens())
     }
 
+    @Test fun `exceptions do not turn the model off`() {
+        repeat(2) { ended(KOTLIN) }
+        install()
+        assertTrue(CrashGuard.modelAllowed(app))
+    }
+
+    @Test fun `crashes in the settings are not those of the keyboard`() {
+        repeat(3) {
+            newProcess()
+            CrashGuard.onKeyboardCreated(app)
+            CrashGuard.onKeyboardLoaded(app)
+            ended(KOTLIN)
+        }
+        assertEquals(CrashGuard.NORMAL, opens())
+        // While its view is made, they are.
+        repeat(2) {
+            newProcess()
+            CrashGuard.onKeyboardCreated(app)
+            CrashGuard.onKeyboardLoaded(app)
+            CrashGuard.onKeyboardOpening(app)
+            ended(KOTLIN)
+        }
+        assertEquals(CrashGuard.BASIC, opens())
+    }
+
+    @Test fun `crashes before the keyboard last opened well mean nothing`() {
+        repeat(2) { opensAndDies(KOTLIN) }
+        // Not in a new version, and without the consequences.
+        val openings = File(app.filesDir, "unfinished_opening")
+        openings.delete()
+        newProcess()
+        CrashGuard.onKeyboardCreated(app)
+        CrashGuard.onKeyboardShown(app)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        repeat(2) { opensAndDies(ApplicationExitInfo.REASON_LOW_MEMORY) }
+        assertEquals(CrashGuard.NORMAL, opens())
+    }
+
     @Test fun `a keyboard that is in use has opened`() {
         repeat(2) {
             newProcess()

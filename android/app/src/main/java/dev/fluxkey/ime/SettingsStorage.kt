@@ -141,7 +141,6 @@ internal class BackupPage(host: SettingsActivity) : Page(host, "Backup") {
         for (v in listOf(saved, problem, another)) add(v)
         val damaged = kit.note("A saved file was damaged earlier and could not be read. Importing a backup brings its words back.")
         add(damaged)
-        val hasDamagedFiles = BrainStore.get(host).hasDamagedFiles()
 
         kit.synced {
             val state = AutoBackup.status(host)
@@ -160,7 +159,7 @@ internal class BackupPage(host: SettingsActivity) : Page(host, "Backup") {
                 null -> ""
             }
             for (v in listOf(problem, another)) v.visibility = visible(state.problem != null)
-            damaged.visibility = visible(hasDamagedFiles && state.problem != AutoBackup.Problem.PAUSED)
+            damaged.visibility = visible(state.problem != AutoBackup.Problem.PAUSED && BrainStore.get(host).hasDamagedFiles())
         }
     }
 

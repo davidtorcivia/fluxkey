@@ -1057,6 +1057,46 @@ open class FluxKeyImeServiceTest {
         }
     }
 
+    @Test fun `addresses, abbreviations and quotes that end in more signs`() {
+        checkTyped(
+            "see x.com/dril " to "See x.com/dril |",
+            "see t.co/abc " to "See t.co/abc |",
+            "open 9 a.m.-5 p.m. daily " to "Open 9 a.m.-5 p.m. daily |",
+            "5 a.m./p.m. ok " to "5 a.m./p.m. ok |",
+            "the U.S.-based firm " to "The U.S.-based firm |",
+            "the U.S.'s plan " to "The U.S.'s plan |",
+            "9 a.m.- 5 " to "9 a.m. - 5 |",
+            "to do:[ ] milk " to "To do: [ ] milk |",
+            "he is 5'10\" tall,\"hi\" ok " to "He is 5'10\" tall, \"hi\" ok |",
+        )
+    }
+
+    @Test fun `a word is corrected again after what kept it raw is gone`() {
+        open()
+        type("mail me@exmaple")
+        repeat(10) { ime.onBackspaceTap(false) }
+        type("wolrd ")
+        assertEquals("Mail world |", ed.toString())
+        open(text = "I like |cats and dogs")
+        type("big ")
+        report(400) { ed.ic.setSelection(ed.buffer.length, ed.buffer.length) }
+        type(" because i want teh\n")
+        assertEquals("I like big cats and dogs because I want the", ed.buffer.toString())
+        open()
+        type("note:(")
+        ime.onBackspaceTap(false)
+        type("yes ")
+        assertEquals("Note: yes |", ed.toString())
+    }
+
+    @Test fun `smileys with a nose survive late reports`() {
+        for ((keys, want) in listOf("ok :-) " to "Ok :-) |", "ok :'( " to "Ok :'( |")) {
+            open()
+            for (c in keys) report(300) { type(c.toString()) }
+            assertEquals(want, ed.toString())
+        }
+    }
+
     @Test fun `backspace after a mark was joined takes one letter`() {
         for ((keys, deletes, more, want) in listOf(
             listOf("example.con", "1", "m ", "Example.com |"),

@@ -37,11 +37,17 @@ internal class MarkSpacing(
     /** Signs typed since the mark, like the nose of a smiley. The word being typed is not in here. */
     var signs = ""
 
+    /** The text up to the last of [signs], see [InputConnectionBridge.readPlace]. */
+    var place: String? = null
+
     /** The shift key turned itself on for the word being typed. */
     var isAutoCapital = false
 
     /** [FluxKeyImeService] counts what happens. If the count is another, something else has happened since. */
     var epoch = 0L
+
+    /** The mark is the last period of "p.m.". */
+    val endsInitials get() = mark == '.' && !tookSpace && endsWithInitials("$token.")
 
     /** What the text has from the word before the mark up to the word being typed. */
     fun textFor(use: MarkUse): String {
@@ -59,6 +65,7 @@ internal class MarkSpacing(
         val all = signs + if (isAutoCapital && mark == '.') typed.replaceFirstChar { it.lowercaseChar() } else typed
         val isApart = tookSpace || token.lastOrNull()?.isLetterOrDigit() != true
         return when {
+            endsInitials && signs.isNotEmpty() -> MarkUse.IN_WORD
             mark == '.' -> if (isPeriodInWord(token, tookSpace, all)) MarkUse.IN_WORD else MarkUse.PUNCTUATION
             mark == ':' && all.startsWith("//") -> MarkUse.IN_WORD
             SMILEY.matches(all) || isApart && LETTER_SMILEY.matches(all) -> MarkUse.SMILEY
@@ -105,7 +112,7 @@ private val ABBREVIATIONS = setOf("a.m", "p.m", "e.g", "i.e", "a.k.a", "u.s", "u
 /** One letter that ends [this], not the end of a word: "J", "p.m", "5p". */
 private val INITIAL = Regex("""(?:^|[^\p{L}])\p{L}$""")
 private val INITIALS = Regex("""(?:^|[^\p{L}])\p{L}\.\p{L}\.$""")
-private val ADDRESS = Regex("""(?i)(?:^|\W)www\.|://|[\w.+-]+@|[\w-]{2,}\.[a-z]{2,}""")
+private val ADDRESS = Regex("""(?i)(?:^|\W)www\.|://|[\w.+-]+@|[\w-]{2,}\.[a-z]{2,}|(?:^|\W)\w\.[a-z]{2,}/""")
 private val ADDRESS_WITHOUT_ENDING = Regex("""(?i)(?:^|.*\W)www(?:\.[\w-]+)?|.*://[\w-]+|.*\w@[\w-]+""")
 private val PERIOD_IN_WORD = Regex("""\w\.\w*$""")
 

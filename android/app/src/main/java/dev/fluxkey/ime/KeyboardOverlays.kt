@@ -202,7 +202,7 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
     fun open() {
         isActive = true
         query.clear()
-        results = EmojiCatalog.DEFAULT_RECENTS
+        results = EmojiCatalog.DEFAULT_RECENTS.map(kb.emojiPanel::preferred)
     }
 
     fun close() {

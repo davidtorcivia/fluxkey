@@ -177,13 +177,14 @@ object EmojiCatalog {
         val starts = query.split(' ').map { " $it" }
         val whole = starts.map { "$it " }
         val asName = " !$query "
+        val asFlag = "flag $query"
         val scored = ArrayList<Pair<Entry, Int>>()
         var ownerMatched = false
         for (e in entries) {
             // A woman and a man only if the person did not match: they are all behind the same emoji.
             if (e.owner != null && ownerMatched) continue
             val quality = when {
-                asName in e.words || e.title == query -> 0
+                asName in e.words || e.title == query || e.title == asFlag -> 0
                 whole.all { it in e.words } -> 1
                 starts.all { it in e.words } -> 2
                 else -> -1

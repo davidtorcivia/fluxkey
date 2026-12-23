@@ -351,4 +351,64 @@ class EmojiPanelTest {
         assertEquals(1, rig.listener.edits.size)
         assertNotEquals("emoji 👋", rig.listener.edits.last())
     }
+
+    // VERIFY
+    @Test fun v1Swipe() {
+        for (cat in listOf("People", "Food", "Recent")) for (dir in listOf(-1, 1)) for (ms in listOf(100L, 250L, 320L, 450L)) for (rest in listOf(false, true)) {
+            val rig = panel()
+            rig.open(cat)
+            val (x, y) = if (cat == "Recent") rig.find("👍") else rig.x(if (dir < 0) 0.8f else 0.2f) to 100f * rig.dp
+            rig.down(x, y)
+            val total = 100f * rig.dp * dir
+            if (rest) { for (i in 1..6) { rig.idle(10); rig.move(0, x + total * i / 6) }; rig.idle(ms) }
+            else for (i in 1..10) { rig.idle(ms / 10); rig.move(0, x + total * i / 10) }
+            rig.up()
+            println("V1 $cat dir=$dir ms=$ms fastThenRest=$rest edits=${rig.listener.edits} popup=${rig.view.emojiPanel.variants.isOpen}")
+        }
+    }
+
+    @Test fun v2Flags() {
+        load()
+        for (f in EmojiCatalog.CATEGORIES.last().emojis) {
+            val n = EmojiCatalog.spokenName(f)
+            if (!n.startsWith("flag: ")) continue
+            val r = EmojiCatalog.search(n.removePrefix("flag: "))
+            if (r.firstOrNull() != f) println("V2 '$n' first=${r.take(4).map { it + " " + EmojiCatalog.spokenName(it) }} own=${r.indexOf(f)}")
+        }
+        println("V2 england Enter-first ${EmojiCatalog.search("england").take(3).map(EmojiCatalog::spokenName)}")
+        val rig = KeyboardRig(); rig.view.setMode(KeyboardMode.EMOJI); rig.view.enterEmojiSearch()
+        for (c in "netherlands") rig.view.emojiSearch.append(c)
+        rig.draw()
+        val enter = rig.view.keyLayout.keys.first { it.action == dev.fluxkey.ime.KeyAction.ENTER }.rect
+        rig.tap(enter.centerX(), enter.centerY())
+        println("V2 enter edits=${rig.listener.edits.map { it + EmojiCatalog.spokenName(it.removePrefix("emoji ")) }}")
+    }
+
+    @Test fun v4Open() {
+        val rig = panel()
+        rig.view.emojiPanel.pickVariant("👍🏿")
+        rig.view.enterEmojiSearch()
+        val s = rig.view.emojiSearch
+        rig.draw()
+        println("V4 open=${s.results.take(5)}")
+        val r = s.itemRects[3]
+        s.append('x'); s.deleteLast()
+        println("V4 after=${s.results.take(5)}")
+        rig.view.setMode(KeyboardMode.EMOJI); rig.view.enterEmojiSearch(); rig.draw()
+        rig.tap(r.centerX(), r.centerY())
+        println("V4 tap itemCount=${s.itemCount} edits=${rig.listener.edits}")
+    }
+
+    @Test fun v1bShrug() {
+        val rig = panel()
+        rig.open("People")
+        val (x, y) = rig.find("🤷")
+        rig.down(x, y)
+        val dx = (if (x > rig.view.width / 2) -100f else 100f) * rig.dp
+        for (i in 1..6) { rig.idle(10); rig.move(0, x + dx * i / 6) }
+        rig.idle(300)
+        rig.move(0, x + dx * 1.05f)
+        rig.up()
+        println("V1b y=${y / rig.dp} dx=$dx edits=${rig.listener.edits.map { it + "=" + EmojiCatalog.spokenName(it.removePrefix("emoji ")) }} choices=${rig.prefs.getEmojiChoices().size}")
+    }
 }

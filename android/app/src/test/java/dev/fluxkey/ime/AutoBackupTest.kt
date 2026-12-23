@@ -369,4 +369,50 @@ class AutoBackupTest {
         assertTrue(a.shownText(), "Backup imported" in a.shownText())
         assertEquals("Butter", a.palette.theme.name)
     }
+
+    // VERIFY
+    private fun note(a: SettingsActivity) = a.shownText().lines().filter { "damaged" in it || "imported" in it.lowercase() }
+    @Test fun `v3 note`() {
+        learn("precious"); turnOn()
+        val good = file.readBytes()
+        for (name in listOf("brain.flb", "brain.flb.bak")) File(app.filesDir, name).writeText("FLB7 damaged")
+        forgetStore()
+        type("new")
+        val a = settings()
+        println("V3 before ${status.problem} ${note(a)}")
+        file.writeBytes(good)
+        a.picked(102, uri)
+        println("V3 after ${status.problem} ${note(a)} words=${wordsHere()} files=${app.filesDir.list()!!.toList()}")
+        a.finish()
+        println("V3 new activity ${note(settings())}")
+    }
+
+    @Test fun `v3b never loaded`() {
+        learn("precious"); turnOn()
+        val good = file.readBytes()
+        File(app.filesDir, "brain.flb").writeText("FLB7 damaged")
+        forgetStore()
+        assertEquals(BrainImport.IMPORTED, restore(good))
+        println("V3b ${note(settings())} files=${app.filesDir.list()!!.toList()}")
+    }
+
+    @Test fun `v5 import`() {
+        EmojiCatalog.load(app.assets)
+        prefs.setEmojiChoice("👍", "👍🏿")
+        prefs.themeId = 2
+        val good = Backup.build(app)!!
+        prefs.setEmojiChoice("👍", "👍")
+        val c = Robolectric.buildService(FluxKeyImeService::class.java).create()
+        val v = c.get().onCreateInputView()
+        c.get().onStartInputView(android.view.inputmethod.EditorInfo(), false)
+        c.get().onFinishInputView(true)
+        assertEquals(BrainImport.IMPORTED, restore(good))
+        c.get().onStartInput(android.view.inputmethod.EditorInfo(), false)
+        c.get().onStartInputView(android.view.inputmethod.EditorInfo(), false)
+        val kv = FluxKeyImeService::class.java.getDeclaredField("keyboardView").apply { isAccessible = true }.get(c.get()) as KeyboardCanvasView
+        kv.setMode(KeyboardMode.EMOJI)
+        kv.emojiPanel.selectCategory(2)
+        println("V5 pref=${prefs.getEmojiChoices()} theme=${prefs.themeId} preferred=${kv.emojiPanel.preferred("👍")}")
+        c.destroy()
+    }
 }

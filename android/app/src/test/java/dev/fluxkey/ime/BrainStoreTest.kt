@@ -299,7 +299,7 @@ class BrainStoreTest {
         assertEquals(BrainImport.IMPORTED, store.importFrom(brain("new").inputStream()))
         assertEquals("<new>", words(current))
         assertEquals("<older>", words(previous))
-        assertEquals("bad", words(corrupt))
+        assertEquals("bad", words(File(dir, "brain.flb.replaced")))
     }
 
     @Test fun `queued save of the keyboard cannot undo an edit`() {

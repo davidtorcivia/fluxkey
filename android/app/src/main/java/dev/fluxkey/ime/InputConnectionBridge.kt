@@ -760,7 +760,7 @@ class InputConnectionBridge {
             val isClausePunct = punct in setOf(".", ",", "!", "?", ";", ":", "...")
             val isCloserOrPercent = punct in setOf(")", "]", "}", "%")
             val currentLineBefore = if (punct == "\"") before.substringAfterLast('\n') else before
-            val isClosingQuote = punct == "\"" && (currentLineBefore.count { it == '"' } % 2 == 1)
+            val isClosingQuote = punct == "\"" && isQuoteOpen(currentLineBefore)
 
             if (!isRawField && endsWithAttachableSpace && (isClausePunct || isCloserOrPercent || isClosingQuote)) {
                 ic.deleteSurroundingText(1, 0)
@@ -785,6 +785,13 @@ class InputConnectionBridge {
         } finally {
             ic.endBatchEdit()
         }
+    }
+
+    /** A `"` right after a digit stands for inches, unless there is a quote to close. */
+    private fun isQuoteOpen(line: String): Boolean {
+        var isOpen = false
+        line.forEachIndexed { i, c -> if (c == '"' && (isOpen || i == 0 || !line[i - 1].isDigit())) isOpen = !isOpen }
+        return isOpen
     }
 
     /** Enough text before the cursor to know the place again. */
