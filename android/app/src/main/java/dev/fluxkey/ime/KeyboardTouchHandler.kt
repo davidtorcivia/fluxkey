@@ -460,6 +460,10 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
                 finishLongPress()
                 kb.toggleOneHanded()
             }
+            KeyAction.MODE_EMOJI -> if (kb.canDictate) {
+                finishLongPress()
+                kb.listener.onVoiceKey()
+            }
             KeyAction.LETTER, KeyAction.SYMBOL -> if (k.hint.isNotEmpty()) {
                 finishLongPress()
                 kb.listener.onSymbolTap(k.hint)

@@ -134,6 +134,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeRevertAndLearn(handle: Long): String
         @JvmStatic private external fun nativeLearnWord(handle: Long, word: String)
         @JvmStatic private external fun nativeForgetWord(handle: Long, word: String): Boolean
+        @JvmStatic private external fun nativeIsUsuallyLowerCase(handle: Long, word: String): Boolean
         @JvmStatic private external fun nativeRemoveAntiCorrection(handle: Long, raw: String, rejected: String): Boolean
         @JvmStatic private external fun nativeSetSnippet(handle: Long, trigger: String, expansion: String)
         @JvmStatic private external fun nativeClearSnippets(handle: Long)
@@ -340,6 +341,9 @@ class NativeEngine : BrainCodec, AutoCloseable {
 
     fun learnWord(word: String) = withHandle(Unit) { nativeLearnWord(it, word) }
     fun forgetWord(word: String): Boolean = withHandle(false) { nativeForgetWord(it, word) }
+
+    /** Whether [word] has a capital only because it begins a sentence. False if it is unknown: it can be a name. */
+    fun isUsuallyLowerCase(word: String): Boolean = withHandle(false) { nativeIsUsuallyLowerCase(it, word) }
     fun removeAntiCorrection(raw: String, rejected: String): Boolean =
         withHandle(false) { nativeRemoveAntiCorrection(it, raw, rejected) }
     fun setSnippet(trigger: String, expansion: String) = withHandle(Unit) { nativeSetSnippet(it, trigger, expansion) }

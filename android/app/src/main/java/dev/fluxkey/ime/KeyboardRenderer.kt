@@ -275,6 +275,10 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
     }
 
     private fun drawHint(c: Canvas, k: KeySpec, outlined: Boolean = false) {
+        if (k.action == KeyAction.MODE_EMOJI && kb.canDictate) {
+            val d = kb.density
+            kb.icons.drawMicrophone(c, k.rect.right - 7.5f * d, k.rect.top + 8f * d, 4.2f * d, kb.paints.theme.hintTextColor)
+        }
         if (k.hint.isEmpty()) return
         val density = kb.density
         val paint = kb.paints.hint

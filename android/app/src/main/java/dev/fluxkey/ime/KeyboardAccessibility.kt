@@ -132,6 +132,10 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
     private fun childIds(): List<Int> = buildList {
         val layout = kb.keyLayout
         when {
+            kb.voicePanel.isOpen -> {
+                add(VOICE_CANCEL)
+                add(VOICE_DONE)
+            }
             kb.emojiSearch.isActive -> {
                 kb.emojiSearch.place()
                 add(SEARCH_QUERY)
@@ -143,7 +147,9 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
                 if (kb.hud.emoji != null) add(HUD_EMOJI)
             }
         }
-        if (kb.mode == KeyboardMode.EMOJI) {
+        if (kb.voicePanel.isOpen) {
+            // There are no keys.
+        } else if (kb.mode == KeyboardMode.EMOJI) {
             add(TAB_SEARCH)
             for (i in layout.emojiTabRects.indices) add(TAB + i)
             add(GRID)
@@ -212,7 +218,12 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
     private fun boundsOf(id: Int, out: RectF): Boolean {
         val layout = kb.keyLayout
         val inEmoji = kb.mode == KeyboardMode.EMOJI
+        if (kb.voicePanel.isOpen != (id == VOICE_CANCEL || id == VOICE_DONE) && id != GUTTER_EXPAND && id != GUTTER_FLIP) return false
         val rect: RectF? = when (id) {
+            VOICE_CANCEL, VOICE_DONE -> {
+                kb.voicePanel.place()
+                if (id == VOICE_DONE) kb.voicePanel.doneRect else kb.voicePanel.cancelRect
+            }
             in 0 until KEY_ID_LIMIT -> keyById(id)?.rect
             GUTTER_EXPAND -> layout.oneHandExpandRect.takeIf { layout.isDocked }
             GUTTER_FLIP -> layout.oneHandFlipRect.takeIf { layout.isDocked }
@@ -253,6 +264,9 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
                 layout.oneHandFlipRect.contains(x, y) -> GUTTER_FLIP
                 else -> NONE
             }
+        }
+        if (kb.voicePanel.isOpen) {
+            return listOf(VOICE_CANCEL, VOICE_DONE).firstOrNull { boundsOf(it, tmpRectF) && tmpRectF.contains(x, y) } ?: NONE
         }
         if (kb.mode == KeyboardMode.EMOJI) {
             if (layout.emojiSearchTabRect.contains(x, y)) return TAB_SEARCH
@@ -366,6 +380,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         in 0 until KEY_ID_LIMIT -> keyById(id)?.let(::describeKey).orEmpty()
         GUTTER_EXPAND -> "Full width keyboard"
         GUTTER_FLIP -> if (kb.prefs.oneHandedMode == 2) "Move keyboard left" else "Move keyboard right"
+        VOICE_CANCEL -> "Cancel"
+        VOICE_DONE -> "Done"
         HUD -> kb.hud.spokenText
         HUD_EMOJI -> "Insert ${kb.hud.emoji?.let(EmojiCatalog::spokenName)}"
         SEARCH_QUERY -> if (kb.emojiSearch.isQueryEmpty) "Search emoji" else "Searching ${kb.emojiSearch.queryText}"
@@ -436,6 +452,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         kb.emojiSearch.isActive -> null
         k.action == KeyAction.SHIFT -> "Caps lock"
         k.action == KeyAction.ENTER -> "One-handed keyboard".takeIf { kb.canToggleOneHanded }
+        k.action == KeyAction.MODE_EMOJI -> "Dictate".takeIf { kb.canDictate }
         k.hint.isEmpty() -> null
         shouldObscureKeys() -> "Insert alternate character"
         else -> "Insert ${KeySpeech.symbol(k.hint)}"
@@ -467,6 +484,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
             }
             id == GUTTER_EXPAND -> kb.setOneHandedMode(0)
             id == GUTTER_FLIP -> kb.flipOneHandedSide()
+            id == VOICE_CANCEL -> kb.listener.onVoiceCancel()
+            id == VOICE_DONE -> kb.listener.onVoiceDone()
             id == HUD -> kb.listener.onHudPillTap()
             id == HUD_EMOJI -> kb.hud.tapEmoji()
             id == SEARCH_CLOSE -> kb.exitEmojiSearch()
@@ -486,6 +505,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         when (key.action) {
             KeyAction.SHIFT -> kb.toggleCapsLock()
             KeyAction.ENTER -> kb.toggleOneHanded()
+            KeyAction.MODE_EMOJI -> kb.listener.onVoiceKey()
             else -> kb.listener.onSymbolTap(key.hint)
         }
         return true
@@ -586,6 +606,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         const val KEY_ID_LIMIT = (EMOJI_BOTTOM_ROW + 1) * COLS_PER_ROW
         const val GUTTER_EXPAND = 200
         const val GUTTER_FLIP = 201
+        const val VOICE_CANCEL = 202
+        const val VOICE_DONE = 203
         const val HUD = 210
         const val HUD_EMOJI = 211
         const val SEARCH_QUERY = 220

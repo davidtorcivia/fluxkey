@@ -4,6 +4,9 @@
     <!-- Only for the download of the language model, when the user asks for it in the settings. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- For dictation. Asked for when the user first starts it. The sound stays in memory. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
     <application
         android:name=".FluxKeyApp"
@@ -43,6 +46,16 @@
             android:exported="false"
             android:label="Calibrate touch"
             android:screenOrientation="portrait" />
+
+        <!-- In a task of its own, so that closing it leads back to the app with the field. -->
+        <activity
+            android:name=".MicPermissionActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:windowSoftInputMode="stateUnchanged" />
 
     </application>
 </manifest>

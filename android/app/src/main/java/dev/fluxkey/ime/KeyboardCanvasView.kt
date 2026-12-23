@@ -19,7 +19,7 @@ import kotlin.math.min
  *
  * The view owns the mode, shift state and measurements and wires the parts together:
  * [KeyboardLayout] places keys, [KeyboardRenderer] draws them, [KeyboardTouchHandler] interprets
- * touches, [EmojiPanel] replaces both in emoji mode.
+ * touches, [EmojiPanel] replaces both in emoji mode, and [VoicePanel] all of them while the user dictates.
  */
 class KeyboardCanvasView(
     context: Context,
@@ -40,6 +40,7 @@ class KeyboardCanvasView(
     internal val renderer = KeyboardRenderer(this)
     private val touch = KeyboardTouchHandler(this)
     internal val emojiPanel = EmojiPanel(this)
+    internal val voicePanel = VoicePanel(this)
     internal val accessibility = KeyboardAccessibility(this)
 
     var mode: KeyboardMode = KeyboardMode.QWERTY
@@ -65,6 +66,16 @@ class KeyboardCanvasView(
 
     internal var isPasswordField: Boolean = false
         private set
+
+    /** Holding the emoji key dictates, and it says so. */
+    var canDictate: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            renderer.invalidateCache()
+            invalidate()
+            accessibility.onContentChanged()
+        }
 
     /** Height reserved above the keys for the HUD or the emoji search strip. */
     internal var topBarPx = 0f
@@ -283,13 +294,38 @@ class KeyboardCanvasView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (mode == KeyboardMode.EMOJI) emojiPanel.draw(canvas) else renderer.draw(canvas)
+        when {
+            voicePanel.isOpen -> voicePanel.draw(canvas)
+            mode == KeyboardMode.EMOJI -> emojiPanel.draw(canvas)
+            else -> renderer.draw(canvas)
+        }
     }
 
     internal fun drawGutterButtons(canvas: Canvas) = renderer.drawGutterButtons(canvas)
 
-    override fun onTouchEvent(event: MotionEvent): Boolean =
-        if (mode == KeyboardMode.EMOJI) emojiPanel.onTouch(event) else touch.onTouch(event)
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (voicePanel.isOpen) {
+            voicePanel.onTouch(event)
+            return true
+        }
+        return if (mode == KeyboardMode.EMOJI) emojiPanel.onTouch(event) else touch.onTouch(event)
+    }
+
+    /** Shows [voicePanel] and keeps the screen on, which nobody touches while they speak. */
+    fun openVoice() {
+        touch.cancelTouch()
+        renderer.cancelAnimations()
+        voicePanel.open()
+        keepScreenOn = true
+        accessibility.onContentChanged()
+    }
+
+    /** The keys come back as they were. */
+    fun closeVoice() {
+        voicePanel.close()
+        keepScreenOn = false
+        accessibility.onContentChanged()
+    }
 
     override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = accessibility
 

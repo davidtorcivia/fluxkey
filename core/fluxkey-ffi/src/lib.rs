@@ -861,6 +861,18 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeForgetWord
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeIsUsuallyLowerCase(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    word: jstring,
+) -> jboolean {
+    let w = from_jstring(env, word);
+    let lower = with_engine(handle, false, |eng| eng.is_usually_lower_case(&w));
+    if lower { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeRemoveAntiCorrection(
     env: *mut JNIEnv,
     _cls: jclass,
