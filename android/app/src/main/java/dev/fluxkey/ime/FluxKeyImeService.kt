@@ -558,7 +558,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onFinishInput() {
+        val wasDictating = dictation != null
         endDictationNow()
+        // Whoever types next is in another field, and does not look for a button of the page.
+        if (wasDictating) keyboardView?.voicePanel?.leaveNow()
         withInternalEdit { currentInputConnection?.finishComposingText() }
         activeRawWord.clear()
         midWordRawEdit = false

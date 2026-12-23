@@ -841,6 +841,21 @@ open class DictationTest {
         assertTrue(ed.toString(), ed.toString().startsWith("onethy|"))
     }
 
+    @Test fun `who has tapped into another field can type there at once`() {
+        open("")
+        say("hello there")
+        frames(1000)
+        val old = ed
+        ed = FakeEditor(app, "", queued)
+        start(field(TEXT or CAP_SENTENCES).apply { fieldId = 2 }, restarting = false)
+        ime.onStartInputView(ime.currentInputEditorInfo, false)
+        assertFalse(isListening)
+        frames(200)
+        for (c in "hi") kv.keyLayout.keys.first { it.label.equals("$c", true) }.rect.let { tap(it.centerX(), it.centerY()) }
+        assertEquals("Hi|", ed.toString())
+        assertEquals("Hello there|", old.toString())
+    }
+
     @Test fun `an engine that throws leaves what there is and a keyboard that works`() {
         open("")
         say("hello")
