@@ -474,6 +474,16 @@ class FluxPrefs(context: Context, private val forKeyboard: Boolean = false) {
         sp.edit().putString("recent_emojis", list.joinToString("\t")).apply()
     }
 
+    /** The skin tone or person picked last, by the emoji that stands for it in the grid. */
+    fun getEmojiChoices(): Map<String, String> =
+        (sp.getString("emoji_choices", "") ?: "").split('\t').filter { ' ' in it }
+            .associate { it.substringBefore(' ') to it.substringAfter(' ') }
+
+    fun setEmojiChoice(emoji: String, form: String) {
+        val all = getEmojiChoices() - emoji + (if (form == emoji) emptyMap() else mapOf(emoji to form))
+        sp.edit().putString("emoji_choices", all.entries.joinToString("\t") { "${it.key} ${it.value}" }).apply()
+    }
+
     fun getSnippets(): Map<String, String> {
         val json = sp.getString("snippets_json", null) ?: return legacySnippets()
         val out = LinkedHashMap<String, String>()

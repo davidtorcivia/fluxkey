@@ -12,8 +12,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
+@Config(shadows = [EmojiFont::class])
 class KeyboardTouchTest {
 
     // ---- Existing behaviour that must keep working ----
@@ -321,13 +324,18 @@ class KeyboardTouchTest {
 
     @Test
     fun swipeRightAfterAnEmojiTabSwitchScrollsTheNewTab() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
         val rig = KeyboardRig()
         rig.view.setMode(KeyboardMode.EMOJI)
         rig.draw()
-        rig.tap(rig.x(2.5f / 9f), 40f * rig.dp)
+        val smileysTab = rig.view.keyLayout.emojiTabRects[1]
+        rig.tap(smileysTab.centerX(), smileysTab.centerY())
         // No frame is drawn in between: the scroll limit must be the new tab's, not the last drawn one's.
         rig.down(rig.x(0.5f), 180f * rig.dp)
         rig.swipe(0, 0f, -84f * rig.dp)
+        // The finger rests before it lifts, so the grid does not run on.
+        rig.idle(200)
+        rig.move(0, rig.x(0.5f))
         rig.up()
         val (x, y) = rig.emojiCell(0, 0)
         rig.tap(x, y)

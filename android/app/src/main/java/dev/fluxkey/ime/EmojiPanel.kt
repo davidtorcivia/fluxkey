@@ -3,8 +3,12 @@ package dev.fluxkey.ime
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.view.MotionEvent
+import android.view.VelocityTracker
+import android.view.ViewConfiguration
+import android.widget.OverScroller
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /** The emoji picker: category tabs, a scrolling grid and a bottom row of keys. */
 internal class EmojiPanel(private val kb: KeyboardCanvasView) {
@@ -12,6 +16,12 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         private set
     private var scrollY = 0f
     private var recents: List<String> = kb.prefs.getRecentEmojis()
+
+    /** The open category with the skin tones and persons this user picked; not used for the recent ones. */
+    private var shown: List<String> = emptyList()
+    private var choices: Map<String, String> = kb.prefs.getEmojiChoices()
+    private var loading = false
+    val variants = EmojiVariants(kb)
     private var pressedKey: KeySpec? = null
     private val tmpRect = RectF()
 
@@ -22,11 +32,17 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     private var lastY = 0f
     private var dragging = false
     private var holdDeleting = false
+    private val scroller = OverScroller(kb.context)
+    private var velocity: VelocityTracker? = null
 
     val gridTop: Float get() = kb.topBarPx + KeyboardLayout.EMOJI_TAB_DP * kb.density
     val gridBottom: Float
         get() = kb.height - kb.bottomChinPx() - KeyboardLayout.EMOJI_BOTTOM_DP * kb.density - 4f * kb.density
     private val cellHeight: Float get() = 42f * kb.density
+
+    private val holdEmoji = Runnable {
+        if (!dragging && pointerId != -1) openVariants(cellIndexAt(downX, downY))
+    }
 
     private val holdDeleteStart = Runnable {
         if (pressedKey?.action == KeyAction.BACKSPACE && !dragging) {
@@ -50,10 +66,50 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     fun onShown() {
         reloadRecents()
         scrollY = 0f
+        loadCatalog()
     }
 
+    /** The grid stays empty for the moment this takes; the recent emoji, which open first, do not need it. */
+    private fun loadCatalog() {
+        if (EmojiCatalog.isLoaded) {
+            refreshShown()
+            return
+        }
+        if (loading) return
+        loading = true
+        val assets = kb.context.applicationContext.assets
+        Thread({
+            runCatching { EmojiCatalog.load(assets) }
+            kb.mainHandler.post(::onCatalogLoaded)
+        }, "emoji").start()
+    }
+
+    private fun onCatalogLoaded() {
+        loading = false
+        refreshShown()
+        if (kb.emojiSearch.isActive) kb.emojiSearch.refresh()
+        kb.invalidate()
+        kb.accessibility.onContentChanged()
+    }
+
+    private fun refreshShown() {
+        shown = EmojiCatalog.CATEGORIES[categoryIndex].emojis.map(::preferred)
+    }
+
+    /** The skin tone or person picked last for [emoji]. */
+    fun preferred(emoji: String): String = choices[emoji] ?: emoji
+
     fun cancelTouch() {
+        endPointer()
+        variants.close()
+        scroller.forceFinished(true)
+        velocity?.recycle()
+        velocity = null
+    }
+
+    private fun endPointer() {
         stopHoldDelete()
+        kb.mainHandler.removeCallbacks(holdEmoji)
         pointerId = -1
         pressedKey = null
         dragging = false
@@ -65,8 +121,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         kb.mainHandler.removeCallbacks(holdDeleteRepeat)
     }
 
-    fun currentList(): List<String> =
-        if (categoryIndex == 0) recents else EmojiCatalog.CATEGORIES[categoryIndex].emojis
+    fun currentList(): List<String> = if (categoryIndex == 0) recents else shown
 
     private fun maxScrollY(): Float {
         val rows = (currentList().size + COLUMNS - 1) / COLUMNS
@@ -100,13 +155,18 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         val emojis = currentList()
         val cellW = layout.dockWidth / COLUMNS
         val cellH = cellHeight
+        if (scroller.computeScrollOffset()) {
+            scrollY = scroller.currY.toFloat()
+            kb.postInvalidateOnAnimation()
+        }
         scrollY = scrollY.coerceIn(0f, maxScrollY())
         canvas.save()
         canvas.clipRect(layout.dockLeft, top, layout.dockRight, bottom)
         emojiPaint.textSize = 23f * density
-        for (i in emojis.indices) {
+        val firstRow = (scrollY / cellH).toInt()
+        val lastRow = ((scrollY + bottom - top) / cellH).toInt()
+        for (i in firstRow * COLUMNS until min(emojis.size, (lastRow + 1) * COLUMNS)) {
             val cy = top + (i / COLUMNS) * cellH + cellH * 0.5f - scrollY
-            if (cy < top - cellH || cy > bottom + cellH) continue
             val cx = layout.dockLeft + (i % COLUMNS) * cellW + cellW * 0.5f
             canvas.drawText(emojis[i], cx, emojiPaint.centeredBaseline(cy), emojiPaint)
         }
@@ -127,9 +187,16 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
             text.color = theme.keyTextColor
             canvas.drawText(k.label, k.rect.centerX(), text.centeredBaseline(k.rect.centerY()), text)
         }
+        if (variants.isOpen) variants.draw(canvas)
     }
 
     fun onTouch(event: MotionEvent): Boolean {
+        if (variants.isOpen) {
+            variants.onTouch(event)
+            return true
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) velocity?.clear()
+        (velocity ?: VelocityTracker.obtain().also { velocity = it }).addMovement(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 pointerId = -1
@@ -148,7 +215,10 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
                 val idx = event.findPointerIndex(pointerId)
                 if (idx >= 0 && downY in gridTop..gridBottom) {
                     val y = event.getY(idx)
-                    if (abs(y - downY) > 10f * kb.density) dragging = true
+                    if (!dragging && abs(y - downY) > DRAG_DP * kb.density) {
+                        dragging = true
+                        kb.mainHandler.removeCallbacks(holdEmoji)
+                    }
                     if (dragging) {
                         scrollY = (scrollY + lastY - y).coerceIn(0f, maxScrollY())
                         kb.invalidate()
@@ -158,7 +228,10 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
-                if (event.getPointerId(idx) == pointerId) finishPointer(event, idx)
+                if (event.getPointerId(idx) == pointerId) {
+                    if (dragging) fling()
+                    finishPointer(event, idx)
+                }
             }
             MotionEvent.ACTION_CANCEL -> {
                 cancelTouch()
@@ -169,7 +242,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     }
 
     private fun beginPointer(event: MotionEvent, idx: Int) {
-        cancelTouch()
+        endPointer()
         pointerId = event.getPointerId(idx)
         downX = event.getX(idx)
         downY = event.getY(idx)
@@ -177,13 +250,49 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         pressedKey = kb.keyLayout.emojiBottomKeys.firstOrNull { it.rect.contains(downX, downY) }
         if (pressedKey != null) kb.listener.onKeyTouchDown()
         if (pressedKey?.action == KeyAction.BACKSPACE) kb.mainHandler.postDelayed(holdDeleteStart, 310L)
+        if (!scroller.isFinished) {
+            // This finger stops the grid, so it picks nothing.
+            scroller.forceFinished(true)
+            dragging = downY in gridTop..gridBottom
+        } else if (cellIndexAt(downX, downY) in currentList().indices) {
+            kb.mainHandler.postDelayed(holdEmoji, HOLD_EMOJI_MS)
+        }
         kb.invalidate()
+    }
+
+    /** Lets the grid run on after a fast drag. */
+    private fun fling() {
+        val tracker = velocity ?: return
+        val config = ViewConfiguration.get(kb.context)
+        tracker.computeCurrentVelocity(1000, config.scaledMaximumFlingVelocity.toFloat())
+        val vy = tracker.getYVelocity(pointerId)
+        if (abs(vy) < config.scaledMinimumFlingVelocity) return
+        scroller.fling(0, scrollY.toInt(), 0, -vy.toInt(), 0, 0, 0, maxScrollY().toInt())
+        kb.postInvalidateOnAnimation()
+    }
+
+    private fun openVariants(index: Int) {
+        val emoji = currentList().getOrNull(index) ?: return
+        val rows = EmojiCatalog.variants(emoji)
+        if (rows.isEmpty() || !cellBounds(index, tmpRect)) return
+        variants.open(rows, emoji, tmpRect, pointerId, downX, downY)
+        endPointer()
+    }
+
+    /** Inserts a form of an emoji and shows that one from now on. */
+    fun pickVariant(emoji: String) {
+        if (!kb.incognito) {
+            kb.prefs.setEmojiChoice(EmojiCatalog.gridEmoji(emoji), emoji)
+            choices = kb.prefs.getEmojiChoices()
+            refreshShown()
+        }
+        pick(emoji)
     }
 
     private fun finishPointer(event: MotionEvent, idx: Int) {
         val wasDragging = dragging
         val wasHoldDeleting = holdDeleting
-        cancelTouch()
+        endPointer()
         kb.invalidate()
         if (wasDragging || wasHoldDeleting) return
 
@@ -247,6 +356,8 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     fun selectCategory(index: Int) {
         categoryIndex = index
         if (index == 0) reloadRecents()
+        cancelTouch()
+        loadCatalog()
         scrollY = 0f
         kb.invalidate()
         kb.accessibility.onContentChanged()
@@ -264,5 +375,116 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     companion object {
         const val COLUMNS = 8
         const val HOLD_DELETE_INTERVAL_MS = 65L
+        const val HOLD_EMOJI_MS = 300L
+        const val DRAG_DP = 10f
+    }
+}
+
+/**
+ * Popup with the skin tones and persons of an emoji that is held. Slide to one and lift, or lift at once
+ * and tap one.
+ */
+internal class EmojiVariants(private val kb: KeyboardCanvasView) {
+    private var rows: List<List<String>> = emptyList()
+    private var row = 0
+    private var col = 0
+    private var slotW = 0f
+    private var slotH = 0f
+    private val rect = RectF()
+    private val slotRect = RectF()
+
+    private var pointerId = -1
+    private var downX = 0f
+    private var downY = 0f
+    private var sliding = false
+
+    val isOpen: Boolean get() = rows.isNotEmpty()
+
+    /** Opens above [cell] with [emoji] marked. The finger [pointer] is at (x, y). */
+    fun open(rows: List<List<String>>, emoji: String, cell: RectF, pointer: Int, x: Float, y: Float) {
+        val density = kb.density
+        val layout = kb.keyLayout
+        val margin = 4f * density
+        this.rows = rows
+        row = rows.indexOfFirst { emoji in it }.coerceAtLeast(0)
+        col = rows[row].indexOf(emoji).coerceAtLeast(0)
+        pointerId = pointer
+        downX = x
+        downY = y
+        sliding = false
+
+        val columns = rows.maxOf { it.size }
+        slotW = min(42f * density, (layout.dockWidth - 2f * margin) / columns)
+        slotH = min(42f * density, (kb.height - kb.bottomChinPx() - 2f * margin) / rows.size)
+        val w = slotW * columns
+        val h = slotH * rows.size
+        val left = (cell.centerX() - w * 0.5f).coerceIn(layout.dockLeft + margin, max(layout.dockLeft + margin, layout.dockRight - margin - w))
+        val top = max(margin, cell.top - margin - h)
+        rect.set(left, top, left + w, top + h)
+        kb.listener.onFanTick()
+        kb.invalidate()
+    }
+
+    fun close() {
+        rows = emptyList()
+    }
+
+    /** For every touch while the popup is open. A finger landing next to it only closes it. */
+    fun onTouch(event: MotionEvent) {
+        val idx = event.actionIndex
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                pointerId = event.getPointerId(0)
+                sliding = true
+                if (rect.contains(event.x, event.y)) moveTo(event.x, event.y) else close()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val i = event.findPointerIndex(pointerId)
+                if (i < 0) return
+                val x = event.getX(i)
+                val y = event.getY(i)
+                // A finger that only trembles where it held picks nothing.
+                val reach = EmojiPanel.DRAG_DP * kb.density
+                if ((abs(x - downX) > reach || abs(y - downY) > reach) && rect.contains(x, y)) sliding = true
+                if (sliding) moveTo(x, y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> if (sliding && event.getPointerId(idx) == pointerId) {
+                val picked = rows[row][col]
+                close()
+                kb.emojiPanel.pickVariant(picked)
+            }
+            MotionEvent.ACTION_CANCEL -> close()
+        }
+        kb.invalidate()
+    }
+
+    private fun moveTo(x: Float, y: Float) {
+        val newRow = ((y - rect.top) / slotH).toInt().coerceIn(0, rows.lastIndex)
+        val newCol = ((x - rect.left) / slotW).toInt().coerceIn(0, rows[newRow].lastIndex)
+        if (newRow == row && newCol == col) return
+        row = newRow
+        col = newCol
+        kb.listener.onFanTick()
+    }
+
+    fun draw(canvas: Canvas) {
+        val density = kb.density
+        val theme = kb.paints.theme
+        kb.paints.fill.color = theme.keyPressedBgColor
+        canvas.drawRoundRect(rect, 10f * density, 10f * density, kb.paints.fill)
+        kb.renderer.drawEdge(canvas, rect)
+
+        val left = rect.left + col * slotW
+        val top = rect.top + row * slotH
+        slotRect.set(left + 3f * density, top + 3f * density, left + slotW - 3f * density, top + slotH - 3f * density)
+        kb.paints.fill.color = theme.keyTextColor
+        canvas.drawRoundRect(slotRect, 7f * density, 7f * density, kb.paints.fill)
+
+        val paint = kb.paints.emoji
+        paint.textSize = min(23f * density, slotH * 0.6f)
+        for ((r, forms) in rows.withIndex()) {
+            val ty = paint.centeredBaseline(rect.top + (r + 0.5f) * slotH)
+            for ((c, form) in forms.withIndex()) canvas.drawText(form, rect.left + (c + 0.5f) * slotW, ty, paint)
+        }
     }
 }
