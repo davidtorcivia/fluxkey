@@ -22,6 +22,7 @@ data class ClipboardChip(
  */
 class SmartClipboardMonitor(
     context: Context,
+    private val onCopied: () -> Unit = {},
     private val isEnabled: () -> Boolean = { true },
 ) {
     private val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -35,7 +36,10 @@ class SmartClipboardMonitor(
     private val otpRegex = Regex("""(?<!\d)\d{4,8}(?!\d)""")
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (isEnabled()) refreshFromSystem(fromCallback = true)
+        if (isEnabled()) {
+            refreshFromSystem(fromCallback = true)
+            onCopied()
+        }
     }
 
     fun start() {

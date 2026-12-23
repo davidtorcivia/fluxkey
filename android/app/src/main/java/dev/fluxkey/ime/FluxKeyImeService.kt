@@ -43,6 +43,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private lateinit var brain: BrainStore.Session
     private lateinit var model: LanguageModel
     private var nextWordWanted: Boolean? = null
+    private var isKeyboardOpen = false
 
     private var internalEditDepth = 0
     private var lastInternalEditMs = 0L
@@ -121,7 +122,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onCreate()
         prefs = FluxPrefs(this)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
-        clipboardMonitor = SmartClipboardMonitor(this) { prefs.clipboardGhost }.apply { start() }
+        clipboardMonitor = SmartClipboardMonitor(this, onCopied = { mainHandler.post(::onCopied) }) { prefs.clipboardGhost }.apply { start() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) autofill = InlineAutofill(this, prefs, ::onAutofillPicked)
         model = LanguageModel(applicationContext, prefs, engine)
         brainStore = BrainStore.get(this)
@@ -330,18 +331,24 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             if (prefs.debugXray) updateXrayGaussians(engine.debugGaussians())
         }
 
-        // Surface zero-clutter Smart Clipboard Ghost Chip if user copied an OTP or text in last 60s!
-        if (prefs.clipboardGhost && !icBridge.isIncognitoField) {
-            clipboardMonitor.getFreshChip()?.let { chip ->
-                currentHudAction = HudAction.PasteClipboard(chip.pasteText)
-                keyboardView?.showGhostHud(
-                    chip.displayLabel,
-                    if (chip.isOtp) "OTP" else "tap to paste",
-                    null,
-                    5000L,
-                )
-            }
-        }
+        isKeyboardOpen = true
+        offerPaste()
+    }
+
+    /** A chip for an OTP or text that was copied in the last 60 seconds. */
+    private fun offerPaste() {
+        if (!prefs.clipboardGhost || icBridge.isIncognitoField) return
+        val chip = clipboardMonitor.getFreshChip() ?: return
+        currentHudAction = HudAction.PasteClipboard(chip.pasteText)
+        keyboardView?.showGhostHud(chip.displayLabel, if (chip.isOtp) "OTP" else "tap to paste", null, 5000L)
+    }
+
+    /** Something was copied, maybe from the message above the field. */
+    private fun onCopied() {
+        val hud = keyboardView?.hud ?: return
+        if (!isKeyboardOpen || activeRawWord.isNotEmpty()) return
+        // A correction that can still be undone comes first.
+        if (!hud.isVisible || currentHudAction is HudAction.PasteClipboard) offerPaste()
     }
 
     override fun onUpdateSelection(
@@ -459,6 +466,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        isKeyboardOpen = false
         if (activeRawWord.isNotEmpty()) {
             withInternalEdit { currentInputConnection?.finishComposingText() }
             activeRawWord.clear()

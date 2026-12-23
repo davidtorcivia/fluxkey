@@ -1,6 +1,8 @@
 package dev.fluxkey.ime
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.inputmethodservice.InputMethodService
@@ -1574,6 +1576,38 @@ open class FluxKeyImeServiceTest {
         assertTrue(hud(), hud().startsWith("Paste 482913"))
         ime.onHudPillTap()
         assertEquals("me@example.com 482913|", ed.toString())
+    }
+
+    private fun copy(text: String) {
+        (app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("", text))
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test fun `what is copied while the keyboard is open can be pasted`() {
+        // Clip timestamps come from Robolectric's clock, which starts near 0.
+        later(System.currentTimeMillis() - SystemClock.uptimeMillis() - 5000)
+        open()
+        type("to ")
+        copy("123 Main Street")
+        assertTrue(hud(), hud().startsWith("Paste \"123 Main Street\""))
+        ime.onHudPillTap()
+        assertEquals("To 123 Main Street|", ed.toString())
+        // Not in the middle of a word, not over a correction, not in private fields and not once the keyboard is closed.
+        type(" hel")
+        copy("one")
+        assertFalse(hud(), "Paste" in hud())
+        type("lo teh ")
+        copy("two")
+        assertTrue(hud(), hud().startsWith("the"))
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        kv.clearGhostHud()
+        copy("three")
+        assertEquals(" | ", hud())
+        open()
+        kv.clearGhostHud()
+        ime.onFinishInputView(false)
+        copy("four")
+        assertEquals(" | ", hud())
     }
 
     @Test fun `a hint about the last word goes when the cursor moves away`() {
