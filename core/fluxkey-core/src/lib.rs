@@ -1557,7 +1557,7 @@ mod literal_tests {
     #[test]
     fn clean_unknown_words_survive() {
         let kept = [
-            "demotivated", "kubernetes", "thx", "ppl", "plz", "ofc", "rly", "srsly", "idk", "ttyl",
+            "demotivated", "terraforming", "thx", "ppl", "plz", "ofc", "rly", "srsly", "idk", "ttyl",
             "nxt", "tmrw", "colour", "organisation", "login",
         ];
         assert_typed(&kept.map(|w| (w, w)));
@@ -1585,6 +1585,88 @@ mod literal_tests {
         let mut e = shipped_engine();
         assert_eq!(typed(&mut e, &[], "frens", 0.0, 0.0), "frens");
         assert_eq!(typed(&mut e, &[], "frens", 0.45, 0.0), "friend");
+    }
+
+    #[test]
+    fn names_get_their_capitals() {
+        let names = [
+            "Monday", "Fridays", "October", "Christmas", "London", "China", "Japan", "Australian", "Dutch",
+            "Sarah", "John", "Mike", "Emma", "Haddad", "O'Brien", "McDonald", "Google", "YouTube", "Netflix",
+            "PayPal", "ChatGPT", "Fitbit", "iPhone", "iOS", "NASA", "FBI", "TV", "UK", "USA",
+        ];
+        let keys = names.map(|w| w.replace('\'', "").to_ascii_lowercase());
+        let cases: Vec<_> = keys.iter().map(String::as_str).zip(names).collect();
+        assert_typed(&cases);
+    }
+
+    /// Words that are a name as well, or only a name in some other list.
+    #[test]
+    fn everyday_words_get_no_capital() {
+        let kept = [
+            "will", "mark", "may", "march", "polish", "turkey", "nerf", "apple", "rose", "grace", "hope", "bill",
+            "sun", "sat", "mar", "slack", "rust", "swift", "academy", "buffalo", "annex", "congress",
+            "outlook", "treasury", "rn", "ur", "ty", "imo", "ok", "al", "pr", "covid",
+        ];
+        assert_typed(&kept.map(|w| (w, w)));
+    }
+
+    #[test]
+    fn rarer_words_are_known() {
+        let kept = [
+            "backflip", "fandom", "countertops", "skillset", "chatbot", "podcaster", "roleplaying",
+            "cybersecurity", "melatonin", "barista",
+        ];
+        assert_typed(&kept.map(|w| (w, w)));
+        let e = shipped_engine();
+        let known: Vec<_> = kept.iter().filter(|w| e.lexicon.lookup_alpha(w).is_none()).collect();
+        assert!(known.is_empty(), "not in the lexicon: {known:?}");
+    }
+
+    /// The subtitles contain these often enough to look like words.
+    #[test]
+    fn misspellings_from_the_word_lists_are_corrected() {
+        assert_typed(&[
+            ("adress", "address"),
+            ("embarassing", "embarrassing"),
+            ("wich", "which"),
+            ("untill", "until"),
+            ("alot", "a lot"),
+        ]);
+    }
+
+    #[test]
+    fn swipe_up_takes_a_capital_back_for_good() {
+        for (word, cased) in [("monday", "Monday"), ("mike", "Mike"), ("youtube", "YouTube"), ("tv", "TV")] {
+            let mut e = shipped_engine();
+            e.set_context_words(&["the".to_string()]);
+            type_cased(&mut e, word, LetterCase::Lower);
+            assert_eq!(e.commit_word(5_000).committed, cased);
+            assert_eq!(e.revert_and_learn_last().unwrap().1, word);
+            assert_eq!(use_cased(&mut e, word).committed, word);
+
+            let saved = e.save_brain_bytes();
+            let mut e = shipped_engine();
+            e.load_brain_bytes(&saved).unwrap();
+            assert_eq!(use_cased(&mut e, word).committed, word, "after a restart");
+        }
+    }
+
+    #[test]
+    fn typed_capitals_are_never_taken_away() {
+        let mut e = shipped_engine();
+        for word in ["MONDAY", "LONDON", "Will", "Mark", "Turkey", "NERF", "Nerf", "LoNdon", "McDonald"] {
+            type_cased(&mut e, word, LetterCase::Shift);
+            assert_eq!(e.commit_word(5_000).committed, word);
+            e.brain = Default::default();
+        }
+    }
+
+    #[test]
+    fn the_same_words_give_the_same_file() {
+        let words = ["its", "it's", "were", "we're", "well", "we'll", "ill", "I'll", "shell", "she'll", "wed", "we'd"];
+        let file = || crate::lexicon::Lexicon::build_from_entries(words.map(|w| (w, 100.0))).to_bytes();
+        let first = file();
+        assert!((0..8).all(|_| file() == first));
     }
 
     #[test]
@@ -1828,11 +1910,11 @@ mod literal_tests {
         let mut e = shipped_engine();
         assert_eq!(use_at_start(&mut e, "IPhone"), "iPhone");
         assert_eq!(use_at_start(&mut e, "McDonald"), "McDonald");
-        assert_eq!(use_at_start(&mut e, "EBay"), "EBay", "not known yet");
-        assert_eq!(use_cased(&mut e, "eBay").committed, "eBay");
-        assert_eq!(use_at_start(&mut e, "EBay"), "eBay");
-        assert_eq!(use_cased(&mut e, "ebay").committed, "eBay");
-        assert_eq!(use_cased(&mut e, "EBay").committed, "EBay", "on purpose");
+        assert_eq!(use_at_start(&mut e, "EInk"), "EInk", "not known yet");
+        assert_eq!(use_cased(&mut e, "eInk").committed, "eInk");
+        assert_eq!(use_at_start(&mut e, "EInk"), "eInk");
+        assert_eq!(use_cased(&mut e, "eink").committed, "eInk");
+        assert_eq!(use_cased(&mut e, "EInk").committed, "EInk", "on purpose");
     }
 
     #[test]
@@ -1932,11 +2014,11 @@ mod literal_tests {
         let mut e = shipped_engine();
         e.set_incognito(true);
         for _ in 0..3 {
-            assert_eq!(use_cased(&mut e, "McDonald").committed, "McDonald");
+            assert_eq!(use_cased(&mut e, "noteBook").committed, "noteBook");
         }
         e.set_incognito(false);
         assert!(e.brain.learned_words.is_empty() && e.brain.unknown_words.is_empty());
-        assert_eq!(use_cased(&mut e, "mcdonald").committed, "mcdonald");
+        assert_eq!(use_cased(&mut e, "notebook").committed, "notebook");
     }
 
     /// Types `keys` as the last word of a sentence.
@@ -2226,29 +2308,29 @@ mod literal_tests {
         }
     }
 
-    /// `zofia` always gets replaced by `sofia`, so only the user can tell that it is a word.
+    /// `natalka` always gets replaced by `Natalia`, so only the user can tell that it is a word.
     #[test]
     fn deleting_a_correction_and_typing_the_same_again_settles_it() {
         let mut e = shipped_engine();
         let context = ["i", "talked", "to"];
-        assert_eq!(use_word(&mut e, &context, "zofia"), "sofia");
-        let uses = |e: &FluxKeyEngine| e.brain.session_cache.get("sofia").map_or(0.0, |u| u.0).round();
+        assert_eq!(use_word(&mut e, &context, "natalka"), "Natalia");
+        let uses = |e: &FluxKeyEngine| e.brain.session_cache.get("natalia").map_or(0.0, |u| u.0).round();
         assert_eq!(uses(&e), 1.0);
-        assert_eq!(use_word(&mut e, &context, "zofia"), "sofia");
+        assert_eq!(use_word(&mut e, &context, "natalka"), "Natalia");
         assert_eq!(uses(&e), 1.0, "an unnoticed correction does not reinforce itself");
 
         e.set_context_text("i talked to ");
-        tap_word(&mut e, "zofia", 0.0, 0.0);
-        assert_eq!(e.commit_word(5_000).committed, "sofia");
+        tap_word(&mut e, "natalka", 0.0, 0.0);
+        assert_eq!(e.commit_word(5_000).committed, "Natalia");
         // Backspacing over the word instead of swiping it away.
-        for left in ["i talked to sofia", "i talked to sofi", "i talked to s", "i talked to "] {
+        for left in ["i talked to Natalia", "i talked to Natali", "i talked to N", "i talked to "] {
             e.on_char_deleted(left);
         }
-        tap_word(&mut e, "zofia", 0.0, 0.0);
-        assert_eq!(e.commit_word(7_000).committed, "zofia");
+        tap_word(&mut e, "natalka", 0.0, 0.0);
+        assert_eq!(e.commit_word(7_000).committed, "natalka");
         e.reset_sentence();
-        assert_eq!(use_word(&mut e, &context, "zofia"), "zofia", "learned");
-        assert_eq!(use_word(&mut e, &context, "sofia"), "sofia", "still a word");
+        assert_eq!(use_word(&mut e, &context, "natalka"), "natalka", "learned");
+        assert_eq!(use_word(&mut e, &context, "natalia"), "Natalia", "still a word");
     }
 
     #[test]

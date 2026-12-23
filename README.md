@@ -1,6 +1,6 @@
 # FluxKey
 
-Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~5.5 MB` signed release APK).
+Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by Fleksy (`~7 MB` signed release APK).
 
 ## Highlights
 - **120Hz Custom Canvas UI:** Dual GPU `RenderNode` static key cache, zero-alloc touch hot path with unbuffered touch dispatch, borderless color-pop animations, Material You Dynamic Monet + Auto System Dark/Light themes, differentiated `VibrationEffect.Composition` haptics, and system edge-back gesture exclusion.
@@ -20,7 +20,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - Posture-aware per-key 2D Gaussian touch model with decoupled left/right thumb drift Kalmans and adaptive dwell tap-roll blending.
   - Position- & velocity-aware spatial + cognitive/phonetic A* trie decoder (fat-finger misses, insertions, deletions, transpositions, contractions, missed-space splitting, and accidental-space merging).
   - 3-word sliding Viterbi lattice for retroactive 1-word lookahead fixes (`want too go` -> `want to go`). The strip shows such a change, and Swipe Up takes it back.
-  - Zero-parse `mmap` binary assets: `FLX2` lexicon (`1.40 MB`, 46.7k words) + `FLN3` bigram/trigram model (`1.04 MB`).
+  - Zero-parse `mmap` binary assets: `FLX2` lexicon (`2.78 MB`, 89.6k words, names with their capitals) + `FLN3` bigram/trigram model (`1.04 MB`).
   - Optional **language model** (FUTO's English tap model as fine-tuned by `trevon`, GGUF, 38 MB, non-commercial), downloaded in the settings and run on the phone in pure Rust with kernels for ARM `sdot` and `i8mm`.
     - It helps to choose between the likely words where the keyboard hesitates, which is about one word in six. It can correct the previous word once the next one is there, and it suggests the next word.
     - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
@@ -52,9 +52,15 @@ If no release keystore is configured, release builds fall back to the local debu
 # Unit tests + synthetic blind-typing benchmark
 cd core && cargo test && cargo run --release -p fluxkey-bench -- bench ../android/app/src/main/assets/lexicon.flx ../android/app/src/main/assets/ngram.fln
 
-# Rebuild FLX2/FLN3 assets from public corpora
+# Rebuild FLX2/FLN3 assets from pinned public word lists; --check only compares
 ./training/setup_models.sh
 
+# Accuracy on your own text (one sentence per line, words only) with careful (0.6) and sloppy (1.0) taps
+cd core && cargo run --release -p fluxkey-bench -- eval ~/my_texts.txt
+
 # Seed personal vocabulary offline from your own text export
-python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq training/data/en_50k.txt --base-bigrams training/data/count_2w.txt --out-dir training/data/personalized
+python3 training/seed_personal_corpus.py --personal ~/my_texts.txt --base-freq training/data/words.txt --base-bigrams training/data/bigrams.txt --out-dir training/data/personalized
 ```
+
+## Word lists
+The dictionary is merged from [FrequencyWords](https://github.com/hermitdave/FrequencyWords) (subtitles) and Robyn Speer's [wordfreq](https://github.com/rspeer/wordfreq) and may be shared under CC BY-SA 4.0. All sources and licences are in [`word-lists.txt`](android/app/src/main/assets/word-lists.txt), which is also in the APK. To give a word a capital or to keep it out, edit [`training/words`](training/words) and run `training/setup_models.sh`.
