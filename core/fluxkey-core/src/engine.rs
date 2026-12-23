@@ -606,13 +606,10 @@ impl FluxKeyEngine {
         &self,
     ) -> (
         Vec<(String, u32, bool)>,
-        usize,
         Vec<(String, String, f32)>,
-        usize,
         usize,
         crate::types::Posture,
     ) {
-        let learned_total = self.brain.learned_words.len();
         let mut learned: Vec<(String, u32, bool)> = self
             .brain
             .learned_words
@@ -620,7 +617,6 @@ impl FluxKeyEngine {
             .map(|lw| (lw.canonical.clone(), lw.count, lw.pinned))
             .collect();
         learned.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        learned.truncate(80);
 
         let mut anti_map: std::collections::HashMap<(String, String), f32> =
             std::collections::HashMap::new();
@@ -630,16 +626,14 @@ impl FluxKeyEngine {
                 *e = pen;
             }
         }
-        let anti_total = anti_map.len();
         let mut anti: Vec<(String, String, f32)> = anti_map
             .into_iter()
             .map(|((r, j), p)| (r, j, p))
             .collect();
         anti.sort_by(|a, b| b.2.total_cmp(&a.2));
-        anti.truncate(50);
 
         let (cal_keys, best_posture) = self.spatial.best_calibrated_posture();
-        (learned, learned_total, anti, anti_total, cal_keys, best_posture)
+        (learned, anti, cal_keys, best_posture)
     }
 
     /// [`Self::push_letter`] without shift.

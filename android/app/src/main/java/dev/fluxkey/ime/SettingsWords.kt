@@ -22,6 +22,8 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
     private class Shown(val line: Line, val kit: Kit, val view: View)
 
     private val shown = ArrayList<Shown>()
+    private var lines = emptyList<Line>()
+    private val fillMore = Runnable(::fill)
 
     /** The word just removed. Its line offers to bring it back until another is removed or the page is left. */
     private var removed: String? = null
@@ -70,7 +72,6 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
             .toSortedMap(String.CASE_INSENSITIVE_ORDER.thenBy { it })
         val turnedDown = data.anti.mapTo(HashSet()) { it.raw.lowercase() }
         val learned = data.learned.filter { it.word.lowercase() !in turnedDown && it.word !in gone }
-        val more = data.learnedTotal - data.learned.size
         if (learned.isEmpty()) {
             lines += Line(Kind.NOTE, "Swipe up after a word to add it.")
         } else {
@@ -78,11 +79,7 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
             // The other list should not be a long way down.
             val short = !showsAll && kept.isNotEmpty() && learned.size > SHORT + 1
             for (item in if (short) learned.take(SHORT) else learned) word(Line(Kind.LEARNED, item.word))
-            if (short) {
-                lines += Line(Kind.MORE, "Show all %,d".format(learned.size + more))
-            } else if (more > 0) {
-                lines += Line(Kind.NOTE, "And %,d you use less.".format(more))
-            }
+            if (short) lines += Line(Kind.MORE, "Show all %,d".format(learned.size))
         }
         if (kept.isNotEmpty()) lines += Line(Kind.HEADING, "Never corrected")
         for ((raw, rejected) in kept) word(Line(Kind.KEPT, raw, rejected))
@@ -90,15 +87,27 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
     }
 
     /** Lines that stay the same stay in place, under whatever finger or focus is on them. */
-    private fun show(lines: List<Line>) {
+    private fun show(new: List<Line>) {
+        lines = new
         val wanted = lines.toSet()
         for (i in shown.indices.reversed()) if (shown[i].line !in wanted) {
             shown.removeAt(i)
             lists.removeViewAt(i)
         }
+        fill()
+    }
+
+    /** Puts [lines] on the page, a screenful at a time so that a long list does not keep it waiting. */
+    private fun fill() {
+        lists.removeCallbacks(fillMore)
+        var built = 0
         for ((i, line) in lines.withIndex()) {
             if (shown.getOrNull(i)?.line == line) continue
-            val old = shown.indexOfFirst { it.line == line }
+            val old = if (i < shown.size) shown.indexOfFirst { it.line == line } else -1
+            if (old < 0 && built++ == SCREENFUL) {
+                lists.post(fillMore)
+                return
+            }
             val item = if (old >= 0) shown.removeAt(old).also { lists.removeViewAt(old) } else {
                 val own = Kit(host, kit.palette)
                 Shown(line, own, build(own, line))
@@ -167,5 +176,6 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
     private companion object {
         /** Learned words shown before a second list. */
         const val SHORT = 5
+        const val SCREENFUL = 20
     }
 }

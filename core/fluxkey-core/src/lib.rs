@@ -167,7 +167,7 @@ mod tests {
         let oh_blob = oh_engine.save_brain_bytes();
         let mut inspector_eng = FluxKeyEngine::new();
         inspector_eng.load_brain_bytes(&oh_blob).expect("load one-handed");
-        let (_, _, _, _, cal_keys, best_posture) = inspector_eng.inspector_snapshot();
+        let (_, _, cal_keys, best_posture) = inspector_eng.inspector_snapshot();
         assert!(cal_keys >= 4);
         assert_eq!(best_posture, Posture::OneHandedLeft);
 
@@ -1048,6 +1048,18 @@ mod reliability_tests {
         assert!(fresh.expand_snippet_trigger("huge").is_none());
         assert!(fresh.expand_snippet_trigger("omw").is_some());
         assert!(fresh.brain.learned_words.contains_key("mcfluxy"));
+    }
+
+    #[test]
+    fn the_inspector_lists_everything() {
+        let mut e = FluxKeyEngine::new();
+        let name = |i: usize| format!("w{}{}", (b'a' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char);
+        for i in 0..300 {
+            e.learn_word_explicit(&name(i));
+            e.brain.record_anti_correction(&name(i), "work", None);
+        }
+        let (learned, anti, ..) = e.inspector_snapshot();
+        assert_eq!((learned.len(), anti.len()), (300, 300));
     }
 
     #[test]

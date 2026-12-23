@@ -67,8 +67,6 @@ data class BrainInspectorData(
     val calibratedKeys: Int,
     val posture: Int,
     val neuralLoaded: Boolean,
-    val learnedTotal: Int,
-    val antiTotal: Int,
     val learned: List<LearnedEntry>,
     val anti: List<AntiCorrectionEntry>,
 )
@@ -409,7 +407,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
     }
 
     fun brainInspector(): BrainInspectorData {
-        val empty = BrainInspectorData(0, 0, 0, 100f, 0f, 0, 0, false, 0, 0, emptyList(), emptyList())
+        val empty = BrainInspectorData(0, 0, 0, 100f, 0f, 0, 0, false, emptyList(), emptyList())
         val jsonStr = withHandle("{}") { nativeBrainInspectorJson(it) }
         return runCatching {
             val o = JSONObject(jsonStr)
@@ -436,8 +434,6 @@ class NativeEngine : BrainCodec, AutoCloseable {
                 calibratedKeys = o.optInt("calibratedKeys", 0),
                 posture = o.optInt("posture", 0),
                 neuralLoaded = o.optBoolean("neuralLoaded", false),
-                learnedTotal = o.optInt("learnedTotal", learned.size),
-                antiTotal = o.optInt("antiTotal", anti.size),
                 learned = learned,
                 anti = anti,
             )
