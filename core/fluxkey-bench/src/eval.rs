@@ -6,11 +6,16 @@
 //!   - `broken`: words whose literal keys were already right but autocorrect changed anyway. Learning
 //!     also moves the literal reading, so the share of right literals is printed next to it.
 //!   - `off` vs `on`: personal learning disabled vs enabled. `on` must never be worse than `off`.
+//!     The noise is 0.6 (89% of the words hit right by the taps alone, like someone typing with some care) and
+//!     then 1.0 (half of them, blind and fast) unless `--noise` says otherwise.
 //!   - `clean`: dead-centre taps, where every change is by definition a false correction
 //!   - `fixer`: the simulated user deletes every wrong word and types it again with more care, so
 //!     later words see the right context and learning gets the right evidence
 //!   - `strict`: like `top1`, but apostrophes count (`its` is not `it's`). The simulated user never types
 //!     them, so this is also where a contraction that was not restored shows.
+//!   - `capitals`: of the words with the right letters after the first of a sentence, how many lack a capital
+//!     that the author typed, and how many got one that the author did not type. The simulated user never
+//!     presses Shift. Lines with capitals on most words say nothing about this and are left out.
 //!
 //! `--personal` replaces the corpus with a built-in user whose names, jargon and favourite rare words
 //! recur in fresh sentences. There learning has to pay off, not just do no harm.
@@ -24,7 +29,8 @@
 //! Corpus format: one sentence per line, words of ASCII letters/apostrophes, space separated.
 //! Lines containing anything else are skipped (and counted).
 //!
-//!   fluxkey-bench eval corpus.txt [--lexicon F] [--ngram F] [--gguf F] [--noise 1.0] [--seeds 3]
+//!   fluxkey-bench eval corpus.txt [--lexicon F] [--ngram F] [--gguf F] [--noise 0.6,1.0] [--seeds 3]
+//!       [--arms clean,off,on,fixer]
 //!       [--rounds 0|1|2] [--late TAPS]    (what the model has done when Space comes: nothing, only what the text
 //!                                         alone gives, or all; or all as of so many taps earlier)
 //!       [--thumb right|left|hands|all] [--misses N]
@@ -50,6 +56,9 @@ use crate::Rng;
 
 const TAP_MS: u64 = 65;
 const WORD_GAP_MS: u64 = 120;
+
+/// What `--arms` can pick from.
+const ARMS: [&str; 4] = ["clean", "off", "on", "fixer"];
 
 pub struct Opts {
     lexicon: String,
@@ -146,6 +155,33 @@ pub struct Tally {
     commit_us: Vec<f64>,
     model: ModelShare,
     passes: u64,
+    capitals: Capitals,
+}
+
+/// Capitals after the first word of a sentence, among words with the right letters.
+#[derive(Default, Clone, Copy)]
+struct Capitals {
+    words: usize,
+    wanted: usize,
+    missed: usize,
+    unwanted: usize,
+}
+
+impl Capitals {
+    fn count(&mut self, want: &str, got: &str) {
+        let shape = |s: &str| s.replace('\'', "");
+        let has = |s: &str| s.contains(|c: char| c.is_ascii_uppercase());
+        self.words += 1;
+        self.wanted += usize::from(has(want));
+        self.missed += usize::from(has(want) && shape(want) != shape(got));
+        self.unwanted += usize::from(!has(want) && has(got));
+    }
+}
+
+/// Whether the author of `sentence` used capitals for names and not for every word. `I` says nothing.
+fn capitals_mean_something(sentence: &str) -> bool {
+    let words = || sentence.split(' ').skip(1).filter(|w| alpha(w).len() > 1 && !w.starts_with("I'"));
+    2 * words().filter(|w| w.starts_with(|c: char| c.is_ascii_uppercase())).count() <= words().count()
 }
 
 impl Tally {
@@ -165,6 +201,10 @@ impl Tally {
         self.model.before += o.model.before;
         self.model.before_ready += o.model.before_ready;
         self.passes += o.passes;
+        self.capitals.words += o.capitals.words;
+        self.capitals.wanted += o.capitals.wanted;
+        self.capitals.missed += o.capitals.missed;
+        self.capitals.unwanted += o.capitals.unwanted;
     }
     fn top1_pct(&self) -> f64 {
         pct(self.top1, self.words)
@@ -198,6 +238,15 @@ impl Tally {
             pct(self.in_vocab_top1, self.in_vocab),
             100.0 - pct(self.in_vocab, self.words),
             p99,
+        );
+        let c = &self.capitals;
+        println!(
+            "  capitals: missed={} of {} ({:4.2}% of words), unwanted={} ({:4.2}%)",
+            c.missed,
+            c.wanted,
+            pct(c.missed, c.words),
+            c.unwanted,
+            pct(c.unwanted, c.words),
         );
         if self.passes > 0 {
             self.model.print(self.commit_us.len(), self.passes);
@@ -361,8 +410,12 @@ pub fn run<'a>(
             }
             repair(engine, &mut hand, &mut slots, &act);
         }
-        for s in slots {
+        let judge_capitals = capitals_mean_something(sentence);
+        for (at, s) in slots.into_iter().enumerate() {
             let hit = same_word(s.want, &s.got);
+            if hit && judge_capitals && at > 0 && !matches!(alpha(s.want).as_str(), "i" | "im" | "ive" | "ill" | "id") {
+                tally.capitals.count(s.want, &s.got);
+            }
             let raw_hit = same_word(s.want, &s.raw);
             let known = engine.lexicon.lookup_alpha(&alpha(s.want)).is_some();
             on_word(s.want, hit);
@@ -710,6 +763,8 @@ pub fn main(args: &[String]) {
     let mut warmup = None;
     let mut pairs = None;
     let mut pairs_noise = 0.0;
+    let mut noises = vec![0.6, 1.0];
+    let mut arms = ARMS.join(",");
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().unwrap_or_else(|| panic!("{a} needs a value")).clone();
@@ -720,9 +775,11 @@ pub fn main(args: &[String]) {
             "--rounds" => o.rounds = val().parse().expect("--rounds"),
             "--late" => o.late = val().parse().expect("--late"),
             "--noise" => {
-                o.noise = val().parse().expect("--noise");
+                noises = val().split(',').map(|n| n.parse().expect("--noise")).collect();
+                o.noise = noises[0];
                 pairs_noise = o.noise;
             }
+            "--arms" => arms = val(),
             "--seeds" => o.seeds = val().parse().expect("--seeds"),
             "--thumb" => {
                 let name = val();
@@ -771,16 +828,39 @@ pub fn main(args: &[String]) {
         (None, Some(_)) => (&all[all.len() / 2..], &all[..all.len() / 2]),
         (None, None) => (&all[..], &[][..]),
     };
-    println!(
-        "{} sentences ({skipped} lines skipped), noise x{}, {} seeds{}",
-        sentences.len(),
-        o.noise,
-        o.seeds,
-        warmup.map_or(String::new(), |n: f32| format!(", after {} sentences at noise x{n}", others.len()))
-    );
+    let arms: Vec<&str> = arms.split(',').collect();
+    assert!(arms.iter().all(|a| ARMS.contains(a)), "--arms takes {}", ARMS.join(","));
+    let gated = [o.min_top1, o.min_strict, o.max_broken, o.max_learning_loss].iter().any(Option::is_some);
+    assert!(!gated || ARMS.iter().all(|a| arms.contains(a)), "the limits need all arms");
+    let wants = |arm: &str| arms.contains(&arm);
+    let mut gates = Gates::default();
+    for (i, noise) in noises.into_iter().enumerate() {
+        o.noise = noise;
+        println!(
+            "{}{} sentences ({skipped} lines skipped), noise x{noise}, {} seeds{}",
+            if i > 0 { "\n" } else { "" },
+            sentences.len(),
+            o.seeds,
+            warmup.map_or(String::new(), |n: f32| format!(", after {} sentences at noise x{n}", others.len()))
+        );
+        // Clean taps are the same at every noise.
+        let clean = i == 0 && wants("clean");
+        score(&o, sentences, others, warmup, [clean, wants("off"), wants("on"), wants("fixer")], &mut gates);
+    }
+    gates.finish();
+}
 
+/// Type `sentences` once per arm (clean taps, learning off, learning on, a user who fixes mistakes), after the
+/// warm-up text, if any.
+fn score(
+    o: &Opts,
+    sentences: &[String],
+    others: &[String],
+    warmup: Option<f32>,
+    [clean, off_arm, on_arm, fixer]: [bool; 4],
+    gates: &mut Gates,
+) {
     // Each arm/seed owns its engine, so they can run in parallel.
-    let o = &o;
     // Type the warm-up text, if any, then the scored one.
     let life = |learning: bool, who: Typist| {
         let mut e = engine(o, learning);
@@ -793,11 +873,19 @@ pub fn main(args: &[String]) {
     let [mut clean_off, mut clean_on, mut off, mut on, mut fix_off, mut fix_on] =
         std::thread::scope(|s| {
             let clean = |learning: bool| {
+                if !clean {
+                    return vec![];
+                }
                 let who = Typist { noise: 0.0, ..o.typist(1) };
                 vec![s.spawn(move || life(learning, who))]
             };
             let arm = |learning: bool, fix: Fix| {
-                (1..=o.seeds)
+                let asked = match fix {
+                    Fix::Nothing if learning => on_arm,
+                    Fix::Nothing => off_arm,
+                    _ => fixer,
+                };
+                (1..=if asked { o.seeds } else { 0 })
                     .map(|seed| {
                         let show = learning && seed == 1 && fix == Fix::Nothing;
                         let who = Typist {
@@ -825,24 +913,29 @@ pub fn main(args: &[String]) {
                 t
             })
         });
-    clean_off.print("clean, off");
-    clean_on.print("clean, on");
-    off.print("learning off");
-    on.print("learning on");
-    fix_off.print("fixer, off");
-    fix_on.print("fixer, on");
+    for (label, tally) in [
+        ("clean, off", &mut clean_off),
+        ("clean, on", &mut clean_on),
+        ("learning off", &mut off),
+        ("learning on", &mut on),
+        ("fixer, off", &mut fix_off),
+        ("fixer, on", &mut fix_on),
+    ] {
+        if tally.words > 0 {
+            tally.print(label);
+        }
+    }
 
-    let mut gates = Gates::default();
     if let Some(m) = o.min_top1 {
         gates.check("top1 with learning on", on.top1_pct(), on.top1_pct() >= m, m);
     }
-    if let Some(m) = o.min_strict {
+    if let Some(m) = o.min_strict.filter(|_| clean) {
         for (name, t) in [("off", &clean_off), ("on", &clean_on)] {
             let name = format!("clean taps with apostrophes, learning {name}");
             gates.check(&name, t.strict_pct(), t.strict_pct() >= m, m);
         }
     }
-    if let Some(m) = o.max_broken {
+    if let Some(m) = o.max_broken.filter(|_| clean) {
         for (name, t) in [("off", &clean_off), ("on", &clean_on)] {
             let name = format!("false corrections on clean taps, learning {name}");
             gates.check(&name, t.broken_pct(), t.broken_pct() <= m, m);
@@ -854,7 +947,6 @@ pub fn main(args: &[String]) {
             gates.check(&format!("accuracy lost by learning{name}"), loss, loss <= m, m);
         }
     }
-    gates.finish();
 }
 
 fn pairs_main(o: &Opts, file: &str) {
@@ -951,5 +1043,27 @@ impl Gates {
         if self.failed {
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capitals_are_counted() {
+        let mut c = Capitals::default();
+        for (want, got) in
+            [("Monday", "monday"), ("Monday", "Monday"), ("mark", "Mark"), ("mark", "mark"), ("O'Brien", "OBrien")]
+        {
+            c.count(want, got);
+        }
+        assert_eq!((c.words, c.wanted, c.missed, c.unwanted), (5, 3, 1, 1));
+    }
+
+    #[test]
+    fn titles_do_not_count() {
+        assert!(capitals_mean_something("See you in London on Monday then"));
+        assert!(!capitals_mean_something("The Lord of The Rings Return Of The King"));
     }
 }
