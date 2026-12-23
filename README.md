@@ -47,6 +47,13 @@ keyPassword=your-key-password
 
 If no release keystore is configured, release builds fall back to the local debug signing key.
 
+Each build puts what a crash report is read with into `symbols/<version>/` (gitignored). Keep it with the release:
+
+```bash
+$ANDROID_NDK_HOME/ndk-stack -sym symbols/1.10.1/arm64-v8a -dump fluxkey-crash.txt                        # native part
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.10.1/mapping.txt fluxkey-crash.txt  # exceptions
+```
+
 ## Tests & Benchmarks
 ```bash
 # Unit tests + synthetic blind-typing benchmark
