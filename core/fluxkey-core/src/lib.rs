@@ -639,13 +639,12 @@ mod tests {
         inc_eng.set_incognito(false);
         assert_eq!(inc_eng.brain.stats.total_words, 0);
         assert!(inc_eng.brain.session_cache.is_empty());
-        assert!(inc_eng.brain.char_confusions.is_empty());
         assert!(inc_eng.brain.learned_words.is_empty());
         assert!(inc_eng.decoder.lattice.is_empty() && inc_eng.decoder.sentence_words.is_empty());
     }
 
     #[test]
-    fn astar_trie_heuristics_personal_confusions_bayesian_merge_and_sdot_accuracy() {
+    fn astar_trie_heuristics_bayesian_merge_and_sdot_accuracy() {
         // 1. A* subtree heuristics packed into FLX2 zero-parse 8-byte trie nodes!
         let lex = lexicon::Lexicon::built_in_minimal();
         assert!(lex.max_subtree_lp(0) > -5.0, "root subtree lp should equal max word prior");
@@ -711,30 +710,7 @@ mod tests {
         let rebuilt = engine.commit_word(900);
         assert_eq!(rebuilt.committed, "work");
 
-        // 3. Personal mistype confusion profile learns clean substitutions, ignores transpositions, & roundtrips!
-        for _ in 0..4 {
-            engine.brain.observe_accepted_correction("zork", "work");
-            engine.brain.observe_accepted_correction("teh", "the");
-        }
-        let z_idx = letter_idx('z').unwrap();
-        let w_idx = letter_idx('w').unwrap();
-        let e_idx = letter_idx('e').unwrap();
-        let h_idx = letter_idx('h').unwrap();
-        assert!(
-            engine.brain.personal_sub_log_prob(z_idx, w_idx).is_some(),
-            "personal confusion (z->w) must activate after >= 3 accepted corrections"
-        );
-        assert!(
-            engine.brain.personal_sub_log_prob(e_idx, h_idx).is_none()
-                && engine.brain.personal_sub_log_prob(h_idx, e_idx).is_none(),
-            "adjacent transpositions (teh->the) must NOT pollute char_confusions!"
-        );
-        let blob = engine.save_brain_bytes();
-        let mut engine2 = FluxKeyEngine::new();
-        engine2.load_brain_bytes(&blob).unwrap();
-        assert!(engine2.brain.personal_sub_log_prob(z_idx, w_idx).is_some());
-
-        // 4. ARM64 sdot 4-row blocked Q8_0 matvec numerical verification against exact scalar reference!
+        // 3. ARM64 sdot 4-row blocked Q8_0 matvec numerical verification against exact scalar reference!
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             let cols = 64usize;
@@ -897,9 +873,6 @@ mod reliability_tests {
         e.learn_word_explicit("McFluxy");
         e.brain.record_anti_correction("qork", "work", Some("the"));
         e.set_snippet("omw", "on my way \u{1F697}");
-        for _ in 0..4 {
-            e.brain.observe_accepted_correction("zork", "work");
-        }
         e.brain.observe_unknown_kept("Kaia", true, false);
         e.brain.observe_unknown_replaced("kaua");
         e
@@ -921,7 +894,6 @@ mod reliability_tests {
             sorted(b.anti_corrections.iter()),
             sorted(b.app_word_counts.iter().enumerate().flat_map(|(c, m)| m.iter().map(move |kv| (c, kv)))),
             sorted(b.snippets.iter()),
-            sorted(b.char_confusions.iter()),
         ];
         let mut stats = b.stats.clone();
         stats.last_commit_ms = 0; // session-only, not stored
@@ -959,6 +931,53 @@ mod reliability_tests {
         file[..4].copy_from_slice(b"FLB6");
         resign(&mut file);
         assert!(fresh.load_brain_bytes(&file).is_err(), "another format");
+    }
+
+    /// Written by version 1.10.1: a thumb that lands to the right, `Tadhg`, `kubectl` and `eBay` learned from use,
+    /// `Pallav`, `inthe` and `qork` taught, a snippet, and corrections turned down with Swipe Up (`inthe`), by
+    /// separating merged words (`week end`) and only by swiping down past them (`goimg`, `thr`).
+    #[test]
+    fn a_brain_from_before_the_update_keeps_what_was_learned() {
+        let file = include_bytes!("../tests/data/brain_flb7.flb");
+        let mut e = FluxKeyEngine::new();
+        e.load_brain_bytes(file).unwrap();
+        let mut words: Vec<(&str, u32, bool)> =
+            e.brain.learned_words.values().map(|w| (w.canonical.as_str(), w.count, w.pinned)).collect();
+        words.sort();
+        let taught = [("Pallav", 3, true), ("Tadhg", 2, false), ("eBay", 2, false), ("inthe", 4, true)];
+        assert_eq!(words, [&taught[..], &[("kubectl", 2, false), ("qork", 4, true)]].concat());
+        assert_eq!(e.brain.unknown_words.len(), 3);
+        assert_eq!(e.expand_snippet_trigger("omw").as_deref(), Some("on my way"));
+        assert_eq!((e.brain.stats.total_words, e.brain.stats.total_reverts), (258, 1));
+        assert!(!e.brain.bigrams.is_empty() && !e.brain.trigrams.is_empty());
+
+        // The touch calibration, bit for bit where it is stored as it is.
+        let stored = |at: usize| f32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        let mut calibrated = 0;
+        for (i, g) in e.spatial.gaussians.iter().flatten().enumerate() {
+            let at = 4 + i * 24;
+            assert_eq!(g.samples, u32::from_le_bytes(file[at + 20..at + 24].try_into().unwrap()));
+            if g.samples > 0 {
+                calibrated += 1;
+                assert!((g.mean_x - e.spatial.layout[i % 26].x - stored(at)).abs() < 1e-6);
+                assert_eq!((g.var_x, g.var_y, g.cov_xy), (stored(at + 8), stored(at + 12), stored(at + 16)));
+            }
+        }
+        assert!(calibrated >= 26, "{calibrated}");
+
+        let banned = |raw: &str, word: &str| e.brain.is_anti_corrected(raw, word, None);
+        assert!(banned("inthe", "in the") && banned("week end", "weekend"));
+        assert!(!banned("goimg", "going") && !banned("thr", "the"), "cannot be told apart from looking around");
+
+        // It is saved in the new format, which loses nothing more.
+        let saved = e.save_brain_bytes();
+        assert_eq!(&saved[..4], b"FLB8");
+        let mut again = FluxKeyEngine::new();
+        again.load_brain_bytes(&saved).unwrap();
+        assert_eq!(state(&again), state(&e));
+        for len in 0..file.len() {
+            assert!(again.load_brain_bytes(&file[..len]).is_err(), "accepted {len} bytes");
+        }
     }
 
     #[test]

@@ -440,7 +440,6 @@ impl WordDecoder {
         prefix: &str,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
         now_ms: u64,
     ) {
         self.clear_current_word();
@@ -459,7 +458,6 @@ impl WordDecoder {
                     if ch.is_ascii_uppercase() { LetterCase::Shift } else { LetterCase::Lower },
                     spatial,
                     lexicon,
-                    brain,
                 );
             }
         }
@@ -467,7 +465,7 @@ impl WordDecoder {
     }
 
     /// Pop the last character (apostrophe or tap) mid-word and rebuild incremental beam cleanly.
-    pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+    pub fn pop_tap(&mut self, spatial: &SpatialModel, lexicon: &Lexicon) {
         if self.apostrophe_positions.last() == Some(&self.taps.len()) {
             self.apostrophe_positions.pop();
             self.revision += 1;
@@ -480,18 +478,18 @@ impl WordDecoder {
         let new_len = self.taps.len();
         self.apostrophe_positions.retain(|&p| p <= new_len);
         self.letter_cases.truncate(new_len);
-        self.replay_taps(spatial, lexicon, brain);
+        self.replay_taps(spatial, lexicon);
     }
 
     /// Rebuild the beam from the taps of the current word.
-    fn replay_taps(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
+    fn replay_taps(&mut self, spatial: &SpatialModel, lexicon: &Lexicon) {
         let taps = std::mem::take(&mut self.taps);
         let apostrophes = std::mem::take(&mut self.apostrophe_positions);
         let cases = std::mem::take(&mut self.letter_cases);
         let seeded = self.seeded.min(taps.len());
         self.clear_current_word();
         for tap in taps {
-            self.push_tap(tap, spatial, lexicon, brain);
+            self.push_tap(tap, spatial, lexicon);
         }
         self.apostrophe_positions = apostrophes;
         self.letter_cases = cases;
@@ -504,13 +502,12 @@ impl WordDecoder {
         &mut self,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
         if self.taps.is_empty() {
             self.clear_current_word();
             return;
         }
-        self.replay_taps(spatial, lexicon, brain);
+        self.replay_taps(spatial, lexicon);
     }
 
     /// Add a letter and the case it was typed in.
@@ -520,22 +517,20 @@ impl WordDecoder {
         case: LetterCase,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
-        self.push_tap(tap, spatial, lexicon, brain);
+        self.push_tap(tap, spatial, lexicon);
         // An overlong word does not take any more taps.
         if self.taps.len() > self.letter_cases.len() {
             self.letter_cases.push(case);
         }
     }
 
-    /// Advance the A* heuristic spatial + cognitive + personal-confusion beam by 1 tap (`< 0.15 ms`).
+    /// Advance the A* heuristic spatial + cognitive beam by 1 tap (`< 0.15 ms`).
     fn push_tap(
         &mut self,
         tap: TapPoint,
         spatial: &SpatialModel,
         lexicon: &Lexicon,
-        brain: &PersonalBrain,
     ) {
         // Bound max taps per word to prevent O(N^2) slowdown on key-mashing.
         if self.taps.len() >= 32 {
@@ -564,26 +559,14 @@ impl WordDecoder {
         self.key_certainty.push(certainty);
         let swap_penalty = PENALTY_TRANSPOSITION + SWAP_CLEAN_BONUS * (12.0 * certainty).exp();
 
-        // Top 8 spatially plausible keys + cognitive/phonetic + personal learned confusions of nearest key.
+        // Top 8 spatially plausible keys + cognitive/phonetic confusions of nearest key.
         // Tuple: `(key_idx, log_prob, is_pure_cognitive_sub)`.
         let mut active_keys: Vec<(usize, f32, bool)> = Vec::with_capacity(16);
         for &(k, lp) in ranked_keys.iter().take(8) {
             active_keys.push((k, lp, false));
         }
-        let has_personal_conf = !brain.char_confusions.is_empty();
         for k in 0..26 {
-            let personal_lp = if has_personal_conf {
-                brain.personal_sub_log_prob(nearest_k, k)
-            } else {
-                None
-            };
-            let sub_lp = match (cognitive_sub_log_prob(nearest_k, k), personal_lp) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            if let Some(cog_lp) = sub_lp {
+            if let Some(cog_lp) = cognitive_sub_log_prob(nearest_k, k) {
                 let is_cog_only = k != nearest_k && cog_lp > key_lp[k] + 1.25;
                 if let Some(existing) = active_keys.iter_mut().find(|x| x.0 == k) {
                     if cog_lp > existing.1 {

@@ -119,7 +119,7 @@ pub struct FluxKeyEngine {
     /// What the language model gets to see. Stays empty in private fields.
     before: TextBefore,
     pub model: ModelLink,
-    /// True in password / incognito fields: suppresses all brain, confusion, stats & spatial learning!
+    /// True in password / incognito fields: suppresses all brain, stats & spatial learning!
     incognito: bool,
     /// Checksum of the newest `save_brain_bytes` snapshot not yet reported as safely on disk.
     unconfirmed_save: Option<u32>,
@@ -213,7 +213,7 @@ impl FluxKeyEngine {
         let count = lex.word_count();
         self.lexicon = lex;
         self.decoder
-            .rebuild_beam(&self.spatial, &self.lexicon, &self.brain);
+            .rebuild_beam(&self.spatial, &self.lexicon);
         self.post(false);
         count
     }
@@ -369,7 +369,7 @@ impl FluxKeyEngine {
         }
     }
 
-    /// Lock out ALL personal learning (`session_cache`, n-grams, `char_confusions`, stats, spatial)
+    /// Lock out ALL personal learning (`session_cache`, n-grams, stats, spatial)
     /// when inside password or `IME_FLAG_NO_PERSONALIZED_LEARNING` incognito fields!
     pub fn set_incognito(&mut self, incognito: bool) {
         if incognito && !self.incognito {
@@ -647,7 +647,7 @@ impl FluxKeyEngine {
             }
             self.spatial.posture.observe_tap(tap);
             self.decoder
-                .push_letter(tap, case, &self.spatial, &self.lexicon, &self.brain);
+                .push_letter(tap, case, &self.spatial, &self.lexicon);
             self.post(false);
         }
         let raw = self.decoder.raw_literal(&self.spatial);
@@ -669,7 +669,7 @@ impl FluxKeyEngine {
     /// Single-character backspace inside current composing word.
     pub fn pop_tap(&mut self) -> (String, String) {
         self.decoder
-            .pop_tap(&self.spatial, &self.lexicon, &self.brain);
+            .pop_tap(&self.spatial, &self.lexicon);
         if self.decoder.is_empty() {
             self.reactivate_last_slot();
         }
@@ -697,7 +697,7 @@ impl FluxKeyEngine {
         self.note_symbol_before(preceding_text);
         self.before.shorten_to(preceding_text);
         self.decoder
-            .seed_prefix(prefix, &self.spatial, &self.lexicon, &self.brain, now_ms);
+            .seed_prefix(prefix, &self.spatial, &self.lexicon, now_ms);
         self.post(false);
     }
 
@@ -830,11 +830,6 @@ impl FluxKeyEngine {
                 for word in obs.word.split_whitespace() {
                     self.brain.observe_committed(word, prev1, prev2, obs.app, obs.now_ms);
                     (prev1, prev2) = (Some(word), prev1);
-                }
-                // Silently update personal mistype profile from surviving accepted autocorrects!
-                if corrected {
-                    self.brain
-                        .observe_accepted_correction(&obs.raw_literal, &obs.word);
                 }
             }
         }
