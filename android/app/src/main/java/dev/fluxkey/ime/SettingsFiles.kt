@@ -12,8 +12,8 @@ import java.util.concurrent.Executor
  */
 internal object FileWork {
     interface Listener {
-        /** Something about the model import changed. */
-        fun onImport()
+        /** Something about the model import or the automatic backup changed. */
+        fun onChange()
         fun say(text: String)
     }
 
@@ -38,6 +38,11 @@ internal object FileWork {
 
     private val main = Handler(Looper.getMainLooper())
 
+    /** On the main thread. */
+    fun changed() {
+        listener?.onChange()
+    }
+
     fun export(context: Context, uri: Uri, on: Executor) = report(on, context) { exportBackup(it, uri) }
     fun import(context: Context, uri: Uri, on: Executor) = report(on, context) { importBackup(it, uri) }
 
@@ -52,14 +57,14 @@ internal object FileWork {
         val app = context.applicationContext
         importing = true
         importStatus = "Checking the file"
-        listener?.onImport()
+        changed()
         on.execute {
             val result = attempt { readModel(app, uri) }
             main.post {
                 importing = false
                 importStatus = result
                 if (result.isEmpty()) ModelDownloader.clearError()
-                listener?.onImport()
+                changed()
             }
         }
     }
@@ -76,7 +81,7 @@ internal object FileWork {
         runCatching(job).getOrElse { "That did not work: ${it.message ?: it.javaClass.simpleName}" }
 
     private fun exportBackup(app: Context, uri: Uri): String {
-        val bytes = BrainStore.get(app).export() ?: return "There is nothing to export yet."
+        val bytes = Backup.build(app) ?: return "Not exported. Your words could not be read."
         return if (write(app, uri, bytes)) "Backup saved" else "The file could not be written."
     }
 
@@ -91,10 +96,10 @@ internal object FileWork {
 
     private fun importBackup(app: Context, uri: Uri): String {
         val input = app.contentResolver.openInputStream(uri) ?: return "The file could not be read."
-        return when (input.use { BrainStore.get(app).importFrom(it) }) {
+        return when (input.use { Backup.restore(app, it) }) {
             BrainImport.IMPORTED -> "Backup imported"
-            BrainImport.NOT_A_BRAIN, BrainImport.TOO_LARGE -> "Not imported. The file is damaged or not a FluxKey backup. Your words are unchanged."
-            BrainImport.OTHER_VERSION -> "Not imported. This backup is from another version of FluxKey. Your words are unchanged."
+            BrainImport.NOT_A_BRAIN, BrainImport.TOO_LARGE -> "Not imported. The file is damaged or not a FluxKey backup. Nothing was changed."
+            BrainImport.OTHER_VERSION -> "Not imported. This backup is from another version of FluxKey. Nothing was changed."
             BrainImport.SAVE_FAILED -> "Not imported. The file could not be saved."
         }
     }

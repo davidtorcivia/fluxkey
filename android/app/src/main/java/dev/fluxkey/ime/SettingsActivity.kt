@@ -69,8 +69,14 @@ class SettingsActivity : Activity() {
     private var lastLoad = BrainLoad.LOADED
 
     private val fileListener = object : FileWork.Listener {
-        override fun onImport() = refresh()
-        override fun say(text: String) = showMessage(text)
+        override fun onChange() = refresh()
+        override fun say(text: String) {
+            // An imported backup may have brought other settings.
+            applyTheme(animate = false)
+            preview.refresh()
+            refresh()
+            showMessage(text)
+        }
     }
     private val downloadListener: (ModelDownloader.State) -> Unit = { runOnUiThread { refresh() } }
     private val keyboardObserver = object : ContentObserver(main) {
@@ -450,13 +456,16 @@ class SettingsActivity : Activity() {
     internal fun pickModel() = openDocument(REQ_IMPORT_MODEL)
     internal fun pickImport() = openDocument(REQ_IMPORT_BACKUP)
 
-    internal fun pickExport() = pick(
+    internal fun pickExport() = createDocument(REQ_EXPORT_BACKUP)
+    internal fun pickAutoBackup() = createDocument(REQ_AUTO_BACKUP)
+
+    private fun createDocument(request: Int) = pick(
         Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_TITLE, "fluxkey-backup.flb")
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, "fluxkey-backup.zip")
         },
-        REQ_EXPORT_BACKUP,
+        request,
     )
 
     internal fun pickReport() = pick(
@@ -501,6 +510,10 @@ class SettingsActivity : Activity() {
             REQ_IMPORT_BACKUP -> FileWork.import(this, uri, io)
             REQ_IMPORT_MODEL -> FileWork.importModel(this, uri, io)
             REQ_CRASH_REPORT -> FileWork.saveReport(this, uri, io)
+            REQ_AUTO_BACKUP -> {
+                if (!AutoBackup.choose(this, uri)) showMessage("FluxKey may not keep a file there. Choose another place.")
+                refresh()
+            }
         }
     }
 
@@ -541,6 +554,7 @@ class SettingsActivity : Activity() {
         private const val REQ_IMPORT_BACKUP = 102
         private const val REQ_IMPORT_MODEL = 103
         private const val REQ_CRASH_REPORT = 104
+        private const val REQ_AUTO_BACKUP = 105
         private const val STATE_ROUTES = "routes"
         private const val STATE_ARGS = "args"
         private const val STATE_PAGE = "page"

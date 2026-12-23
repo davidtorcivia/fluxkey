@@ -117,6 +117,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private val model = kit.largeRow("Language model") { open(Route.MODEL) }
     private val ownSettings = kit.largeRow("Use my settings again", "Off after a crash") { tryAgain() }.apply { stacked = true }
     private val crashReport = kit.largeRow("Save crash report") { host.pickReport() }.apply { visibility = View.GONE }
+    private val backup = kit.largeRow("Backup") { open(Route.BACKUP) }
 
     init {
         addPicture()
@@ -131,7 +132,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             kit.largeRow("Shortcuts") { open(Route.SHORTCUTS) },
             kit.largeRow("Your words") { open(Route.WORDS) },
             model,
-            kit.largeRow("Backup") { open(Route.BACKUP) },
+            backup,
             crashReport,
         )) add(row)
         add(tryOutSlot)
@@ -141,6 +142,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             val off = CrashGuard.level(host)
             model.value(downloadProgress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
             ownSettings.visibility = visible(off == CrashGuard.BASIC)
+            backup.value(if (AutoBackup.status(host).problem != null) "Not saved" else "")
             setup = host.setupState()
             turnOn.visibility = visible(setup == SetupState.OFF)
             switchTo.visibility = visible(setup == SetupState.NOT_CURRENT)

@@ -26,7 +26,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
     - It helps to choose between the likely words where the keyboard hesitates, which is about one word in six. It can correct the previous word once the next one is there, and it suggests the next word.
     - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
     - On 83,984 simulated test words, 96.57% came out right instead of 95.48%, and 0.28% instead of 0.44% were right as typed and then changed. These are simulated taps, all left uncorrected, with the model always ready in time. Speed and battery use on real phones have not been measured yet.
-  - Portable local backup (`brain.flb`) of learned words, shortcuts and touch calibration, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
+  - Portable local backup of learned words, shortcuts, touch calibration and settings, by hand or as a file that is kept up to date once a day, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
 
 ## Build & Install
 Requires JDK 21, Android SDK/NDK, Rust (`cargo-ndk` + `aarch64-linux-android` & `x86_64-linux-android` targets), and Gradle.

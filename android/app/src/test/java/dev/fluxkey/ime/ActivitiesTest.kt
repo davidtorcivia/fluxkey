@@ -22,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipInputStream
 import java.io.File
 import java.time.Duration
 
@@ -107,7 +108,12 @@ class ActivitiesTest {
         shadowOf(app.contentResolver).registerOutputStream(uri, out)
         a.picked(101, uri)
         assertTrue("Backup saved" in a.shownText())
-        assertArrayEquals(good, out.toByteArray())
+        // The words are one part of it, next to the settings.
+        val words = ZipInputStream(out.toByteArray().inputStream()).use { zip ->
+            zip.nextEntry
+            zip.readBytes()
+        }
+        assertArrayEquals(good, words)
     }
 
     @Test fun `words and backups of an older version are not called damaged`() {

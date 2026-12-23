@@ -1,5 +1,6 @@
 package dev.fluxkey.ime
 
+import android.text.format.DateUtils
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -122,14 +123,49 @@ internal class BackupPage(host: SettingsActivity) : Page(host, "Backup") {
     /** There is little to say here, so the picture has the room. */
     override val horizon = 0.5f
 
+    private val saved = kit.row("Last saved")
+    private val problem = kit.note(color = Palette::warning).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val another = kit.row("Choose another file") { host.pickAutoBackup() }
+
     init {
         addPicture()
         add(kit.title(title))
-        add(kit.note("Words, shortcuts and touch calibration."))
+        add(kit.note("Words, shortcuts, settings and touch calibration."))
         add(kit.largeRow("Export") { host.pickExport() })
-        add(kit.largeRow("Import", "Replaces your words, adds the shortcuts") { host.pickImport() }.apply { stacked = true })
-        if (BrainStore.get(host).hasDamagedFiles()) {
-            add(kit.note("A saved file was damaged earlier and could not be read. Importing a backup brings its words back."))
+        add(kit.largeRow("Import", "Replaces words and settings, adds shortcuts") { host.pickImport() }.apply { stacked = true })
+        add(kit.switch("Keep a backup file up to date", read = { AutoBackup.status(host).on }) { on ->
+            if (on) host.pickAutoBackup() else AutoBackup.turnOff(host)
+            // Off until there is a file.
+            refresh()
+        })
+        for (v in listOf(saved, problem, another)) add(v)
+        val damaged = kit.note("A saved file was damaged earlier and could not be read. Importing a backup brings its words back.")
+        add(damaged)
+        val hasDamagedFiles = BrainStore.get(host).hasDamagedFiles()
+
+        kit.synced {
+            val state = AutoBackup.status(host)
+            val today = AutoBackup.day(System.currentTimeMillis())
+            saved.value(when {
+                state.savedAt == 0L -> "Saving"
+                AutoBackup.day(state.savedAt) == today -> "Today"
+                AutoBackup.day(state.savedAt) == today.minusDays(1) -> "Yesterday"
+                else -> DateUtils.formatDateTime(host, state.savedAt, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH)
+            })
+            saved.visibility = visible(state.savedAt > 0L || state.saving)
+            problem.text = when (state.problem) {
+                AutoBackup.Problem.GONE -> "The file is gone or cannot be opened."
+                AutoBackup.Problem.FAILED -> "The last backup failed. Trying again later."
+                AutoBackup.Problem.PAUSED -> "Paused, because the words on this phone were damaged. Import this file to bring them back."
+                null -> ""
+            }
+            for (v in listOf(problem, another)) v.visibility = visible(state.problem != null)
+            damaged.visibility = visible(hasDamagedFiles && state.problem != AutoBackup.Problem.PAUSED)
         }
+    }
+
+    override fun onShown() {
+        AutoBackup.check(host)
+        super.onShown()
     }
 }
