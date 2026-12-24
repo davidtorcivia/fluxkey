@@ -258,6 +258,9 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
     /** A finger is on the matches or the close button. */
     val isTouched: Boolean get() = pointerId != -1
 
+    /** The finger landed on the close button, so it drags nothing. */
+    private val isOnClose: Boolean get() = closeRect.contains(downX, downY)
+
     var isActive = false
         private set
 
@@ -353,7 +356,7 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
         downY = event.getY(idx)
         velocity = VelocityTracker.obtain().also { it.addMovement(event) }
         // A finger that stops the row picks nothing.
-        if (!scroller.isFinished) startDrag(downX)
+        if (!scroller.isFinished && listRect.contains(downX, downY)) startDrag(downX)
     }
 
     /** For every event while [isTouched]. */
@@ -365,7 +368,7 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
                 if (idx < 0) return
                 val x = event.getX(idx)
                 val reach = EmojiPanel.DRAG_DP * kb.density
-                if (!dragging && abs(x - downX) > reach) startDrag(if (x > downX) downX + reach else downX - reach)
+                if (!dragging && !isOnClose && abs(x - downX) > reach) startDrag(if (x > downX) downX + reach else downX - reach)
                 if (!dragging) return
                 scrollX = giveWay(dragFrom + dragFromX - x, maxScrollX(), endRoom())
                 kb.invalidate()
@@ -399,7 +402,11 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
         if (wasDragging) return
         val x = event.getX(idx)
         val y = event.getY(idx)
-        if (closeRect.contains(x, y)) kb.exitEmojiSearch() else results.getOrNull(itemIndexAt(x, y))?.let(kb::pickEmojiFromSearch)
+        if (closeRect.contains(x, y)) {
+            kb.exitEmojiSearch()
+        } else if (!isOnClose) {
+            results.getOrNull(itemIndexAt(x, y))?.let(kb::pickEmojiFromSearch)
+        }
     }
 
     /** Lets the row run on with the [speed] of the finger, or back from beyond its end. */
@@ -445,6 +452,8 @@ internal class EmojiSearchStrip(private val kb: KeyboardCanvasView) {
         closeRect.set(barRect.right - 30f * density, barRect.top, barRect.right, barRect.bottom)
         queryRect.set(barRect.left, barRect.top, barRect.left + QUERY_WIDTH_DP * density, barRect.bottom)
         listRect.set(queryRect.right, barRect.top, closeRect.left, barRect.bottom)
+        // There may be room for more of the row than before.
+        if (!dragging && scroller.isFinished) scrollX = scrollX.coerceIn(0f, maxScrollX())
     }
 
     fun draw(canvas: Canvas) {

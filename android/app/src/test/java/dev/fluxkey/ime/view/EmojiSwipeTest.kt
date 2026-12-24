@@ -126,14 +126,78 @@ class EmojiSwipeTest {
     }
 
     @Test
-    fun aTapThatSlipsTurnsNothing() {
-        val rig = panel()
-        rig.down(rig.x(0.5f), 130f * rig.dp)
-        rig.swipe(0, -14f * rig.dp, steps = 2)
-        rig.up()
-        rig.settle()
-        assertEquals(1f, rig.at)
-        assertEquals(emptyList<String>(), rig.listener.felt)
+    fun aTapThatSlipsIsATapWhereItLanded() {
+        for (slip in listOf(-19f, -14f, 11f, 14f, 19f)) {
+            val rig = panel()
+            val (x, y) = rig.emojiCell(1, 3)
+            rig.down(x, y)
+            rig.swipe(0, slip * rig.dp, steps = 3)
+            rig.up()
+            rig.settle()
+            assertEquals("$slip", listOf("emoji ${EmojiCatalog.CATEGORIES[1].emojis[11]}"), rig.listener.edits)
+            assertEquals(1f, rig.at)
+            assertEquals(emptyList<String>(), rig.listener.felt)
+            val tab = rig.view.keyLayout.emojiTabRects[5]
+            rig.down(tab.centerX(), tab.centerY())
+            rig.swipe(0, slip * rig.dp, steps = 3)
+            rig.up()
+            rig.settle()
+            assertEquals("$slip", 5f, rig.at)
+        }
+    }
+
+    @Test
+    fun aDragThatComesBackPicksNothing() {
+        for ((dx, dy) in listOf(-30f to 0f, -15f to -40f)) {
+            val rig = panel()
+            rig.down(rig.x(0.5f), 130f * rig.dp)
+            rig.swipe(0, dx * rig.dp)
+            rig.swipe(0, 0f, dy * rig.dp)
+            rig.swipe(0, -dx * rig.dp, -dy * rig.dp)
+            rig.rest()
+            rig.up()
+            rig.settle()
+            assertEquals(1f, rig.at)
+            assertEquals(emptyList<String>(), rig.listener.edits)
+        }
+    }
+
+    @Test
+    fun aFingerThatStopsSomethingPicksNothingIfItSlips() {
+        for (isPage in listOf(true, false)) {
+            val rig = panel()
+            if (isPage) {
+                rig.flick(-60f)
+            } else {
+                rig.down(rig.x(0.5f), 190f * rig.dp)
+                rig.swipe(0, 0f, -80f * rig.dp)
+                rig.up()
+            }
+            repeat(4) { rig.frame() }
+            rig.flick(-14f)
+            rig.settle()
+            assertEquals(if (isPage) 2f else 1f, rig.at)
+            assertEquals(emptyList<String>(), rig.listener.edits)
+        }
+    }
+
+    @Test
+    fun aSecondFingerEndsATapThatSlips() {
+        for (slip in listOf(-19f, 11f, 18f)) {
+            val rig = panel()
+            val (x0, y0) = rig.emojiCell(1, 2)
+            val (x1, y1) = rig.emojiCell(1, 6)
+            rig.down(x0, y0, id = 0)
+            rig.swipe(0, slip * rig.dp, steps = 3)
+            rig.down(x1, y1, id = 1)
+            rig.up(0)
+            rig.idle(30)
+            rig.up(1)
+            rig.settle()
+            val smileys = EmojiCatalog.CATEGORIES[1].emojis
+            assertEquals("$slip", listOf("emoji ${smileys[10]}", "emoji ${smileys[14]}"), rig.listener.edits)
+            assertEquals(1f, rig.at)
+        }
     }
 
     @Test
@@ -214,6 +278,56 @@ class EmojiSwipeTest {
         rig.settle()
         assertEquals(2f, rig.at)
         assertEquals(emptyList<String>(), rig.listener.edits)
+    }
+
+    @Test
+    fun aFingerThatTremblesDoesNotTurnACaughtPageBack() {
+        for (frames in 1..5) for (tremble in listOf(1f, 3f, 9f)) {
+            val rig = panel()
+            rig.flick(-60f)
+            repeat(frames) { rig.frame() }
+            rig.down(rig.x(0.5f), 130f * rig.dp)
+            rig.swipe(0, tremble * rig.dp, steps = 2)
+            rig.rest()
+            rig.up()
+            rig.settle()
+            assertEquals("$tremble after $frames", 2f, rig.at)
+            assertEquals(listOf("tick"), rig.listener.felt)
+        }
+    }
+
+    @Test
+    fun aCaughtPageCanBeDraggedBack() {
+        val rig = panel()
+        rig.flick(-60f)
+        rig.frame()
+        rig.down(rig.x(0.5f), 130f * rig.dp)
+        rig.swipe(0, 40f * rig.dp)
+        rig.rest()
+        rig.up()
+        rig.settle()
+        assertEquals(1f, rig.at)
+        assertEquals(listOf("tick", "tick"), rig.listener.felt)
+    }
+
+    @Test
+    fun aScrollThatCatchesAPageLetsItGoOn() {
+        for (dx in listOf(-60f, -200f)) {
+            val rig = panel()
+            rig.flick(dx)
+            repeat(8) { rig.frame() }
+            assertTrue("${rig.at}", 2f - rig.at > 0.03f)
+            rig.down(rig.x(0.6f), 180f * rig.dp)
+            rig.swipe(0, 3f * rig.dp, -120f * rig.dp)
+            repeat(30) { rig.frame() }
+            assertEquals("while the finger is down", 2f, rig.at)
+            assertEquals(2, rig.topRow)
+            rig.up()
+            rig.settle()
+            assertEquals(2f, rig.at)
+            assertEquals(emptyList<String>(), rig.listener.edits)
+            assertEquals(listOf("tick"), rig.listener.felt)
+        }
     }
 
     @Test
@@ -810,6 +924,59 @@ class EmojiSwipeTest {
         rig.tap(cross.centerX(), cross.centerY())
         assertFalse(rig.search.isActive)
         rig.assertTextUntouched()
+    }
+
+    @Test
+    fun theCrossClosesWhileTheMatchesRun() {
+        for (dx in listOf(-100f, 100f)) for (frames in listOf(1, 12, 40)) {
+            val rig = searching("face")
+            val (x, y) = rig.match(3)
+            rig.down(x, y)
+            rig.swipe(0, dx * rig.dp)
+            rig.up()
+            repeat(frames) { rig.frame() }
+            rig.tap(rig.search.closeRect.centerX(), rig.search.closeRect.centerY())
+            assertFalse("$dx $frames", rig.search.isActive)
+            rig.assertTextUntouched()
+        }
+    }
+
+    @Test
+    fun aFingerThatLandsOnTheCrossDragsNothing() {
+        val rig = searching("face")
+        val cross = rig.search.closeRect
+        // Off it to the matches.
+        rig.down(cross.left + 4f * rig.dp, cross.centerY())
+        rig.swipe(0, -60f * rig.dp)
+        assertEquals(0, rig.firstMatch)
+        rig.up()
+        assertTrue(rig.search.isActive)
+        // A tap that slips.
+        rig.down(cross.centerX() - 6f * rig.dp, cross.centerY())
+        rig.swipe(0, 14f * rig.dp, steps = 3)
+        rig.up()
+        assertFalse(rig.search.isActive)
+        rig.assertTextUntouched()
+    }
+
+    @Test
+    fun aWiderStripShowsNoGapBehindTheLastMatch() {
+        for (query in listOf("face", "dog")) {
+            val rig = searching(query) { oneHandedMode = 2 }
+            repeat(20) { rig.search.scrollPage(true) }
+            rig.draw()
+            assertTrue(rig.search.canScroll(false))
+            val expand = rig.view.keyLayout.oneHandExpandRect
+            rig.tap(expand.centerX(), expand.centerY())
+            rig.settle()
+            assertEquals(0, rig.prefs.oneHandedMode)
+            val rect = RectF()
+            assertTrue(rig.search.itemBounds(rig.search.results.lastIndex, rect))
+            // The end of the row, or all of it if it fits now.
+            if (rig.search.canScroll(false)) assertEquals(rig.search.listRect.right, rect.right, 0.5f)
+            rig.search.itemBounds(0, rect)
+            if (query == "dog") assertEquals(rig.search.listRect.left, rect.left, 0.01f)
+        }
     }
 
     @Test
