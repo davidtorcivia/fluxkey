@@ -12,7 +12,9 @@ internal interface Notices {
 
     /** The word before the last one was [old] and is [new]. The last one may be corrected too, from [typed] to [word]. */
     fun changedBefore(old: String, new: String, typed: String?, word: String)
-    fun expanded(trigger: String, text: String)
+
+    /** The snippet [text] came for its [trigger]. */
+    fun expanded(trigger: String, text: String, canTakeBack: Boolean)
 
     /** Two spaces became a period and a space. */
     fun endedSentence()
@@ -53,6 +55,9 @@ internal interface Notices {
 
     fun offerPaste(label: String, isCode: Boolean)
     fun offerNextWord(word: String)
+
+    /** Something newer can be taken back now than what was said last. */
+    fun settle()
     fun clear()
 }
 
@@ -74,7 +79,8 @@ internal class PillNotices(
         show("$old -> $new", "Up undo", 1800L, if (typed != null) "$spoken. Autocorrected $typed to $word" else spoken)
     }
 
-    override fun expanded(trigger: String, text: String) = show("$trigger -> ${text.quotedShort()}", "", 1400L)
+    override fun expanded(trigger: String, text: String, canTakeBack: Boolean) =
+        show("$trigger -> ${text.quotedShort()}", if (canTakeBack) "Up undo" else "", 1400L)
 
     override fun endedSentence() = show(". ", "Down , ? !  |  Up undo", 1300L)
 
@@ -121,6 +127,9 @@ internal class PillNotices(
     override fun offerPaste(label: String, isCode: Boolean) = show(label, if (isCode) "OTP" else "tap to paste", 5000L)
 
     override fun offerNextWord(word: String) = show("-> $word", "tap", 2400L)
+
+    /** It is gone soon enough. */
+    override fun settle() {}
 
     override fun clear() {
         view()?.clearGhostHud()

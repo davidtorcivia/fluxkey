@@ -185,8 +185,7 @@ internal class KeysSigns(
         refresh()
     }
 
-    /** What was done last can no longer be taken back. */
-    fun settle() {
+    override fun settle() {
         stopAct()
         act = null
         choices = emptyList()

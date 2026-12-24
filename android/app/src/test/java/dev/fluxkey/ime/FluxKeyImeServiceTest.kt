@@ -1624,6 +1624,23 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertEquals("the quick brown |", ed.toString())
     }
 
+    @Test fun `what is left of a word does not go together with the next one`() {
+        open()
+        type("Tim zylka ")
+        repeat(9) { ime.onBackspaceTap(fromRepeat = false) }
+        assertEquals("T|", ed.toString())
+        deleteWord()
+        type("in")
+        assertEquals("In|", ed.toString())
+        undo()
+        assertEquals("In |", ed.toString())
+        open(text = "so bro")
+        deleteWord()
+        type("wn")
+        undo()
+        assertEquals("so wn |", ed.toString())
+    }
+
     @Test fun `the period of two spaces is taken back from behind the next word`() {
         open()
         type("hello world  ")
@@ -1759,6 +1776,267 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         ed.set(" x|")
         undo()
         assertEquals("two x|", ed.toString())
+    }
+
+    // --- What swipe up teaches
+
+    /** The user's words and rejected corrections. */
+    private fun taught() = engine.brainInspector().run { learned.toSet() to anti.toSet() }
+
+    @Test fun `down forgets what the last up has taught, and nothing else`() {
+        fun play(text: String, ups: Int, downs: Int) {
+            type(text)
+            repeat(ups) { undo() }
+            repeat(downs) { cycle() }
+        }
+        for (word in listOf("qwork", "zylka")) {
+            startClean()
+            open()
+            play("so i $word ", ups = 2, downs = 1)
+            assertEquals("So I $word |", ed.toString())
+            assertEquals(listOf(word), learned())
+            type("my $word ")
+            assertEquals("So I $word my $word |", ed.toString())
+        }
+        startClean()
+        open()
+        type("yo ucan ")
+        val moved = ed.toString().dropLast(1)
+        assertNotEquals("Yo ucan ", moved)
+        play("", ups = 1, downs = 1)
+        assertEquals("$moved|", ed.toString())
+        play("qwork ", ups = 2, downs = 1)
+        assertEquals("${moved}qwork |", ed.toString())
+        assertEquals(listOf("qwork"), learned())
+    }
+
+    @Test fun `as many downs as ups forget all of it`() {
+        for ((text, ups) in listOf(
+            "so teh wrold " to 2, "so i qwork " to 2, "yo ucan qwork " to 2, "so i zylka " to 2, "so teh wrold, " to 2,
+        )) {
+            startClean()
+            open()
+            type(if (text.endsWith(", ")) text.trimEnd() else text)
+            val shown = ed.toString()
+            val before = taught()
+            repeat(ups) { undo() }
+            assertNotEquals(text, shown, ed.toString())
+            repeat(ups) { cycle() }
+            assertEquals(shown, ed.toString())
+            assertEquals(text, before, taught())
+            type("a ")
+            assertEquals(text, before, taught())
+        }
+        startClean()
+        open()
+        type("so teh wrold ")
+        repeat(2) { undo() }
+        repeat(2) { cycle() }
+        type("my wrold ")
+        assertEquals("So the world my world |", ed.toString())
+        assertEquals(emptyList<String>(), learned())
+    }
+
+    @Test fun `up after down teaches the same again`() {
+        for (text in listOf("qwork ", "some thing ", "so teh ", "yo ucan ")) {
+            startClean()
+            open()
+            type(text)
+            undo()
+            val shown = ed.toString()
+            val once = taught()
+            cycle()
+            undo()
+            assertEquals(shown, ed.toString())
+            assertEquals(text, once.first, taught().first)
+            assertEquals(text, once.second.map { it.raw to it.rejected }.toSet(), taught().second.map { it.raw to it.rejected }.toSet())
+        }
+        type("my ")
+        open()
+        type("yo ucan ")
+        assertEquals("Yo ucan |", ed.toString())
+    }
+
+    // --- Snippets, marks and spaces that come and go
+
+    @Test fun `a snippet is taken back like a correction, but teaches nothing`() {
+        FluxPrefs(app).putSnippet("spr", "Springfield")
+        FluxPrefs(app).putSnippet("adr", "1 Main Street")
+        FluxPrefs(app).putSnippet("@@", "me@example.com")
+        startService()
+        open()
+        type("see teh spr ")
+        assertEquals("See the Springfield |", ed.toString())
+        val before = taught()
+        undo()
+        assertEquals("See the spr |", ed.toString())
+        assertEquals(before, taught())
+        undo()
+        assertEquals("See teh spr |", ed.toString())
+        cycle()
+        assertEquals("See the spr |", ed.toString())
+        cycle()
+        assertEquals("See the Springfield |", ed.toString())
+        assertEquals(before, taught())
+
+        for ((typed, there, back) in listOf(
+            Triple("adr ", "at 1 Main Street |", "at adr |"),
+            Triple("spr.", "at Springfield. |", "at spr. |"),
+            Triple("adr ok", "at 1 Main Street ok|", "at adr ok|"),
+            Triple("@@ ", "at me@example.com |", "at @@ |"),
+        )) {
+            open(text = "at ")
+            type(typed)
+            assertEquals(there, ed.toString())
+            undo()
+            assertEquals(back, ed.toString())
+            cycle()
+            assertEquals(there, ed.toString())
+            undo()
+            assertEquals(back, ed.toString())
+        }
+    }
+
+    @Test fun `a period that ended a sentence after all can be one in a word again`() {
+        for (word in listOf("hello", "dont")) {
+            startClean()
+            open()
+            type("$word.com")
+            val joined = ed.toString()
+            assertTrue(joined, joined.endsWith(".com|"))
+            undo()
+            val split = ed.toString()
+            assertTrue(split, split.endsWith(". Com|"))
+            cycle()
+            assertEquals(joined, ed.toString())
+            assertEquals("the word is still open", "com", ed.buffer.substring(ed.composingStart, ed.composingEnd))
+            undo()
+            assertEquals(split, ed.toString())
+            cycle()
+            type(" ")
+            assertEquals("${joined.dropLast(1)} |", ed.toString())
+        }
+    }
+
+    @Test fun `letters behind digits stay as typed`() {
+        for ((typed, there) in listOf("2nd" to "2nd", "10mg" to "10mg", "3pm" to "3pm", "3D" to "3D", "covid19s" to "covid19s", "5teh" to "5teh")) {
+            open(text = "the ")
+            type("$typed ")
+            assertEquals("the $there |", ed.toString())
+            type("teh ")
+            assertEquals("the $there the |", ed.toString())
+            open()
+            type("$typed wolrd ")
+            val first = there.replaceFirstChar { it.uppercase() }
+            assertEquals("$first world |", ed.toString())
+        }
+    }
+
+    @Test fun `a mark that goes leaves the space between the words`() {
+        for ((text, there) in listOf(
+            "I saw him. |today" to "I saw him |today",
+            "I saw him.| today" to "I saw him| today",
+            "foo.|bar" to "foo|bar",
+            "I (saw) |today" to "I (saw |today",
+        )) {
+            open()
+            report(500) { ed.set(text) }
+            deleteWord()
+            assertEquals(there, ed.toString())
+            undo()
+            assertEquals(text, ed.toString())
+            cycle()
+            assertEquals(there, ed.toString())
+            undo()
+            assertEquals(text, ed.toString())
+        }
+    }
+
+    @Test fun `a word that is ended in front of a space gets no second one`() {
+        for (end in listOf(this::undo, this::cycle)) {
+            startClean()
+            open()
+            report(500) { ed.set("I saw| today") }
+            type(" zylka")
+            val open = ed.toString()
+            assertEquals("I saw zylka| today", open)
+            end()
+            assertFalse("$ed", "  " in ed.toString().replace("|", ""))
+            assertTrue("$ed", ed.toString().endsWith("|today"))
+            if (end == this::undo) {
+                cycle()
+                assertEquals(open, ed.toString())
+                assertEquals("zylka", ed.buffer.substring(ed.composingStart, ed.composingEnd))
+                undo()
+                assertEquals("I saw zylka |today", ed.toString())
+            }
+        }
+    }
+
+    @Test fun `what the app has marked is not typed anew`() {
+        for ((typed, there) in listOf("s" to "Anna Smiths", "'s" to "Anna Smith's")) {
+            open(text = "hi Anna Smith")
+            val mark = StyleSpan(Typeface.BOLD)
+            ed.buffer.setSpan(mark, 3, 13, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            type(typed)
+            assertEquals("hi $there|", ed.toString())
+            assertEquals(3 to 13, ed.buffer.getSpanStart(mark) to ed.buffer.getSpanEnd(mark))
+            assertTrue("$typed ${ed.composingStart}", ed.composingStart == -1 || ed.composingStart >= 13)
+            type(" teh ")
+            assertEquals("hi $there the |", ed.toString())
+        }
+    }
+
+    @Test fun `up on a word that was typed anew is about that word`() {
+        for ((wrong, right) in listOf("zylla" to "zylka", "wrodl" to "wrong")) {
+            startClean()
+            open(text = "dear ")
+            type(wrong)
+            deleteWord()
+            type(right)
+            undo()
+            assertEquals("dear $right |", ed.toString())
+            // The same for a word that was finished.
+            open(text = "dear $wrong ")
+            deleteWord()
+            type(right)
+            undo()
+            assertEquals("dear $right |", ed.toString())
+        }
+        for (rest in listOf("fo", "fox")) {
+            open(text = "the quick brown ")
+            deleteWord()
+            type(rest)
+            undo()
+            assertEquals("the quick brown $rest|", ed.toString())
+        }
+    }
+
+    @Test fun `the first word gets its capital again after a swipe left`() {
+        open()
+        type("helo")
+        deleteWord()
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
+        type("teh ")
+        assertEquals("The |", ed.toString())
+    }
+
+    @Test fun `a letter that is faster than the app's new line starts a word`() {
+        open(field(TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, options = EditorInfo.IME_FLAG_NO_ENTER_ACTION))
+        type("one two")
+        assertEquals("One two|", ed.toString())
+        ed.isLate = true
+        enter()
+        type("on")
+        assertEquals("One two\nOn|", ed.toString())
+        type("e teh ")
+        assertEquals("One two\nOne the |", ed.toString())
+        // Back in the line before, a letter is part of its word again.
+        ed.isLate = false
+        enter()
+        report(500) { ed.set("One tw|\n") }
+        type("o ")
+        assertEquals("One two |\n", ed.toString())
     }
 
     @Test fun `swipe up does what the hint says before older changes`() {

@@ -346,7 +346,7 @@ class InputConnectionBridge {
     /** Convenience single-IPC wrapper for callers that don't already have a [SurroundingSnapshot]. */
     fun pullTrailingWordPrefixIntoComposing(ic: InputConnection?): Pair<String, String>? {
         val snap = getSurroundingSnapshot(ic, 96, 1) ?: return null
-        return pullTrailingWordPrefixFromSnapshot(ic, snap)
+        return if (endsWithMarkedWord(ic, snap.before)) null else pullTrailingWordPrefixFromSnapshot(ic, snap)
     }
 
     private fun isAsciiLetter(c: Char): Boolean = (c in 'a'..'z') || (c in 'A'..'Z')
@@ -386,6 +386,12 @@ class InputConnectionBridge {
         ic ?: return
         if (isRawField) return
         ic.setComposingText(text, 1)
+    }
+
+    /** The space behind the cursor goes, because a new one comes in front of it. */
+    fun takeSpaceBehind(ic: InputConnection): Boolean {
+        if (getCharAfterCursor(ic)?.let(::isSpaceOrNbsp) != true) return false
+        return ic.deleteSurroundingText(0, 1)
     }
 
     fun commitWord(ic: InputConnection?, word: String, appendSpace: Boolean) {
@@ -508,6 +514,12 @@ class InputConnectionBridge {
         }
     }
 
+    /** The word at the end of [before], which is the text before the cursor, belongs to a mention or the like. */
+    fun endsWithMarkedWord(ic: InputConnection?, before: String): Boolean {
+        val word = before.takeLastWhile { it.isLetter() || it == '\'' }
+        return word.isNotEmpty() && isMarkedByApp(ic, before.length, word.length)
+    }
+
     /**
      * Whether [before] ends in the middle of a word or behind one with letters that the engine does not know, such as "schö".
      * Not where words need no spaces between them.
@@ -589,7 +601,7 @@ class InputConnectionBridge {
         ic.beginBatchEdit()
         try {
             ic.finishComposingText()
-            val snap = getSurroundingSnapshot(ic, 96, 0) ?: return "" to ""
+            val snap = getSurroundingSnapshot(ic, 96, 1) ?: return "" to ""
             if (snap.hasSelection) {
                 val sel = ic.getSelectedText(0)?.toString() ?: ""
                 ic.commitText("", 1)
@@ -631,6 +643,14 @@ class InputConnectionBridge {
 
             val delLen = before.length - start
             val deleted = before.substring(start)
+            val isMarkBetweenWords = !isWordChar(lastCh) && end < before.length && start > 0 && isWordChar(before[start - 1]) &&
+                snap.after.firstOrNull()?.let(::isWordChar) == true
+            if (isMarkBetweenWords) {
+                // `I saw. |today`: the space after the mark is the only one between the words.
+                ic.deleteSurroundingText(delLen, 0)
+                ic.commitText(before.substring(end, end + 1), 1)
+                return before.substring(start, end) to before.substring(0, start) + before[end]
+            }
             if (delLen > 0) {
                 ic.deleteSurroundingText(delLen, 0)
             }

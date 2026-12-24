@@ -15,8 +15,9 @@ internal class BarNotices(
 
     override fun corrected(typed: String, word: String, others: List<String>) = signs.changed(word, typed)
     override fun changedBefore(old: String, new: String, typed: String?, word: String) = signs.changed(new, old)
-    override fun expanded(trigger: String, text: String) = signs.changed(text.quotedShort(), "")
-    override fun endedSentence() = signs.clear()
+    override fun expanded(trigger: String, text: String, canTakeBack: Boolean) =
+        signs.changed(text.quotedShort(), if (canTakeBack) trigger else "")
+    override fun endedSentence() = signs.settle()
     override fun tookBack(word: String, isLearned: Boolean) = signs.tookBack(word)
     override fun tookBackBefore(word: String, typed: String?) = signs.tookBack(word)
     override fun tookBackSentenceEnd() = signs.clear()
@@ -35,5 +36,6 @@ internal class BarNotices(
     /** Sym and V do that. */
     override fun offerPaste(label: String, isCode: Boolean) {}
     override fun offerNextWord(word: String) = signs.nextWord(word)
+    override fun settle() = signs.settle()
     override fun clear() = signs.clear()
 }

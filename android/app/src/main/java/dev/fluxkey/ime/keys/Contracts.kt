@@ -138,6 +138,9 @@ internal interface Signs {
 
     /** Something only the user can put right. */
     fun fault(text: String)
+
+    /** What was said last can no longer be taken back, or not next. */
+    fun settle()
     fun clear()
 }
 

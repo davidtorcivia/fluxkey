@@ -300,6 +300,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         override fun nextWord(word: String?) = say { it.nextWord(word) }
         override fun waiting(mark: KeyMark?, isLocked: Boolean) = say { it.waiting(mark, isLocked) }
         override fun line(state: LineState?) = say { it.line(state) }
+        override fun settle() = say { it.settle() }
         override fun clear() = say { it.clear() }
         override fun fault(text: String) {
             faultText = text

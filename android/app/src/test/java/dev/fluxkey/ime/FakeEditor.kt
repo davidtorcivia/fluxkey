@@ -26,6 +26,10 @@ class FakeEditor(context: Context, text: String = "", private val queued: Boolea
     val actions = ArrayList<Int>()
     var clip = ""
 
+    /** A key that the keyboard sends takes effect only with the next edit, but before it. */
+    var isLate = false
+    private val lateKeys = ArrayList<KeyEvent>()
+
     /** Whether it can copy and the like. */
     var hasMenu = true
 
@@ -36,6 +40,9 @@ class FakeEditor(context: Context, text: String = "", private val queued: Boolea
     private var isApplying = false
 
     private fun edit(step: () -> Unit): Boolean {
+        val late = lateKeys.toList()
+        lateKeys.clear()
+        late.forEach(::key)
         if (queued && batchDepth > 0 && !isApplying) waiting += step else step()
         return true
     }
@@ -72,6 +79,7 @@ class FakeEditor(context: Context, text: String = "", private val queued: Boolea
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action == KeyEvent.ACTION_DOWN) keys.add(event.keyCode)
             keyEvents += event
+            if (isLate) lateKeys += event
             return true
         }
         override fun performEditorAction(actionCode: Int): Boolean {
