@@ -2457,6 +2457,155 @@ open class FluxKeyImeServiceTest {
         assertEquals("maria th ecat |", ed.toString())
     }
 
+    @Test fun `words with letters that the engine does not know stay as typed`() {
+        for ((typed, want) in listOf(
+            "schön " to "schön |", "élan " to "élan |", "naïve " to "naïve |", "Ärger " to "Ärger |", "ÉLAN " to "ÉLAN |",
+            "привет " to "привет |", "teh schön teh " to "the schön the |", "schönteh, wrold " to "schönteh, world |",
+            "l'été " to "l'été |",
+        )) {
+            open(text = "so ")
+            for (c in typed) if (c.isLetter() || c == ' ') press(c.toString()) else symbol(c.toString())
+            assertEquals("so $want", ed.toString())
+        }
+        startClean()
+        open()
+        press("élan ")
+        assertEquals("Élan |", ed.toString())
+        press("vital  ")
+        assertEquals("Élan vital. |", ed.toString())
+        assertEquals(emptyList<String>(), learnedWords())
+
+        // Backspace, and on from there.
+        open(text = "so ")
+        press("schönw")
+        backspace()
+        press("eteh ")
+        assertEquals("so schöneteh |", ed.toString())
+        repeat(7) { backspace() }
+        assertEquals("so sch|", ed.toString())
+        press("öntn ")
+        assertEquals("so schöntn |", ed.toString())
+        deleteWord()
+        assertEquals("so |", ed.toString())
+        undo()
+        assertEquals("so schöntn |", ed.toString())
+        open(text = "so schö")
+        press("teh wrold ")
+        assertEquals("so schöteh world |", ed.toString())
+        // Up to there the word is known.
+        open(text = "so ")
+        press("tehö")
+        repeat(2) { backspace() }
+        press("h ")
+        assertEquals("so the |", ed.toString())
+        // Behind it, an older change goes back as usual.
+        open(text = "so ")
+        press("wrold schön ")
+        undo()
+        assertEquals("so wrold schön |", ed.toString())
+        cycle()
+        assertEquals("so world schön |", ed.toString())
+        // Where words need no spaces, a new one begins.
+        open(text = "\u4F60\u597D")
+        press("teh ")
+        assertEquals("\u4F60\u597Dthe |", ed.toString())
+    }
+
+    @Test fun `a letter that is held becomes a capital`() {
+        startClean()
+        open(text = "my ")
+        press("z")
+        ed.batches.clear()
+        ime.changeHeldLetter()
+        assertEquals("my Z|", ed.toString())
+        press("ylka ")
+        assertEquals("my Zylka |", ed.toString())
+        undo()
+        assertEquals("the capital is the user's", listOf("Zylka"), learned())
+        open(text = "in ")
+        press("zylka ")
+        assertEquals("in Zylka |", ed.toString())
+
+        // Automatic at the start, and then meant.
+        startClean()
+        open()
+        press("z")
+        ime.changeHeldLetter()
+        press("orbl")
+        undo()
+        press("is ")
+        assertEquals(listOf("Zorbl"), learned())
+
+        // The engine knows as well.
+        open(text = "my ")
+        press("iph")
+        ime.changeHeldLetter()
+        assertEquals("my ipH|", ed.toString())
+        assertEquals("ipH", engine.pushApostrophe().first.dropLast(1))
+
+        // Only the last letter, and only once.
+        for (between in listOf({ backspace() }, { symbol("-") }, { space() }, { ime.changeHeldLetter() })) {
+            open(text = "my ")
+            press("ab")
+            between()
+            val now = ed.toString()
+            ime.changeHeldLetter()
+            assertEquals(now, ed.toString())
+        }
+        open(text = "my ")
+        press("schö")
+        ime.changeHeldLetter()
+        assertEquals("my schÖ|", ed.toString())
+        press("n")
+        ime.changeHeldLetter()
+        press("e ")
+        assertEquals("my schÖNe |", ed.toString())
+        open(username())
+        press("ab")
+        ime.changeHeldLetter()
+        assertEquals("aB|", ed.toString())
+    }
+
+    @Test fun `a letter that is held becomes a sign`() {
+        for ((text, typed, sign, want) in listOf(
+            listOf("so ", "a", "@", "so @|"),
+            listOf("so ", "teha", ",", "so the, |"),
+            listOf("so ", "teha", "@", "so teh@|"),
+            listOf("", "a", "(", "(|"),
+            listOf("so ", "schön", "?", "so schö? |"),
+        )) {
+            open(text = text)
+            press(typed)
+            ime.changeHeldLetter(sign)
+            assertEquals(want, ed.toString())
+        }
+        // A sentence still begins.
+        open()
+        press("a")
+        ime.changeHeldLetter("(")
+        press("hello")
+        assertEquals("(Hello|", ed.toString())
+        // As if the sign had been typed right away.
+        for (before in listOf("hello:", "hello :", "hello;", "hello.", "hello, ", "till 5 p.m.", "he said \"hello,", "see example.")) {
+            for (sign in listOf(")", "-", "/", "\"", "'", "?")) {
+                open()
+                type(before + sign)
+                val want = ed.toString()
+                for (letter in listOf("a", "ö")) {
+                    open()
+                    type(before)
+                    press(letter)
+                    ime.changeHeldLetter(sign)
+                    assertEquals(want, ed.toString())
+                }
+            }
+        }
+        open(username(), "ab")
+        press("c")
+        ime.changeHeldLetter("4")
+        assertEquals("ab4|", ed.toString())
+    }
+
     @Test fun `the next word is offered without a view`() {
         startWithoutView()
         open()

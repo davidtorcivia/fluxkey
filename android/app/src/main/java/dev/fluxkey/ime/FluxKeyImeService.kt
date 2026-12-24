@@ -97,6 +97,19 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     /** The keyboard itself gave the word being typed its capital. */
     private var isCapitalAuto = false
 
+    /** The letter typed last, and how things stood before it. */
+    private class LastLetter(
+        val char: Char,
+        val push: (LetterCase) -> String,
+        val action: LastAction,
+        val mark: MarkSpacing?,
+        val autoShift: ShiftMode?,
+    ) {
+        /** The [contextEpoch] for which it is the last thing that happened. */
+        var epoch = -1L
+    }
+    private var lastLetter: LastLetter? = null
+
     private sealed class HudAction {
         data object None : HudAction()
         data object CycleCandidate : HudAction()
@@ -706,8 +719,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     /**
-     * A letter from any source.
+     * A letter from any source. If it is not one of a to z, the engine does not get it, and the word stays as it is typed.
      *
+     * @param char in lower case.
      * @param ownCase the case it was typed in, if the source knows. Otherwise the shift key decides, which may have turned
      * itself on.
      * @param push gives the letter to the engine and returns the word so far. Not every letter gets there.
@@ -715,6 +729,38 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     internal fun typeLetter(char: Char, timeMs: Long, ownCase: LetterCase? = null, push: (LetterCase) -> String) {
         val ic = currentInputConnection ?: return
         if (dictation != null) endDictationNow()
+        val letter = LastLetter(char, push, lastAction, currentMark(), shift.takeIf { shiftIsAuto })
+        writeLetter(ic, char, timeMs, ownCase, push)
+        lastLetter = letter.also { it.epoch = contextEpoch }
+    }
+
+    /** The letter that was just written becomes a capital, or [sign] instead of it. Not if anything has happened since. */
+    internal fun changeHeldLetter(sign: String? = null) {
+        val ic = currentInputConnection ?: return
+        val letter = lastLetter?.takeIf { it.epoch == contextEpoch } ?: return
+        lastLetter = null
+        val mark = currentMark()
+        contextEpoch++
+        if (activeRawWord.isEmpty()) {
+            val new = if (sign == null) letter.char.uppercase() else ""
+            if (!withInternalEdit { icBridge.replaceBeforeCursor(ic, letter.char.toString(), new, "") }) return
+        } else {
+            val (rest, _) = engine.popTap()
+            if (sign == null && activeRawWord.length == 1) isCapitalAuto = false
+            showTypedWord(ic, mark, if (sign == null) letter.push(LetterCase.SHIFT) else rest)
+        }
+        haptics.tap()
+        if (sign == null) return
+        if (activeRawWord.isEmpty()) {
+            // As if there had been no letter.
+            lastAction = letter.action
+            markSpacing = letter.mark?.also { it.epoch = contextEpoch }
+            letter.autoShift?.let(::setShift)
+        }
+        onSymbolTap(sign)
+    }
+
+    private fun writeLetter(ic: InputConnection, char: Char, timeMs: Long, ownCase: LetterCase?, push: (LetterCase) -> String) {
         var letterCase = ownCase ?: when {
             shift == ShiftMode.LOWER -> LetterCase.LOWER
             icBridge.capsEveryLetter || shift == ShiftMode.ONE_SHOT && shiftIsAuto -> LetterCase.AUTO
@@ -737,6 +783,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             withInternalEdit { ic.commitText((if (letterCase == LetterCase.LOWER) char else char.uppercaseChar()).toString(), 1) }
             return
         }
+        if (char !in 'a'..'z') {
+            if (activeRawWord.isNotEmpty()) commitAsTyped(ic, appendSpace = false)
+            markSpacing = null
+            midWordRawEdit = true
+        }
         if (activeRawWord.isEmpty()) {
             isWordLiteral = false
             composingStart = -1
@@ -750,7 +801,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             isInFrontOfWord = snap?.after?.firstOrNull()?.let { it.isLetter() || it == '\'' } == true
             val isBehindWord = snap?.before?.lastOrNull()?.let { it.isLetterOrDigit() || it == '\'' } == true
             if (isInFrontOfWord && isBehindWord ||
-                snap != null && (filledText.isContinuedAfter(snap.before) || continuesAddress(snap.before))
+                snap != null && (filledText.isContinuedAfter(snap.before) || continuesAddress(snap.before) ||
+                    icBridge.endsWithForeignWord(snap.before))
             ) {
                 midWordRawEdit = true
                 engine.discardPendingObs()
