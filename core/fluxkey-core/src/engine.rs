@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use crate::brain::{alpha_key, has_inner_capital, BrainSnapshot, PersonalBrain};
+use crate::brain::{alpha_key, has_inner_capital, BrainSnapshot, PersonalBrain, Taught};
 use crate::decoder::{picked_up_casing, LatticeSlot, WordDecoder, LATTICE_HISTORY};
 use crate::lexicon::Lexicon;
 use crate::lm::HybridLanguageModel;
@@ -133,6 +133,9 @@ pub struct FluxKeyEngine {
     /// The newest word if the user went back to change it. What they type in its place says what was
     /// wrong with it.
     taken_back: Option<TakenBack>,
+    /// What was known about the word that the user taught last, and how it stands in the text. None once anything
+    /// else was learned.
+    before_taught: Option<(Taught, String)>,
     /// What the language model gets to see. Stays empty in private fields.
     before: TextBefore,
     pub model: ModelLink,
@@ -182,6 +185,7 @@ impl FluxKeyEngine {
             edited_stands: false,
             deleted_slots: Vec::with_capacity(10),
             taken_back: None,
+            before_taught: None,
             before: TextBefore::default(),
             model: ModelLink::default(),
             incognito: false,
@@ -204,6 +208,7 @@ impl FluxKeyEngine {
         self.edited_obs = None;
         self.deleted_slots.clear();
         self.taken_back = None;
+        self.before_taught = None;
         self.before.set("");
         self.post(false);
         // Learning may have been interrupted before it flagged the change.
@@ -332,6 +337,7 @@ impl FluxKeyEngine {
     pub fn install_brain(&mut self, snapshot: BrainSnapshot) {
         let from_1_10 = snapshot.from_1_10;
         self.brain.install(snapshot, &mut self.spatial);
+        self.before_taught = None;
         if from_1_10 {
             // Learned from use because that lexicon lacked them. This one knows how they are written.
             let listed = |key: &str, word: &str| {
@@ -401,6 +407,7 @@ impl FluxKeyEngine {
     /// Lock out ALL personal learning (`session_cache`, n-grams, stats, spatial)
     /// when inside password or `IME_FLAG_NO_PERSONALIZED_LEARNING` incognito fields!
     pub fn set_incognito(&mut self, incognito: bool) {
+        self.before_taught = None;
         if incognito && !self.incognito {
             // Set the flag before learning the last public word: if that panicked, the private field
             // must not be left with learning still enabled.
@@ -617,6 +624,7 @@ impl FluxKeyEngine {
     }
 
     pub fn remove_anti_correction(&mut self, raw: &str, rejected: &str) -> bool {
+        self.before_taught = None;
         self.brain.remove_anti_correction(raw, rejected)
     }
 
@@ -840,6 +848,7 @@ impl FluxKeyEngine {
             if obs.counted {
                 return;
             }
+            self.before_taught = None;
             let corrected = !obs.raw_literal.eq_ignore_ascii_case(&obs.word);
             let unknown_literal = !self.is_learnable(&obs.raw_literal)
                 && !self.lexicon.misspellings.contains_key(&alpha_key(&obs.raw_literal));
@@ -881,6 +890,7 @@ impl FluxKeyEngine {
     /// corrected like that. Any other word may be right for them next time.
     fn learn_swipe(&mut self, obs: &PendingBrainObs) {
         let Some(from) = &obs.swiped_from else { return };
+        self.before_taught = None;
         if obs.word.eq_ignore_ascii_case(&obs.raw_literal) {
             self.brain.record_anti_correction(&obs.raw_literal, from, obs.prev1.as_deref());
         } else {
@@ -1012,6 +1022,7 @@ impl FluxKeyEngine {
         if raw.strip_suffix("'s").is_some_and(|stem| old.word.eq_ignore_ascii_case(stem)) {
             return false;
         }
+        self.before_taught = None;
         self.brain.doubt_learned(&old.word);
         let same_keys = raw.eq_ignore_ascii_case(&old.raw_literal);
         if same_keys {
@@ -1033,6 +1044,7 @@ impl FluxKeyEngine {
         }
         let alpha = alpha_key(&wanted);
         if picked_up_casing(&alpha, &self.lexicon, &self.brain).is_some() {
+            self.before_taught = None;
             let casing = self.common_spelling(&alpha).unwrap_or(wanted);
             let listed = self.lexicon.lookup_alpha(&alpha).is_some_and(|found| found.1 == casing);
             self.brain.set_casing(&alpha, &casing, listed);
@@ -1286,21 +1298,18 @@ impl FluxKeyEngine {
         let rejected = Some(rejected).filter(|r| !r.eq_ignore_ascii_case(&raw_cased));
 
         // Don't learn unmerged 2-word pairs (`"for get"`) as a single learned word; only penalize merge.
-        // Never persist anything to PersonalBrain in password / incognito fields!
-        if !self.incognito {
+        let word = self.without_auto_capital(&raw_cased, &by_hand);
+        self.teach(&raw_cased, &raw_cased, |brain| {
             if is_case_only {
-                self.brain.keep_capitals(&raw_cased);
-                if let Some(rej) = rejected {
-                    self.brain.record_anti_correction(&raw_cased, rej, prev_word.as_deref());
-                }
+                brain.keep_capitals(&raw_cased);
             } else if !raw_cased.contains(' ') {
-                let word = self.without_auto_capital(&raw_cased, &by_hand);
-                self.brain.learn_word(&word, rejected, prev_word.as_deref());
-            } else if let Some(rej) = rejected {
-                self.brain
-                    .record_anti_correction(&raw_cased, rej, prev_word.as_deref());
+                brain.learn_word(&word, rejected, prev_word.as_deref());
+                return;
             }
-        }
+            if let Some(rej) = rejected {
+                brain.record_anti_correction(&raw_cased, rej, prev_word.as_deref());
+            }
+        });
         let slot = &mut self.decoder.lattice[at];
         slot.committed = raw_cased.clone();
         slot.user_locked = true;
@@ -1351,11 +1360,31 @@ impl FluxKeyEngine {
         self.post(false);
         if by_user && !self.incognito {
             let before = self.decoder.preceding_words(skip + word_count(&old)).0;
-            self.brain.record_anti_correction(&keys, &new, before.as_deref());
+            self.teach(&keys, &old, |brain| brain.record_anti_correction(&keys, &new, before.as_deref()));
             self.brain.stats.record_revert();
         }
         let with_rest = |words: String| if rest.is_empty() { words } else { format!("{words} {rest}") };
         Some((with_rest(new), with_rest(old)))
+    }
+
+    /// The user taught something about `typed`, by their own hand, and now `word` stands there. Never in private fields.
+    fn teach(&mut self, typed: &str, word: &str, change: impl FnOnce(&mut PersonalBrain)) {
+        if !self.incognito {
+            self.before_taught = Some((self.brain.taught(typed), word.to_string()));
+            change(&mut self.brain);
+        }
+    }
+
+    /// The user takes back what they taught last, which is what all calls that say so learn by the user's own hand:
+    /// their words, spellings and rejected corrections are exactly as they were before. Nothing happens if anything
+    /// else was learned since.
+    pub fn take_back_learning(&mut self) {
+        let Some((before, word)) = self.before_taught.take() else { return };
+        // It does not stand there any more either.
+        let is_gone = |obs: &mut PendingBrainObs| obs.word.eq_ignore_ascii_case(&word);
+        self.pending_obs.take_if(is_gone);
+        self.edited_obs.take_if(is_gone);
+        self.brain.restore_taught(before);
     }
 
     /// How to learn `typed`. A capital that the keyboard added says nothing, so there the known casing counts.
@@ -1399,9 +1428,9 @@ impl FluxKeyEngine {
         if let Some(p) = &mut self.edited_obs {
             p.word = restored_prev_word.to_string();
         }
-        if by_user && !self.incognito {
+        if by_user {
             let before = self.decoder.preceding_words(skip + 1).0;
-            self.brain.record_anti_correction(&raw, &undone, before.as_deref());
+            self.teach(&raw, restored_prev_word, |brain| brain.record_anti_correction(&raw, &undone, before.as_deref()));
         }
     }
 
@@ -1417,20 +1446,39 @@ impl FluxKeyEngine {
     /// Learn an arbitrary word directly (e.g., Swipe Up on a word or from Settings).
     /// Blocked while `incognito == true` so private fields never persist words!
     pub fn learn_word_explicit(&mut self, word: &str) {
-        if self.incognito {
-            return;
-        }
         let is_typed = !self.decoder.is_empty() && self.decoder.raw_literal(&self.spatial) == word;
         if is_typed && self.decoder.has_late_shift() && self.lexicon.lookup_alpha(&alpha_key(word)).is_some() {
-            self.brain.keep_capitals(word);
+            self.teach(word, word, |brain| brain.keep_capitals(word));
             return;
         }
         let by_hand = if is_typed { self.decoder.typed_by_hand(&self.spatial) } else { word.to_string() };
-        let word = self.without_auto_capital(word, &by_hand);
-        self.brain.learn_word(&word, None, None);
+        self.learn_as_typed(word, &by_hand);
+    }
+
+    fn learn_as_typed(&mut self, typed: &str, by_hand: &str) {
+        let word = self.without_auto_capital(typed, by_hand);
+        self.teach(typed, typed, |brain| brain.learn_word(&word, None, None));
+    }
+
+    /// The user wants `word` as it stands in the text, but the engine no longer has it at hand. Without `is_by_hand`
+    /// the keyboard made its first letter a capital, or all of them.
+    pub fn learn_late(&mut self, word: &str, is_by_hand: bool) {
+        let is_upper = |c: &u8| c.is_ascii_uppercase();
+        let two_capitals = word.as_bytes().split_at_checked(2).is_some_and(|(front, rest)| {
+            front.iter().all(is_upper) && !rest.is_empty() && !rest.iter().any(is_upper)
+        });
+        if is_by_hand && two_capitals && self.lexicon.lookup_alpha(&alpha_key(word)).is_some_and(|f| f.1 != word) {
+            // `THe` says nothing about `the`.
+            self.teach(word, word, |brain| brain.keep_capitals(word));
+            return;
+        }
+        let first = word.chars().next().map_or(0, char::len_utf8);
+        let auto = if is_by_hand { 0 } else if has_lower(word) { first } else { word.len() };
+        self.learn_as_typed(word, &format!("{}{}", word[..auto].to_ascii_lowercase(), &word[auto..]));
     }
 
     pub fn forget_word_explicit(&mut self, word: &str) -> bool {
+        self.before_taught = None;
         self.brain.forget_word(word)
     }
 

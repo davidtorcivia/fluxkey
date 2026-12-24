@@ -147,6 +147,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeRevertAndLearn(handle: Long): String
         @JvmStatic private external fun nativeTakeBackPrevious(handle: Long): String
         @JvmStatic private external fun nativeLearnWord(handle: Long, word: String)
+        @JvmStatic private external fun nativeLearnLate(handle: Long, word: String, isByHand: Boolean)
+        @JvmStatic private external fun nativeTakeBackLearning(handle: Long)
         @JvmStatic private external fun nativeForgetWord(handle: Long, word: String): Boolean
         @JvmStatic private external fun nativeIsUsuallyLowerCase(handle: Long, word: String): Boolean
         @JvmStatic private external fun nativeRemoveAntiCorrection(handle: Long, raw: String, rejected: String): Boolean
@@ -373,7 +375,8 @@ class NativeEngine : BrainCodec, AutoCloseable {
      * Takes back the newest change of a finished word: of the last one, or of the one before it. The word being typed stays.
      * Returns what stands in the text now and what has to stand there, both up to the end of the last finished word, or null
      * if there is nothing to take back: `quick brown` and `quikc brown`. A word that is the same in both is only there to
-     * find the place. The engine already goes by the second, so if the text cannot be changed, tell it the context again.
+     * find the place. A moved space is one change of two words: `you can sleep` and `yo ucan sleep`. The engine already goes
+     * by the second, so if the text cannot be changed, tell it the context again.
      */
     fun takeBackPrevious(): Pair<String, String>? = withHandle(null) {
         val res = nativeTakeBackPrevious(it)
@@ -382,6 +385,18 @@ class NativeEngine : BrainCodec, AutoCloseable {
     }
 
     fun learnWord(word: String) = withHandle(Unit) { nativeLearnWord(it, word) }
+
+    /**
+     * Learns a word that the engine no longer has at hand, as it stands in the text. Without [isByHand] the keyboard made its
+     * first letter a capital, or all of them.
+     */
+    fun learnLate(word: String, isByHand: Boolean) = withHandle(Unit) { nativeLearnLate(it, word, isByHand) }
+
+    /**
+     * The user takes back what they taught last with one of the calls that learn by their own hand: the words, spellings and
+     * rejected corrections are exactly as before. Does nothing if anything else was learned since.
+     */
+    fun takeBackLearning() = withHandle(Unit) { nativeTakeBackLearning(it) }
     fun forgetWord(word: String): Boolean = withHandle(false) { nativeForgetWord(it, word) }
 
     /** Whether [word] has a capital only because it begins a sentence. False if it is unknown: it can be a name. */

@@ -743,6 +743,28 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLearnWord(
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLearnLate(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    word: jstring,
+    is_by_hand: jboolean,
+) {
+    let w = from_jstring(env, word);
+    let is_by_hand = is_by_hand != JNI_FALSE;
+    with_engine(handle, (), |eng| eng.learn_late(&w, is_by_hand));
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeTakeBackLearning(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) {
+    with_engine(handle, (), |eng| eng.take_back_learning());
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeSetSnippet(
     env: *mut JNIEnv,
     _cls: jclass,

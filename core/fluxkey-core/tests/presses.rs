@@ -514,3 +514,146 @@ fn a_private_field_forgets_what_was_taken_back() {
     t.e.set_incognito(false);
     assert_eq!(t.fresh().word("quikc").committed, "quick");
 }
+
+/// The user's words and rejected corrections, all of them.
+fn taught(t: &Typist) -> (Vec<String>, Vec<String>) {
+    let sorted = |mut all: Vec<String>| {
+        all.sort();
+        all
+    };
+    let brain = &t.e.brain;
+    (
+        sorted(brain.learned_words.iter().map(|w| format!("{w:?}")).collect()),
+        sorted(brain.anti_corrections.iter().map(|a| format!("{a:?}")).collect()),
+    )
+}
+
+#[test]
+fn what_the_user_taught_last_can_be_taken_back() {
+    fn up(t: &mut Typist) {
+        t.e.revert_and_learn_last().unwrap();
+    }
+    fn up_later(t: &mut Typist) {
+        t.e.take_back_previous().unwrap();
+    }
+    let nothing = |_: &mut Typist| {};
+    // What is typed, what the user does then, and the word that this is about.
+    type Do = fn(&mut Typist);
+    let ways: [(Do, Do, &str); 10] = [
+        (|t| drop(t.word("quikc")), up, "quikc"),
+        (|t| drop(t.word("mczorb")), up, "mczorb"),
+        (|t| drop(t.word("THe")), up, "THe"),
+        (|t| drop((t.text("a quikc brown"), t.keys("fo"))), up_later, "quikc"),
+        (|t| drop((t.text("yo ucan"), t.keys("fo"))), up_later, "yo ucan"),
+        (|t| drop(t.text("yo ucan sleep")), up_later, "yo ucan"),
+        (|t| drop(with_second_look(t)), up_later, ""),
+        (nothing, |t| t.e.learn_word_explicit("McZorb"), "mczorb"),
+        (nothing, |t| t.e.learn_late("Quikc", false), "quikc"),
+        (nothing, |t| t.e.learn_late("THe", true), "THe"),
+    ];
+    for (i, (typed, teach, word)) in ways.into_iter().enumerate() {
+        for taught_before in [false, true] {
+            let mut t = Typist::new();
+            t.e.learn_word_explicit("McZorb");
+            typed(&mut t);
+            if taught_before && !word.is_empty() {
+                t.e.brain.learn_word(word, Some("quack"), Some("a"));
+                t.e.brain.learned_words.values_mut().for_each(|w| w.pinned = false);
+                t.e.brain.keep_capitals(&word.to_uppercase());
+            }
+            let before = taught(&t);
+            teach(&mut t);
+            assert_ne!(taught(&t), before, "{i}");
+            t.e.take_back_learning();
+            assert_eq!(taught(&t), before, "{i}");
+            // The way it was typed is not in the text any more, so nothing of it is learned later.
+            t.e.flush_pending_observation();
+            assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "{i}");
+            assert!(t.e.brain.unknown_words.get(word).is_none_or(|u| u.kept == 0), "{i}");
+            t.e.take_back_learning();
+            assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "only once: {i}");
+        }
+    }
+}
+
+#[test]
+fn only_the_newest_learning_is_taken_back() {
+    let mut t = Typist::new();
+    t.e.learn_word_explicit("zorbix");
+    t.e.learn_word_explicit("mczorb");
+    t.e.take_back_learning();
+    t.e.take_back_learning();
+    assert_eq!(taught(&t).0.len(), 1);
+    t.e.take_back_learning();
+    assert!(t.e.brain.learned_words.contains_key("zorbix"));
+
+    // Something else was learned since: a word that stayed, one that was forgotten, one in a file.
+    type Do = fn(&mut Typist);
+    t.word("quikc");
+    t.e.revert_and_learn_last();
+    let others: [Do; 4] = [
+        |t| drop((t.word("hello"), t.word("there"))),
+        |t| assert!(t.e.forget_word_explicit("zorbix")),
+        |t| assert!(t.e.remove_anti_correction("quikc", "quick")),
+        |t| {
+            let saved = t.e.save_brain_bytes();
+            t.e.load_brain_bytes(&saved).unwrap();
+        },
+    ];
+    for other in others {
+        t.e.learn_word_explicit("mczorb");
+        other(&mut t);
+        t.e.take_back_learning();
+        assert!(t.e.brain.learned_words.contains_key("mczorb"));
+    }
+
+    t.e.learn_word_explicit("quikc");
+    t.e.set_incognito(true);
+    t.e.learn_late("zylka", true);
+    t.e.take_back_learning();
+    t.e.set_incognito(false);
+    t.e.take_back_learning();
+    assert!(t.e.brain.learned_words.contains_key("quikc"));
+    assert!(!t.e.brain.learned_words.contains_key("zylka"));
+}
+
+#[test]
+fn a_word_that_is_gone_is_learned_like_one_that_is_there() {
+    // How it stands in the text, whether the user made the capitals, and how it is learned.
+    for (word, is_by_hand, want) in [
+        ("London", false, "London"),
+        ("London", true, "London"),
+        ("Zylka", false, "zylka"),
+        ("Zylka", true, "Zylka"),
+        ("zylka", true, "zylka"),
+        ("McZorb", true, "McZorb"),
+        ("NASA", false, "NASA"),
+        ("ZYLKA", false, "zylka"),
+        ("Hello", false, "hello"),
+        ("", false, ""),
+        ("\u{c9}t\u{e9}", false, "\u{c9}t\u{e9}"),
+    ] {
+        let mut t = Typist::new();
+        t.e.learn_late(word, is_by_hand);
+        let learned: Vec<&str> = t.e.brain.learned_words.values().map(|w| w.canonical.as_str()).collect();
+        assert_eq!(learned.join(" "), want, "{word}");
+        assert!(t.e.brain.learned_words.values().all(|w| w.pinned));
+    }
+    // As the engine does it while it still has the word.
+    for word in ["London", "Zylka"] {
+        let mut t = Typist::new();
+        for (i, c) in word.chars().enumerate() {
+            let case = if i == 0 { LetterCase::Auto } else { LetterCase::Lower };
+            t.now += GAP;
+            t.e.push_press(c, t.now, case, false);
+        }
+        t.e.learn_word_explicit(word);
+        let mut late = Typist::new();
+        late.e.learn_late(word, false);
+        assert_eq!(taught(&t), taught(&late));
+    }
+    let mut t = Typist::new();
+    t.e.learn_late("THe", true);
+    assert_eq!(t.word("THe").committed, "THe");
+    assert_eq!(t.word("the").committed, "the");
+}

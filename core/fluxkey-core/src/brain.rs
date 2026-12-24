@@ -69,6 +69,14 @@ pub struct UnknownWord {
     pub after: u64,
 }
 
+/// All that the user's words and rejected corrections say about one word, or about two typed as `typed`.
+#[derive(Debug, Clone)]
+pub struct Taught {
+    pub typed: String,
+    learned: Option<LearnedWord>,
+    rejected: Vec<((String, String, u64), f32)>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TypingStats {
     pub total_words: u64,
@@ -407,6 +415,27 @@ impl PersonalBrain {
             self.dirty = true;
         }
         changed
+    }
+
+    pub fn taught(&self, typed: &str) -> Taught {
+        let rejected = self.anti_corrections.iter().filter(|(rule, _)| rule.0.eq_ignore_ascii_case(typed));
+        Taught {
+            typed: typed.to_string(),
+            learned: self.learned_words.get(&alpha_key(typed)).cloned(),
+            rejected: rejected.map(|(rule, &penalty)| (rule.clone(), penalty)).collect(),
+        }
+    }
+
+    /// Everything about that word is as it was `before`.
+    pub fn restore_taught(&mut self, before: Taught) {
+        let key = alpha_key(&before.typed);
+        match before.learned {
+            Some(word) => self.learned_words.insert(key, word),
+            None => self.learned_words.remove(&key),
+        };
+        self.anti_corrections.retain(|rule, _| !rule.0.eq_ignore_ascii_case(&before.typed));
+        self.anti_corrections.extend(before.rejected);
+        self.dirty = true;
     }
 
     /// The user wants `typed` with exactly these capitals when they type them. That says nothing about how the word
