@@ -391,12 +391,12 @@ class EmojiPanelTest {
         val s = rig.view.emojiSearch
         rig.draw()
         println("V4 open=${s.results.take(5)}")
-        val r = s.itemRects[3]
+        val r = RectF().also { s.itemBounds(3, it) }
         s.append('x'); s.deleteLast()
         println("V4 after=${s.results.take(5)}")
         rig.view.setMode(KeyboardMode.EMOJI); rig.view.enterEmojiSearch(); rig.draw()
         rig.tap(r.centerX(), r.centerY())
-        println("V4 tap itemCount=${s.itemCount} edits=${rig.listener.edits}")
+        println("V4 tap results=${s.results.size} edits=${rig.listener.edits}")
     }
 
     @Test fun v1bShrug() {

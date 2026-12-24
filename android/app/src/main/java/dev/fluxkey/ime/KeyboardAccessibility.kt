@@ -50,6 +50,13 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         sendEvent(HOST, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE)
     }
 
+    /** A swipe opened another page of the emoji panel. */
+    fun onCategoryTurned() {
+        if (!isEnabled) return
+        onContentChanged()
+        announce(describe(GRID))
+    }
+
     fun onModeChanged(mode: KeyboardMode) {
         if (isEnabled) announce(KeySpeech.mode(mode))
     }
@@ -137,9 +144,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
                 add(VOICE_DONE)
             }
             kb.emojiSearch.isActive -> {
-                kb.emojiSearch.place()
                 add(SEARCH_QUERY)
-                for (i in 0 until kb.emojiSearch.itemCount) add(SEARCH_ITEM + i)
+                if (kb.emojiSearch.results.isNotEmpty()) add(SEARCH_LIST)
                 add(SEARCH_CLOSE)
             }
             isHudReadable() -> {
@@ -166,6 +172,11 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
     private fun visibleCellIds(): List<Int> {
         val panel = kb.emojiPanel
         return panel.currentList().indices.filter { panel.cellBounds(it, tmpRectF) }.map(::cellId)
+    }
+
+    private fun visibleMatchIds(): List<Int> {
+        kb.emojiSearch.place()
+        return kb.emojiSearch.results.indices.filter { kb.emojiSearch.itemBounds(it, tmpRectF) }.map { SEARCH_ITEM + it }
     }
 
     private fun contains(id: Int): Boolean = id == HOST || boundsOf(id, tmpRectF)
@@ -231,13 +242,13 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
                 kb.hud.place()
                 if (id == HUD) kb.hud.rect else kb.hud.emojiRect.takeIf { kb.hud.emoji != null }
             }
-            SEARCH_QUERY, SEARCH_CLOSE, in SEARCH_ITEM until TAB_SEARCH -> if (!kb.emojiSearch.isActive) null else {
+            SEARCH_QUERY, SEARCH_CLOSE, SEARCH_LIST, in SEARCH_ITEM until CELL -> if (!kb.emojiSearch.isActive) null else {
                 kb.emojiSearch.place()
                 when (id) {
                     SEARCH_QUERY -> kb.emojiSearch.queryRect
                     SEARCH_CLOSE -> kb.emojiSearch.closeRect
-                    else -> kb.emojiSearch.itemRects.getOrNull(id - SEARCH_ITEM)
-                        .takeIf { id - SEARCH_ITEM < kb.emojiSearch.itemCount }
+                    SEARCH_LIST -> kb.emojiSearch.listRect
+                    else -> return kb.emojiSearch.itemBounds(id - SEARCH_ITEM, out)
                 }
             }
             TAB_SEARCH -> layout.emojiSearchTabRect.takeIf { inEmoji }
@@ -279,7 +290,9 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         }
         if (y < kb.topBarPx) {
             // Above the keys nothing is under the finger, so sliding up here cancels lift-to-type.
-            return TOP_BAR_IDS.firstOrNull { boundsOf(it, tmpRectF) && tmpRectF.contains(x, y) } ?: NONE
+            TOP_BAR_IDS.firstOrNull { boundsOf(it, tmpRectF) && tmpRectF.contains(x, y) }?.let { return it }
+            val match = if (kb.emojiSearch.isActive) kb.emojiSearch.itemIndexAt(x, y) else -1
+            return if (match in kb.emojiSearch.results.indices) SEARCH_ITEM + match else NONE
         }
         return layout.findKeyAt(x, y)?.let(::keyId) ?: NONE
     }
@@ -303,11 +316,19 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         node.isVisibleToUser = kb.isShown
 
         val isCell = virtualViewId >= CELL
-        if (isCell) node.setParent(kb, GRID) else node.setParent(kb)
+        when {
+            isCell -> node.setParent(kb, GRID)
+            virtualViewId >= SEARCH_ITEM -> node.setParent(kb, SEARCH_LIST)
+            else -> node.setParent(kb)
+        }
         node.contentDescription = describe(virtualViewId)
 
         if (virtualViewId == GRID) {
-            describeGrid(node)
+            describeList(node, "android.widget.GridView", kb.emojiPanel::canScroll, visibleCellIds())
+            return node
+        }
+        if (virtualViewId == SEARCH_LIST) {
+            describeList(node, "android.widget.HorizontalScrollView", kb.emojiSearch::canScroll, visibleMatchIds())
             return node
         }
         node.isFocusable = true
@@ -362,14 +383,14 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         return node
     }
 
-    private fun describeGrid(node: AccessibilityNodeInfo) {
-        node.className = "android.widget.GridView"
-        val back = kb.emojiPanel.canScroll(forward = false)
-        val forward = kb.emojiPanel.canScroll(forward = true)
+    private fun describeList(node: AccessibilityNodeInfo, className: String, canScroll: (Boolean) -> Boolean, children: List<Int>) {
+        node.className = className
+        val back = canScroll(false)
+        val forward = canScroll(true)
         node.isScrollable = back || forward
         if (forward) node.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD)
         if (back) node.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD)
-        for (id in visibleCellIds()) node.addChild(kb, id)
+        for (id in children) node.addChild(kb, id)
     }
 
     // The replacing constructor needs API 30.
@@ -386,7 +407,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         HUD_EMOJI -> "Insert ${kb.hud.emoji?.let(EmojiCatalog::spokenName)}"
         SEARCH_QUERY -> if (kb.emojiSearch.isQueryEmpty) "Search emoji" else "Searching ${kb.emojiSearch.queryText}"
         SEARCH_CLOSE -> "Close search"
-        in SEARCH_ITEM until TAB_SEARCH -> EmojiCatalog.spokenName(kb.emojiSearch.results[id - SEARCH_ITEM])
+        SEARCH_LIST -> "Results"
+        in SEARCH_ITEM until CELL -> EmojiCatalog.spokenName(kb.emojiSearch.results[id - SEARCH_ITEM])
         TAB_SEARCH -> "Search emoji"
         in TAB until GRID -> EmojiCatalog.CATEGORIES[id - TAB].name
         GRID -> EmojiCatalog.CATEGORIES[kb.emojiPanel.categoryIndex].name
@@ -464,8 +486,8 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         return when (action) {
             AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> requestFocus(virtualViewId)
             AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> clearFocus(virtualViewId)
-            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> scrollGrid(virtualViewId, forward = true)
-            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> scrollGrid(virtualViewId, forward = false)
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> scroll(virtualViewId, forward = true)
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> scroll(virtualViewId, forward = false)
             AccessibilityNodeInfo.ACTION_CLICK -> click(virtualViewId)
             AccessibilityNodeInfo.ACTION_LONG_CLICK -> longClick(virtualViewId)
             else -> performCustom(virtualViewId, action)
@@ -473,7 +495,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
     }
 
     private fun click(id: Int): Boolean {
-        if (id == GRID || id == SEARCH_QUERY) return false
+        if (id == GRID || id == SEARCH_LIST || id == SEARCH_QUERY) return false
         // Sent first: the click may replace the layout, and the event describes the key as it was.
         sendEvent(id, AccessibilityEvent.TYPE_VIEW_CLICKED)
         val key = keyById(id)
@@ -489,7 +511,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
             id == HUD -> kb.listener.onHudPillTap()
             id == HUD_EMOJI -> kb.hud.tapEmoji()
             id == SEARCH_CLOSE -> kb.exitEmojiSearch()
-            id in SEARCH_ITEM until TAB_SEARCH -> kb.pickEmojiFromSearch(kb.emojiSearch.results[id - SEARCH_ITEM])
+            id in SEARCH_ITEM until CELL -> kb.pickEmojiFromSearch(kb.emojiSearch.results[id - SEARCH_ITEM])
             id == TAB_SEARCH -> kb.enterEmojiSearch()
             id in TAB until GRID -> kb.emojiPanel.selectCategory(id - TAB)
             else -> kb.emojiPanel.pick(kb.emojiPanel.currentList()[cellIndex(id)])
@@ -535,16 +557,19 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         return true
     }
 
-    private fun scrollGrid(id: Int, forward: Boolean): Boolean {
-        if (id != GRID || !kb.emojiPanel.canScroll(forward)) return false
-        kb.emojiPanel.scrollPage(forward)
-        sendEvent(GRID, AccessibilityEvent.TYPE_VIEW_SCROLLED)
+    private fun scroll(id: Int, forward: Boolean): Boolean {
+        when {
+            id == GRID && kb.emojiPanel.canScroll(forward) -> kb.emojiPanel.scrollPage(forward)
+            id == SEARCH_LIST && kb.emojiSearch.canScroll(forward) -> kb.emojiSearch.scrollPage(forward)
+            else -> return false
+        }
+        sendEvent(id, AccessibilityEvent.TYPE_VIEW_SCROLLED)
         onContentChanged()
         return true
     }
 
     private fun requestFocus(id: Int): Boolean {
-        if (!isTouchExploring || id == focusedId || id == GRID) return false
+        if (!isTouchExploring || id == focusedId || id == GRID || id == SEARCH_LIST) return false
         if (focusedId != NONE) clearFocus(focusedId)
         focusedId = id
         kb.invalidate()
@@ -612,10 +637,11 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         const val HUD_EMOJI = 211
         const val SEARCH_QUERY = 220
         const val SEARCH_CLOSE = 221
-        const val SEARCH_ITEM = 222
+        const val SEARCH_LIST = 222
         const val TAB_SEARCH = 250
         const val TAB = 251
         const val GRID = 300
+        const val SEARCH_ITEM = 400
         const val CELL = 1000
         const val CELLS_PER_CATEGORY = 1000
 
@@ -627,7 +653,7 @@ internal class KeyboardAccessibility(private val kb: KeyboardCanvasView) : Acces
         const val KEY_CLASS = "android.inputmethodservice.Keyboard\$Key"
         const val TOUCH_EXPLORATION_HUD_MS = 8000L
 
-        val TOP_BAR_IDS = listOf(HUD_EMOJI, HUD, SEARCH_CLOSE, SEARCH_QUERY) + List(12) { SEARCH_ITEM + it }
+        val TOP_BAR_IDS = listOf(HUD_EMOJI, HUD, SEARCH_CLOSE, SEARCH_QUERY)
 
         val SPACE_ACTIONS = listOf(
             CustomAction.DELETE_WORD,

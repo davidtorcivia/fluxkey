@@ -2074,6 +2074,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         haptics.cursorTick()
     }
 
+    override fun onSearchDelete() {
+        haptics.deleteWord()
+    }
+
+    override fun onSearchUndo() {
+        haptics.learnOrUndo()
+    }
+
     override fun onLetterLayoutChanged(chars: String, rects: FloatArray) {
         engine.setLayout(chars, rects)
     }

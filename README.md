@@ -17,6 +17,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
   - **Swipe Up:** Revert autocorrect & learn word permanently, take back a change to the word before, restore deleted words, take back a dictation, or quick-flick digits on `Q..P`.
   - **Shift Inside a Word:** Capitalizes the next letter (`iPhone`, `McDonald`, `PDFs`). Such words are kept exactly as typed and learned with their capitals.
   - **Hold Space / 2-Finger Drag:** Smooth cursor scrubbing; **Hold `.` + Slide:** Floating punctuation fan.
+  - **Emoji Panel:** Swipe sideways to the next group. The emoji search takes the swipes for delete, undo and space too, and its results can be dragged.
   - **Incognito Lockout:** Zero brain/spatial/emoji persistence and Spacebar padlock indicator in password and `IME_FLAG_NO_PERSONALIZED_LEARNING` fields.
 - **Rust Typing Brain (`fluxkey-core`):**
   - Posture-aware per-key 2D Gaussian touch model with decoupled left/right thumb drift Kalmans and adaptive dwell tap-roll blending.
@@ -53,9 +54,9 @@ Each build puts what a crash report is read with into `symbols/<version>/` (giti
 
 ```bash
 # Names the function and line of an exception
-$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.12.1/mapping.txt fluxkey-crash.txt
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.12.2/mapping.txt fluxkey-crash.txt
 # The same for the "pc" of a native frame that has the BuildId of our library
-$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.12.1/arm64-v8a/libfluxkey.so 0x4fe2a
+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.12.2/arm64-v8a/libfluxkey.so 0x4fe2a
 ```
 
 ## Tests & Benchmarks

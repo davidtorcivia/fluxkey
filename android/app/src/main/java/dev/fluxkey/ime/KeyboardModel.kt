@@ -67,6 +67,9 @@ interface KeyboardListener {
     fun onModeChanged(newMode: KeyboardMode)
     fun onLetterLayoutChanged(chars: String, rects: FloatArray)
     fun onFanTick()
+    /** A swipe took a word out of the emoji search, or brought back what the last one took. The text stays as it is. */
+    fun onSearchDelete() {}
+    fun onSearchUndo() {}
     fun onKeyTouchDown() {}
     fun onOneHandedModeChanged(mode: Int) {}
     /** The emoji key was held, where [KeyboardCanvasView.hasVoiceKey] is true. */

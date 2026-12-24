@@ -88,7 +88,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
     private val holdWordDeleteRunnable = object : Runnable {
         override fun run() {
             if (!holdDeleteActive) return
-            kb.listener.onSwipeLeftDeleteWord()
+            // Never both: a search that ends stops this.
+            if (kb.emojiSearch.isActive) kb.emojiSearch.deleteWord() else kb.listener.onSwipeLeftDeleteWord()
             kb.mainHandler.postDelayed(this, 185L)
         }
     }
@@ -100,6 +101,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
     fun cancelTouch() {
         cancelLongPress()
         stopRepeats()
+        kb.emojiSearch.cancelTouch()
         kb.punctuationFan.close()
         endPointer()
         twoFingerTracking = false
@@ -109,7 +111,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
 
     private fun cancelLongPress() = kb.mainHandler.removeCallbacks(longPressRunnable)
 
-    private fun stopRepeats() {
+    fun stopRepeats() {
         holdDeleteActive = false
         kb.mainHandler.removeCallbacks(holdBackspaceRunnable)
         kb.mainHandler.removeCallbacks(holdWordDeleteRunnable)
@@ -125,6 +127,11 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
     }
 
     fun onTouch(event: MotionEvent): Boolean {
+        if (kb.emojiSearch.isTouched && event.actionMasked != MotionEvent.ACTION_DOWN) {
+            kb.emojiSearch.onTouch(event)
+            // A finger that ends the tap of the one on the strip has its own place to go.
+            if (event.actionMasked != MotionEvent.ACTION_POINTER_DOWN || kb.emojiSearch.isTouched) return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> onDown(event)
             MotionEvent.ACTION_POINTER_DOWN -> onPointerDown(event)
@@ -142,8 +149,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         val x = event.x
         val y = event.y
         if (kb.handleGutterTap(x, y)) return
-        if (kb.emojiSearch.isActive && y <= kb.topBarPx) {
-            kb.emojiSearch.onTap(x, y)
+        if (isOnMatches(x, y)) {
+            kb.emojiSearch.beginTouch(event, 0)
             return
         }
         // Without room of its own it lies over the keys, which still work.
@@ -163,6 +170,15 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
             else -> 285L
         }
         kb.mainHandler.postDelayed(longPressRunnable, hold)
+    }
+
+    private fun isOnStrip(y: Float) = kb.emojiSearch.isActive && y <= kb.topBarPx
+
+    /** The part of the strip with its own touches. Swipes on the letters of the query are those of the keys. */
+    private fun isOnMatches(x: Float, y: Float): Boolean {
+        if (!isOnStrip(y)) return false
+        kb.emojiSearch.place()
+        return x > kb.emojiSearch.queryRect.right
     }
 
     private fun onPointerDown(event: MotionEvent) {
@@ -200,6 +216,11 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         } else if (downPointerId != -1) {
             spentPointers = spentPointers or (1 shl downPointerId)
         }
+        if (isOnMatches(x, y)) {
+            cancelTouch()
+            kb.emojiSearch.beginTouch(event, idx)
+            return
+        }
         hadMultiTouch = true
         beginPointer(event, idx)
     }
@@ -223,7 +244,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         lastMajor = event.getTouchMajor(idx) / layout.dockWidth
         lastMinor = event.getTouchMinor(idx) / layout.dockWidth
         lastOrientation = event.getOrientation(idx)
-        val key = layout.findKeyAt(x, y)
+        val key = if (isOnStrip(y)) null else layout.findKeyAt(x, y)
         pressedKey = key
         downKeyAtStart = key
         if (key != null) {
@@ -311,7 +332,12 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
             if (idx >= 0) kb.punctuationFan.slideTo(event.getX(idx))
             return
         }
-        if (event.pointerCount == 2 && twoFingerTracking && !momentarySymbolsActive && trackTwoFingerScrub(event)) return
+        // While searching there is no cursor to move.
+        if (event.pointerCount == 2 && twoFingerTracking && !momentarySymbolsActive && !kb.emojiSearch.isActive &&
+            trackTwoFingerScrub(event)
+        ) {
+            return
+        }
 
         val idx = event.findPointerIndex(downPointerId)
         if (idx < 0) return
@@ -320,9 +346,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         val y = event.getY(idx)
         if (cursorScrubActive) {
             scrubBy(x - lastMoveX, 13f * density)
-        } else if (!gestureConsumed && !hadMultiTouch && !longPressHandled &&
-            !momentarySymbolsActive && !kb.emojiSearch.isActive
-        ) {
+        } else if (!gestureConsumed && !hadMultiTouch && !longPressHandled && !momentarySymbolsActive) {
             detectSwipe(x, y, event.eventTime)
         }
         lastMoveX = x
@@ -406,24 +430,26 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         gestureConsumed = true
         kb.renderer.releaseTap()
         pressedKey = null
+        val search = kb.emojiSearch
         when {
             horizontal && dx < 0f -> {
                 kb.renderer.startTrail(downX, downY, x, y, 0xFFFF5C72.toInt())
-                kb.listener.onSwipeLeftDeleteWord()
                 holdDeleteActive = true
-                kb.mainHandler.postDelayed(holdWordDeleteRunnable, 340L)
+                // This may close the search, and that ends the hold.
+                if (search.isActive) search.startSwipeDelete() else kb.listener.onSwipeLeftDeleteWord()
+                if (holdDeleteActive) kb.mainHandler.postDelayed(holdWordDeleteRunnable, 340L)
             }
             horizontal -> {
                 kb.renderer.startTrail(downX, downY, x, y, kb.renderer.accentColor)
-                kb.listener.onSwipeRightSpace(timeMs)
+                if (!search.isActive) kb.listener.onSwipeRightSpace(timeMs) else if (!search.isQueryEmpty) search.append(' ')
             }
-            dy > 0f -> {
+            dy > 0f -> if (!search.isActive) {
                 kb.renderer.startTrail(downX, downY, x, y, 0xFFA78BFA.toInt())
                 kb.listener.onSwipeDownCycle()
             }
             else -> {
                 kb.renderer.startTrail(downX, downY, x, y, 0xFF34D399.toInt())
-                kb.listener.onSwipeUpUndoOrLearn(flickDigit())
+                if (search.isActive) search.undoSwipeDelete() else kb.listener.onSwipeUpUndoOrLearn(flickDigit())
             }
         }
     }

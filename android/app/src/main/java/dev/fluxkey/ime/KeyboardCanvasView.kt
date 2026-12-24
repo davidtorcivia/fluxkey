@@ -224,6 +224,8 @@ class KeyboardCanvasView(
 
     internal fun exitEmojiSearch() {
         if (!emojiSearch.isActive) return
+        // What a finger held in the search must not go on in the text.
+        touch.stopRepeats()
         emojiSearch.close()
         topBarPx = activeTopBarPx()
         rebuildLayout()

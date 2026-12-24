@@ -1,24 +1,48 @@
 package dev.fluxkey.ime
 
+import android.animation.ValueAnimator
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
+import android.view.animation.AnimationUtils
 import android.widget.OverScroller
 import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sign
 
-/** The emoji picker: category tabs, a scrolling grid and a bottom row of keys. */
+/** The emoji picker: category tabs, a page to scroll for each of them, side by side, and a bottom row of keys. */
 internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     var categoryIndex = 0
         private set
-    private var scrollY = 0f
-    private var recents: List<String> = kb.prefs.getRecentEmojis()
 
-    /** The open category with the skin tones and persons this user picked; not used for the recent ones. */
-    private var shown: List<String> = emptyList()
+    /** Every category with the skin tones and persons this user picked, the recent emoji first. */
+    private val pages = Array(EmojiCatalog.CATEGORIES.size) { emptyList<String>() }.also { it[0] = kb.prefs.getRecentEmojis() }
+    private val scrolls = FloatArray(pages.size)
+    private var scrollY: Float
+        get() = scrolls[categoryIndex]
+        set(value) {
+            scrolls[categoryIndex] = value
+        }
+
+    /** The page at the left edge, with a fraction while two are in view: [categoryIndex] when nothing moves. */
+    var position = 0f
+        private set
+    private var settleFrom = 0f
+    private var settleStartMs = 0L
+    private var settleMs = 0f
+    private var settleBend = 0f
+
+    /** How far the mark under the tabs is from the page after a tap on a tab. */
+    private var markLag = 0f
+    private var markFrom = 0f
+    private var markStartMs = 0L
+
+    /** An emoji was picked from the recent ones, which move only while they are out of sight. */
+    private var isRecentOld = false
     private var choices: Map<String, String> = kb.prefs.getEmojiChoices()
     private var loading = false
     val variants = EmojiVariants(kb)
@@ -29,8 +53,14 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     private var pointerId = -1
     private var downX = 0f
     private var downY = 0f
+    private var lastX = 0f
     private var lastY = 0f
-    private var dragging = false
+    private var drag = Drag.NONE
+    private var turnFromX = 0f
+    private var turnFrom = 0f
+
+    /** The pages follow this finger, but it went no farther than a tap that slips. */
+    private var isSlip = false
     private var holdDeleting = false
     private val scroller = OverScroller(kb.context)
     private var velocity: VelocityTracker? = null
@@ -40,12 +70,24 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         get() = kb.height - kb.bottomChinPx() - KeyboardLayout.EMOJI_BOTTOM_DP * kb.density - 4f * kb.density
     private val cellHeight: Float get() = 42f * kb.density
 
+    private enum class Drag {
+        NONE,
+
+        /** This finger stopped the grid, so it picks nothing. It may still turn the page. */
+        STOPPED,
+
+        /** This finger caught a page on its way, so it picks nothing. It may still turn it or scroll. */
+        CAUGHT,
+        SCROLL,
+        TURN,
+    }
+
     private val holdEmoji = Runnable {
-        if (!dragging && pointerId != -1) openVariants(cellIndexAt(downX, downY))
+        if (drag == Drag.NONE && pointerId != -1) openVariants(cellIndexAt(downX, downY))
     }
 
     private val holdDeleteStart = Runnable {
-        if (pressedKey?.action == KeyAction.BACKSPACE && !dragging) {
+        if (pressedKey?.action == KeyAction.BACKSPACE && drag == Drag.NONE) {
             holdDeleting = true
             kb.mainHandler.post(holdDeleteRepeat)
         }
@@ -61,13 +103,15 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
 
     fun reloadRecents() {
         // An imported backup may have brought others.
-        recents = kb.prefs.getRecentEmojis()
+        pages[0] = kb.prefs.getRecentEmojis()
+        isRecentOld = false
         choices = kb.prefs.getEmojiChoices()
     }
 
     fun onShown() {
         reloadRecents()
-        scrollY = 0f
+        scrolls.fill(0f)
+        rest()
         loadCatalog()
     }
 
@@ -95,7 +139,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     }
 
     private fun refreshShown() {
-        shown = EmojiCatalog.CATEGORIES[categoryIndex].emojis.map(::preferred)
+        for (i in 1 until pages.size) pages[i] = EmojiCatalog.CATEGORIES[i].emojis.map(::preferred)
     }
 
     /** The skin tone or person picked last for [emoji]. */
@@ -107,6 +151,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         scroller.forceFinished(true)
         velocity?.recycle()
         velocity = null
+        if (position != categoryIndex.toFloat() && settleFrom == 0f) settle()
     }
 
     private fun endPointer() {
@@ -114,7 +159,8 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         kb.mainHandler.removeCallbacks(holdEmoji)
         pointerId = -1
         pressedKey = null
-        dragging = false
+        drag = Drag.NONE
+        isSlip = false
     }
 
     private fun stopHoldDelete() {
@@ -123,14 +169,54 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         kb.mainHandler.removeCallbacks(holdDeleteRepeat)
     }
 
-    fun currentList(): List<String> = if (categoryIndex == 0) recents else shown
+    fun currentList(): List<String> = pages[categoryIndex]
 
-    private fun maxScrollY(): Float {
-        val rows = (currentList().size + COLUMNS - 1) / COLUMNS
+    private fun maxScrollY(page: Int = categoryIndex): Float {
+        val rows = (pages[page].size + COLUMNS - 1) / COLUMNS
         return max(0f, rows * cellHeight - (gridBottom - gridTop))
     }
 
+    /** Ends every movement where it leads. */
+    private fun rest() {
+        position = categoryIndex.toFloat()
+        settleFrom = 0f
+        markLag = 0f
+    }
+
+    /**
+     * Lets the open page glide into its place, at least as fast as the finger that let it go was:
+     * [speed] is in pages per millisecond.
+     */
+    private fun settle(speed: Float = 0f) {
+        settleFrom = position - categoryIndex
+        if (settleFrom == 0f) return
+        if (!ValueAnimator.areAnimatorsEnabled()) return rest()
+        // In distances per SETTLE_MS. Slower than 2 it would first have to speed up, faster than 3 it would run past.
+        val rate = max(2f, -speed * SETTLE_MS / settleFrom)
+        settleBend = 3f - min(rate, 3f)
+        settleMs = SETTLE_MS * min(1f, 3f / rate)
+        settleStartMs = AnimationUtils.currentAnimationTimeMillis()
+        kb.postInvalidateOnAnimation()
+    }
+
+    /** Moves the pages and the mark to where they are now. */
+    private fun moveOn() {
+        val now = AnimationUtils.currentAnimationTimeMillis()
+        if (settleFrom != 0f) {
+            val done = max(0f, (now - settleStartMs) / settleMs)
+            val left = 1f - done
+            if (left <= 0f) settleFrom = 0f
+            position = categoryIndex + settleFrom * left * left * left * (1f + settleBend * done)
+        }
+        if (markLag != 0f) {
+            val left = (1f - (now - markStartMs) / SETTLE_MS).coerceIn(0f, 1f)
+            markLag = markFrom * left * left * left
+        }
+        if (settleFrom != 0f || markLag != 0f) kb.postInvalidateOnAnimation()
+    }
+
     fun draw(canvas: Canvas) {
+        moveOn()
         val density = kb.density
         val layout = kb.keyLayout
         val theme = kb.paints.theme
@@ -140,43 +226,38 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         val search = layout.emojiSearchTabRect
         kb.icons.drawSearch(canvas, search.centerX(), search.centerY(), 6.8f * density, theme.keyTextColor)
         emojiPaint.textSize = 16f * density
-        for (i in layout.emojiTabRects.indices) {
-            val r = layout.emojiTabRects[i]
-            if (i == categoryIndex) {
-                tmpRect.set(r.left + 8f * density, r.bottom - 2.5f * density, r.right - 8f * density, r.bottom)
-                kb.paints.fill.color = theme.keyTextColor
-                canvas.drawRoundRect(tmpRect, 2f * density, 2f * density, kb.paints.fill)
-            }
+        val tabs = layout.emojiTabRects
+        if (tabs.isNotEmpty()) {
+            val mark = (position + markLag).coerceIn(0f, tabs.lastIndex.toFloat())
+            val left = tabs[0].left + mark * tabs[0].width()
+            tmpRect.set(left + 8f * density, tabs[0].bottom - 2.5f * density, left + tabs[0].width() - 8f * density, tabs[0].bottom)
+            kb.paints.fill.color = theme.keyTextColor
+            canvas.drawRoundRect(tmpRect, 2f * density, 2f * density, kb.paints.fill)
+        }
+        for (i in tabs.indices) {
+            val r = tabs[i]
             canvas.drawText(
                 EmojiCatalog.CATEGORIES[i].icon, r.centerX(), emojiPaint.centeredBaseline(r.centerY()), emojiPaint,
             )
         }
 
-        val top = gridTop
-        val bottom = gridBottom
-        val emojis = currentList()
-        val cellW = layout.dockWidth / COLUMNS
-        val cellH = cellHeight
         if (scroller.computeScrollOffset()) {
             scrollY = scroller.currY.toFloat()
             kb.postInvalidateOnAnimation()
         }
-        scrollY = scrollY.coerceIn(0f, maxScrollY())
         canvas.save()
-        canvas.clipRect(layout.dockLeft, top, layout.dockRight, bottom)
+        canvas.clipRect(layout.dockLeft, gridTop, layout.dockRight, gridBottom)
         emojiPaint.textSize = 23f * density
-        val firstRow = (scrollY / cellH).toInt()
-        val lastRow = ((scrollY + bottom - top) / cellH).toInt()
-        for (i in firstRow * COLUMNS until min(emojis.size, (lastRow + 1) * COLUMNS)) {
-            val cy = top + (i / COLUMNS) * cellH + cellH * 0.5f - scrollY
-            val cx = layout.dockLeft + (i % COLUMNS) * cellW + cellW * 0.5f
-            canvas.drawText(emojis[i], cx, emojiPaint.centeredBaseline(cy), emojiPaint)
+        val first = floor(position).toInt()
+        for (page in first..first + 1) {
+            if (page in pages.indices) drawPage(canvas, page, layout.dockLeft + (page - position) * layout.dockWidth)
         }
         canvas.restore()
 
         kb.drawGutterButtons(canvas)
         val cornerR = 7f * density
-        for (k in layout.emojiBottomKeys) {
+        for (i in layout.emojiBottomKeys.indices) {
+            val k = layout.emojiBottomKeys[i]
             canvas.drawRoundRect(k.rect, cornerR, cornerR, if (k == pressedKey) kb.paints.pressedKey else kb.paints.specialKey)
             kb.renderer.drawEdge(canvas, k.rect)
             if (k.action == KeyAction.SPACE ||
@@ -190,6 +271,27 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
             canvas.drawText(k.label, k.rect.centerX(), text.centeredBaseline(k.rect.centerY()), text)
         }
         if (variants.isOpen) variants.draw(canvas)
+    }
+
+    /** The cells of a page that are in view when its left edge is at [left]. */
+    private fun drawPage(canvas: Canvas, page: Int, left: Float) {
+        val layout = kb.keyLayout
+        val paint = kb.paints.emoji
+        val emojis = pages[page]
+        val cellW = layout.dockWidth / COLUMNS
+        val cellH = cellHeight
+        val firstCol = max(0, ((layout.dockLeft - left) / cellW).toInt())
+        val lastCol = min(COLUMNS - 1, ((layout.dockRight - left) / cellW).toInt())
+        val scroll = scrolls[page].coerceIn(0f, maxScrollY(page))
+        scrolls[page] = scroll
+        val baseline = paint.centeredBaseline(gridTop + cellH * 0.5f - scroll)
+        for (row in (scroll / cellH).toInt()..((scroll + gridBottom - gridTop) / cellH).toInt()) {
+            for (col in firstCol..lastCol) {
+                val i = row * COLUMNS + col
+                if (i >= emojis.size) return
+                canvas.drawText(emojis[i], left + (col + 0.5f) * cellW, baseline + row * cellH, paint)
+            }
+        }
     }
 
     fun onTouch(event: MotionEvent): Boolean {
@@ -206,7 +308,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
                 beginPointer(event, 0)
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (dragging) return true
+                if (drag != Drag.NONE && !isSlip) return true
                 val prevIdx = event.findPointerIndex(pointerId)
                 if (prevIdx >= 0) finishPointer(event, prevIdx)
                 // The first finger may have switched mode; the new one then belongs to that keyboard.
@@ -215,27 +317,11 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
             }
             MotionEvent.ACTION_MOVE -> {
                 val idx = event.findPointerIndex(pointerId)
-                if (idx >= 0 && downY in gridTop..gridBottom) {
-                    val y = event.getY(idx)
-                    // A swipe to the side holds nothing.
-                    if (abs(event.getX(idx) - downX) > DRAG_DP * kb.density) kb.mainHandler.removeCallbacks(holdEmoji)
-                    if (!dragging && abs(y - downY) > DRAG_DP * kb.density) {
-                        dragging = true
-                        kb.mainHandler.removeCallbacks(holdEmoji)
-                    }
-                    if (dragging) {
-                        scrollY = (scrollY + lastY - y).coerceIn(0f, maxScrollY())
-                        kb.invalidate()
-                    }
-                    lastY = y
-                }
+                if (idx >= 0 && downY <= gridBottom) dragTo(event.getX(idx), event.getY(idx))
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
-                if (event.getPointerId(idx) == pointerId) {
-                    if (dragging) fling()
-                    finishPointer(event, idx)
-                }
+                if (event.getPointerId(idx) == pointerId) finishPointer(event, idx)
             }
             MotionEvent.ACTION_CANCEL -> {
                 cancelTouch()
@@ -250,27 +336,105 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         pointerId = event.getPointerId(idx)
         downX = event.getX(idx)
         downY = event.getY(idx)
+        lastX = downX
         lastY = downY
         pressedKey = kb.keyLayout.emojiBottomKeys.firstOrNull { it.rect.contains(downX, downY) }
         if (pressedKey != null) kb.listener.onKeyTouchDown()
         if (pressedKey?.action == KeyAction.BACKSPACE) kb.mainHandler.postDelayed(holdDeleteStart, 310L)
+        val isInGrid = downY in gridTop..gridBottom
         if (!scroller.isFinished) {
-            // This finger stops the grid, so it picks nothing.
             scroller.forceFinished(true)
-            dragging = downY in gridTop..gridBottom
-        } else if (cellIndexAt(downX, downY) in currentList().indices) {
+            if (isInGrid) drag = Drag.STOPPED
+        }
+        moveOn()
+        // A page that is almost in its place takes taps already.
+        if (isInGrid && abs(position - categoryIndex) * kb.keyLayout.dockWidth > DRAG_DP * kb.density) {
+            holdPages(downX)
+            drag = Drag.CAUGHT
+        }
+        if (drag == Drag.NONE && cellIndexAt(downX, downY) in currentList().indices) {
             kb.mainHandler.postDelayed(holdEmoji, HOLD_EMOJI_MS)
         }
         kb.invalidate()
     }
 
+    private fun dragTo(x: Float, y: Float) {
+        val dx = x - downX
+        val dy = y - downY
+        if (drag != Drag.SCROLL && drag != Drag.TURN) chooseDrag(dx, dy)
+        if (max(abs(dx), abs(dy)) > SLIP_DP * kb.density) isSlip = false
+        when (drag) {
+            Drag.TURN, Drag.CAUGHT -> {
+                val at = turnFrom + (turnFromX - x) / kb.keyLayout.dockWidth
+                position = giveWay(at.coerceIn(categoryIndex - 1f, categoryIndex + 1f), pages.lastIndex.toFloat(), END_ROOM)
+                kb.invalidate()
+            }
+            Drag.SCROLL, Drag.STOPPED -> {
+                scrollY = (scrollY + lastY - y).coerceIn(0f, maxScrollY())
+                kb.invalidate()
+            }
+            Drag.NONE -> {}
+        }
+        lastX = x
+        lastY = y
+    }
+
+    /** Decides once per finger what it drags. A thumb scrolls in a slant, so in doubt it is that. */
+    private fun chooseDrag(dx: Float, dy: Float) {
+        val reach = DRAG_DP * kb.density
+        if (max(abs(dx), abs(dy)) <= reach) return
+        if (abs(dx) > abs(dy) * 1.3f) {
+            isSlip = drag == Drag.NONE
+            if (drag != Drag.CAUGHT) holdPages(downX + sign(dx) * reach)
+            drag = Drag.TURN
+        } else if (downY >= gridTop) {
+            if (drag == Drag.CAUGHT) settle()
+            drag = Drag.SCROLL
+        }
+    }
+
+    /** From now on the pages follow the finger, which held them at [fromX]. */
+    private fun holdPages(fromX: Float) {
+        moveOn()
+        settleFrom = 0f
+        turnFromX = fromX
+        turnFrom = pulled(position, pages.lastIndex.toFloat(), END_ROOM)
+        if (isRecentOld && position >= 1f) reloadRecents()
+    }
+
+    /** The finger that held the pages has lifted: on to the next one, or back. */
+    private fun letPageGo() {
+        val width = kb.keyLayout.dockWidth
+        val speed = -releaseSpeed(horizontal = true)
+        val moved = turnFromX - lastX
+        val offset = position - categoryIndex
+        val way = when {
+            abs(speed) >= FLICK_DP * kb.density -> sign(speed)
+            abs(offset) > TURN_PART -> sign(offset)
+            else -> 0f
+        }
+        // The finger must have gone that way too: it may only have slipped or trembled, or caught the page out there.
+        val step = if (way * moved > DRAG_DP * kb.density) way.toInt() else 0
+        val page = (categoryIndex + step).coerceIn(0, pages.lastIndex)
+        val isTurned = page != categoryIndex
+        categoryIndex = page
+        settle(speed / width / 1000f)
+        if (!isTurned) return
+        kb.listener.onFanTick()
+        kb.accessibility.onCategoryTurned()
+    }
+
+    /** Pixels per second of the tracked finger. */
+    private fun releaseSpeed(horizontal: Boolean): Float {
+        val tracker = velocity ?: return 0f
+        tracker.computeCurrentVelocity(1000, ViewConfiguration.get(kb.context).scaledMaximumFlingVelocity.toFloat())
+        return if (horizontal) tracker.getXVelocity(pointerId) else tracker.getYVelocity(pointerId)
+    }
+
     /** Lets the grid run on after a fast drag. */
     private fun fling() {
-        val tracker = velocity ?: return
-        val config = ViewConfiguration.get(kb.context)
-        tracker.computeCurrentVelocity(1000, config.scaledMaximumFlingVelocity.toFloat())
-        val vy = tracker.getYVelocity(pointerId)
-        if (abs(vy) < config.scaledMinimumFlingVelocity) return
+        val vy = releaseSpeed(horizontal = false)
+        if (abs(vy) < ViewConfiguration.get(kb.context).scaledMinimumFlingVelocity) return
         scroller.fling(0, scrollY.toInt(), 0, -vy.toInt(), 0, 0, 0, maxScrollY().toInt())
         kb.postInvalidateOnAnimation()
     }
@@ -294,16 +458,23 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
     }
 
     private fun finishPointer(event: MotionEvent, idx: Int) {
-        val wasDragging = dragging
+        when (drag) {
+            Drag.TURN, Drag.CAUGHT -> letPageGo()
+            Drag.SCROLL, Drag.STOPPED -> fling()
+            Drag.NONE -> {}
+        }
+        val wasSlip = isSlip
+        val wasDragging = drag != Drag.NONE
         val wasHoldDeleting = holdDeleting
         endPointer()
         kb.invalidate()
+        if (wasSlip) return tapAt(downX, downY, event.eventTime)
         if (wasDragging || wasHoldDeleting) return
 
         val x = event.getX(idx)
         val y = event.getY(idx)
         val dx = x - downX
-        if (abs(dx) >= kb.prefs.swipeThresholdDp * kb.density && abs(dx) > abs(y - downY) * 1.6f) {
+        if (downY > gridBottom && abs(dx) >= kb.prefs.swipeThresholdDp * kb.density && abs(dx) > abs(y - downY) * 1.6f) {
             if (dx < 0f) kb.listener.onSwipeLeftDeleteWord() else kb.listener.onSwipeRightSpace(event.eventTime)
             return
         }
@@ -357,12 +528,21 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         kb.invalidate()
     }
 
+    /** Jumps to a page, and to the top of it if it is open already. Only the mark takes its way past the others. */
     fun selectCategory(index: Int) {
+        moveOn()
+        if (index == categoryIndex) scrollY = 0f
+        if (index == 0 || isRecentOld) reloadRecents()
+        val mark = position + markLag
         categoryIndex = index
-        if (index == 0) reloadRecents()
+        rest()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            markFrom = mark - index
+            markLag = markFrom
+            markStartMs = AnimationUtils.currentAnimationTimeMillis()
+        }
         cancelTouch()
         loadCatalog()
-        scrollY = 0f
         kb.invalidate()
         kb.accessibility.onContentChanged()
     }
@@ -371,7 +551,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         if (!kb.incognito) {
             kb.prefs.recordRecentEmoji(emoji)
             // While the Recent tab is open, keep its order: cells must not move under the thumb.
-            if (categoryIndex != 0) reloadRecents()
+            if (categoryIndex != 0) reloadRecents() else isRecentOld = true
         }
         kb.listener.onEmojiSelected(emoji)
     }
@@ -381,7 +561,34 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         const val HOLD_DELETE_INTERVAL_MS = 65L
         const val HOLD_EMOJI_MS = 300L
         const val DRAG_DP = 10f
+
+        /** Up to here a drag to the side may be a tap that slipped, and turns no page. */
+        const val SLIP_DP = 2f * DRAG_DP
+        const val SETTLE_MS = 200f
+
+        /** Speed in dp per second from which a short drag turns the page too. */
+        const val FLICK_DP = 400f
+
+        /** Part of a page from which a slow drag turns it. */
+        const val TURN_PART = 1f / 3f
+
+        /** Part of a page that shows beyond the first and the last one, at most. */
+        const val END_ROOM = 0.3f
     }
+}
+
+/** Where a thing shows that a finger drags to [at]: beyond 0 and [end] it follows ever less, and never farther than [room]. */
+internal fun giveWay(at: Float, end: Float, room: Float): Float = when {
+    at < 0f -> room * at / (2f * room - at)
+    at > end -> end + room * (at - end) / (2f * room + at - end)
+    else -> at
+}
+
+/** The other way round: where the finger is that holds a thing which shows at [shown]. */
+internal fun pulled(shown: Float, end: Float, room: Float): Float = when {
+    shown < 0f -> 2f * room * shown / max(room + shown, 0.1f * room)
+    shown > end -> end + 2f * room * (shown - end) / max(room - shown + end, 0.1f * room)
+    else -> shown
 }
 
 /**

@@ -332,6 +332,8 @@ class CalibrationActivity : Activity(), KeyboardListener {
     override fun onHudPillTap() {}
     override fun onModeChanged(newMode: KeyboardMode) {}
     override fun onFanTick() { haptics.cursorTick() }
+    override fun onSearchDelete() { haptics.deleteWord() }
+    override fun onSearchUndo() { haptics.learnOrUndo() }
     override fun onLetterLayoutChanged(chars: String, rects: FloatArray) {
         engine.setLayout(chars, rects)
         // What was typed before a restart means something only on the keys it was typed on.

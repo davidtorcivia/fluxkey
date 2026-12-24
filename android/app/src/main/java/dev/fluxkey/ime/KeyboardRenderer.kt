@@ -176,12 +176,10 @@ internal class KeyboardRenderer(private val kb: KeyboardCanvasView) {
 
         if (kb.prefs.debugXray && kb.mode == KeyboardMode.QWERTY && xrayPoints.isNotEmpty()) drawXray(canvas)
         if (kb.punctuationFan.isOpen) kb.punctuationFan.draw(canvas)
+        // A swipe can start on the letters of the search.
+        if (kb.emojiSearch.isActive) kb.emojiSearch.draw(canvas)
         if (trailActive && drawTrail(canvas, now)) needsNextFrame = true
-        if (kb.emojiSearch.isActive) {
-            kb.emojiSearch.draw(canvas)
-        } else if (kb.hud.isVisible) {
-            kb.hud.draw(canvas)
-        }
+        if (!kb.emojiSearch.isActive && kb.hud.isVisible) kb.hud.draw(canvas)
 
         if (needsNextFrame) requestNextFrame()
     }
