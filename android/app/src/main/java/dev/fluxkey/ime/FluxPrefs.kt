@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
+import dev.fluxkey.ime.keys.HoldLetter
 import org.json.JSONObject
 
 data class KeyboardTheme(
@@ -352,6 +353,7 @@ private val BACKED_UP: Map<String, Any> = mapOf(
     "quick_flick_nums" to true, "double_space_period" to true, "correct_everywhere" to true,
     "haptics" to true, "swipe_dp" to 0, "debug_xray" to true,
     "recent_emojis" to "", "emoji_choices" to "",
+    "hold_letter" to 0, "sym_key_code" to 0, "sym_key_scan" to 0, "key_swipe_percent" to 0,
 )
 
 class FluxPrefs(context: Context, private val forKeyboard: Boolean = false) {
@@ -454,6 +456,39 @@ class FluxPrefs(context: Context, private val forKeyboard: Boolean = false) {
     var swipeThresholdDp: Int
         get() = sp.getInt("swipe_dp", 30).coerceIn(18, 52)
         set(v) = sp.edit().putInt("swipe_dp", v.coerceIn(18, 52)).apply()
+
+    // ---- Real keys ----
+
+    /** What holding a letter does. */
+    internal var holdLetter: HoldLetter
+        get() = HoldLetter.entries.getOrElse(sp.getInt("hold_letter", 0)) { HoldLetter.CAPITAL }
+        set(v) = sp.edit().putInt("hold_letter", v.ordinal).apply()
+
+    /** `KeyEvent.KEYCODE_*` of the key chosen for Sym, 0 if the user never chose one. */
+    val symKeyCode: Int get() = sp.getInt("sym_key_code", 0)
+
+    /** Its scan code, for two keys with the same [symKeyCode]. 0 if it has none. */
+    val symKeyScan: Int get() = sp.getInt("sym_key_scan", 0)
+
+    /** One number for it: the scan code, or the key code below zero if it has none. 0 if the user never chose one. */
+    val symKey: Int get() = if (symKeyScan != 0) symKeyScan else -symKeyCode
+
+    fun setSymKey(code: Int, scan: Int) = sp.edit().putInt("sym_key_code", code).putInt("sym_key_scan", scan).apply()
+
+    /** How far a thumb goes on the keys until it is a swipe, in percent of the usual way. */
+    var keySwipePercent: Int
+        get() = sp.getInt("key_swipe_percent", 100).coerceIn(60, 180)
+        set(v) = sp.edit().putInt("key_swipe_percent", v.coerceIn(60, 180)).apply()
+
+    /** Someone typed with real keys on this phone. Set by the keyboard, and not in the backup. */
+    var realKeysUsed: Boolean
+        get() = sp.getBoolean("real_keys_used", false)
+        set(v) = sp.edit().putBoolean("real_keys_used", v).apply()
+
+    /** The keys of this phone feel a thumb that slides over them. Not in the backup either. */
+    var keySurfaceSeen: Boolean
+        get() = sp.getBoolean("key_surface_seen", false)
+        set(v) = sp.edit().putBoolean("key_surface_seen", v).apply()
 
     var themeId: Int
         get() = sp.getInt("theme_id", 0).coerceIn(0, FluxThemes.ALL.lastIndex)
