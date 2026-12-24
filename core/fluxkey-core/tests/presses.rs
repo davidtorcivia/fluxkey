@@ -107,11 +107,12 @@ fn slips_are_put_right() {
     for (keys, want) in [("tge", "the"), ("becausw", "because"), ("peple", "people"), ("wrold", "world")] {
         assert_eq!(t.fresh().word(keys).committed, want);
     }
-    // Two keys that came down together, whichever was first.
-    t.fresh().keys_after(&[('w', GAP), ('o', GAP), ('r', GAP), ('t', 20), ('k', GAP)]);
-    assert_eq!(t.space().committed, "work");
-    t.fresh().keys_after(&[('w', GAP), ('o', GAP), ('t', GAP), ('r', 20), ('k', GAP)]);
-    assert_eq!(t.space().committed, "work");
+    // Two keys that came down together, whichever was first. Nothing else has to be wrong for that.
+    for (one, two) in [('r', 't'), ('t', 'r')] {
+        t.fresh().keys_after(&[('w', GAP), ('o', GAP), (one, GAP), (two, 20), ('k', GAP)]);
+        assert_eq!(t.space().committed, "work");
+        assert!(t.e.decoder.lattice.last().unwrap().candidates[0].spatial_score > -1.0, "{one}{two}");
+    }
     // A key that bounced.
     t.fresh().keys_after(&[('w', GAP), ('o', GAP), ('o', 20), ('r', GAP), ('k', GAP)]);
     assert_eq!(t.space().committed, "work");
@@ -433,10 +434,15 @@ fn with_second_look(t: &mut Typist) -> (String, String, String) {
 fn a_second_look_is_taken_back_before_the_correction_itself() {
     let mut t = Typist::new();
     let (old, new, last) = with_second_look(&mut t);
+    let uses = |t: &Typist| t.e.brain.session_cache.get(&new).map(|c| format!("{c:?}"));
+    let before = uses(&t);
     t.keys("a");
     assert_eq!(t.e.take_back_previous(), pair(&format!("{new} {last}"), &format!("{old} {last}")));
     assert!(t.finished().ends_with(&[old.as_str(), last.as_str()]));
     assert_eq!(t.keys("n").0, "an");
+    t.space();
+    t.e.flush_pending_observation();
+    assert_eq!(uses(&t), before, "what was taken back is not learned");
 }
 
 #[test]
