@@ -2166,8 +2166,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     /** [epoch] is the [contextEpoch] for which [word] was predicted. */
     private fun showNextWord(word: String, epoch: Long) {
-        if (epoch != contextEpoch || activeRawWord.isNotEmpty() || keyboardView?.mode != KeyboardMode.QWERTY ||
-            currentHudAction != HudAction.None
+        if (epoch != contextEpoch || activeRawWord.isNotEmpty() || currentHudAction != HudAction.None ||
+            keyboardView?.let { it.mode != KeyboardMode.QWERTY } == true
         ) return
         currentHudAction = HudAction.InsertNextWord(word)
         notices.offerNextWord(word)

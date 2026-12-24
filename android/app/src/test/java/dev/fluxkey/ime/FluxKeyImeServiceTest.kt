@@ -2094,6 +2094,20 @@ open class FluxKeyImeServiceTest {
         assertEquals(listOf("teh"), learnedWords())
     }
 
+    @Test fun `the next word is offered without a view`() {
+        startWithoutView()
+        open()
+        val offered = ArrayList<String>()
+        ime.notices = object : Notices by ime.notices {
+            override fun offerNextWord(word: String) = offered.plusAssign(word)
+        }
+        ime.typeAll("hello ")
+        suggest("world")
+        assertEquals(listOf("world"), offered)
+        ime.onHudPillTap()
+        assertEquals("Hello world |", ed.toString())
+    }
+
     @Test fun `a word is over if the text is another when the keyboard is shown`() {
         open(text = "so ")
         type("te")
