@@ -366,9 +366,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val changes = newConfig.diff(lastConfig)
         lastConfig = Configuration(newConfig)
         if (changes != 0 && changes and KEYBOARD_CHANGES.inv() == 0) {
-            // From Android 12 on, method.xml says that this ends nothing. Before, the system would make a new view and
-            // start the input again, in the middle of a word.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) super.onConfigurationChanged(newConfig)
+            // The system would make a new view and start the input again, in the middle of a word, whatever method.xml says.
             checkIsWanted()
             return
         }

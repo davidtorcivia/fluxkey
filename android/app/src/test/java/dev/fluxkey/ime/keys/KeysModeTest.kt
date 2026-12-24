@@ -1,6 +1,7 @@
 package dev.fluxkey.ime.keys
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -15,6 +16,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.window.OnBackInvokedCallback
 import androidx.autofill.inline.Renderer
 import dev.fluxkey.ime.CAP_SENTENCES
 import dev.fluxkey.ime.CrashGuard
@@ -847,6 +849,70 @@ class KeysModeTest : ServiceRig() {
         keys.later(100)
         assertFalse(keys.press("back key"))
         assertTrue(ime.keys.isOn)
+    }
+
+    @Test fun `Back as a gesture is about the line while it is open, and else about the bar`() {
+        /** Who wants Back from this window. */
+        fun waiting(): List<OnBackInvokedCallback> {
+            val dispatcher = ime.window!!.window!!.onBackInvokedDispatcher
+            val all = dispatcher.javaClass.getDeclaredField("mCallbacks").apply { isAccessible = true }.get(dispatcher) as List<*>
+            return all.map { (it as android.util.Pair<*, *>).first as OnBackInvokedCallback }
+        }
+        // It is in the manifest, but not in this one.
+        ApplicationInfo::class.java.getMethod("setEnableOnBackInvokedCallback", Boolean::class.java).invoke(ime.applicationInfo, true)
+        haveKeys()
+        open(text = "so ")
+        val before = waiting()
+        sym()
+        type("eu")
+        assertEquals(before.size + 1, waiting().size)
+        (waiting() - before.toSet()).single().onBackInvoked()
+        assertFalse(ime.keys.isLineOpen)
+        assertEquals("so |", ed.toString())
+        assertTrue(ime.keys.isOn)
+        assertEquals(before, waiting())
+        sym()
+        ime.onFinishInput()
+        assertEquals(before, waiting())
+        open()
+        sym()
+        ime.keys.empty(isHeld = true)
+        assertEquals(before, waiting())
+    }
+
+    @Test fun `keys that come and go do not end the word`() {
+        haveKeys()
+        open()
+        val views = ArrayList<View>()
+        type("wor")
+        val config = Configuration(ime.resources.configuration)
+        ime.onConfigurationChanged(Configuration(config))
+        val bar = ime.keys.bar
+        for (i in 0..3) {
+            val isThere = i % 2 == 0
+            config.keyboard = if (isThere) Configuration.KEYBOARD_QWERTY else Configuration.KEYBOARD_NOKEYS
+            config.hardKeyboardHidden = if (isThere) Configuration.HARDKEYBOARDHIDDEN_NO else Configuration.HARDKEYBOARDHIDDEN_YES
+            config.keyboardHidden = config.hardKeyboardHidden
+            config.navigation = if (isThere) Configuration.NAVIGATION_DPAD else Configuration.NAVIGATION_NONAV
+            // Nothing was asked of the system, not even to look whether it is about more.
+            val tracked = trackedConfiguration()
+            ime.onConfigurationChanged(Configuration(config))
+            assertEquals(tracked, trackedConfiguration())
+            views += ime.keys.bar
+            letter("kkkk"[i])
+        }
+        assertTrue(views.all { it === bar })
+        assertEquals("Workkkk|", ed.toString())
+        assertEquals("the word is still open", 0 to 7, ed.composingStart to ed.composingEnd)
+        config.uiMode = config.uiMode xor Configuration.UI_MODE_NIGHT_MASK
+        ime.onConfigurationChanged(Configuration(config))
+        assertEquals("that is the system's", config.uiMode, trackedConfiguration()?.uiMode ?: config.uiMode)
+    }
+
+    /** What the system's own part of the service was last told. */
+    private fun trackedConfiguration(): Configuration? {
+        val tracker = InputMethodService::class.java.getDeclaredField("mConfigTracker").apply { isAccessible = true }.get(ime)
+        return tracker.javaClass.getDeclaredField("mLastKnownConfig").apply { isAccessible = true }.get(tracker)?.let { Configuration(it as Configuration) }
     }
 
     // ---- Settings, safe mode and what goes wrong

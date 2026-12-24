@@ -10,6 +10,8 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import dev.fluxkey.ime.CrashGuard
 import dev.fluxkey.ime.FluxKeyImeService
 import dev.fluxkey.ime.FluxPrefs
@@ -72,6 +74,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     /** When the key for speech went down. */
     private var talkMs = 0L
     private var door: View? = null
+    private var giveBack: (() -> Unit)? = null
 
     init {
         line.onChange = { sayLine() }
@@ -86,6 +89,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         inputs?.unregisterInputDeviceListener(listener)
         main.removeCallbacksAndMessages(null)
         openDoor(null)
+        takeBackKey(false)
     }
 
     // ---- What comes in ----
@@ -288,11 +292,24 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     /** From Android 17 on, Back is the app's while the bar rests. For another keyboard it closes the bar, as it does the glass. */
     private fun updateBack() {
+        takeBackKey(isOn && !isClosed && (line.isOpen || ime.isDictating))
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN) return
         val isResting = isOn && device.isBuiltInThere && !line.isOpen && !ime.isDictating
         ime.setBackDisposition(
             if (isResting) InputMethodService.BACK_DISPOSITION_ADJUST_NOTHING else InputMethodService.BACK_DISPOSITION_DEFAULT
         )
+    }
+
+    /** With gestures, Back would hide the bar without a word to us, though it is about the line or the speech. */
+    private fun takeBackKey(isWanted: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || isWanted == (giveBack != null)) return
+        giveBack?.invoke()
+        giveBack = null
+        if (!isWanted) return
+        val dispatcher = ime.window?.window?.onBackInvokedDispatcher ?: return
+        val onBack = OnBackInvokedCallback { guarded { if (line.isOpen) shutLine() else dropSpeech() } }
+        dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, onBack)
+        giveBack = { dispatcher.unregisterOnBackInvokedCallback(onBack) }
     }
 
     /** A sign that fails must not cost the letter that it is about. */
