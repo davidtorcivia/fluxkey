@@ -24,7 +24,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,11 +60,7 @@ open class FluxKeyImeServiceTest {
     private val brainFile get() = File(app.filesDir, "brain.flb")
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         // The process-wide store outlives a test, its directory does not.
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         startService()

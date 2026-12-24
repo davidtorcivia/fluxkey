@@ -15,7 +15,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -83,11 +82,7 @@ class AutoBackupTest {
     private val state get() = app.getSharedPreferences("fluxkey_backup", Context.MODE_PRIVATE)
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         AutoBackup.looks = longArrayOf(0L, 5L)
         AutoBackup.onTyping()
         forgetStore()

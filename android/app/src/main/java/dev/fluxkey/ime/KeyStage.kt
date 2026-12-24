@@ -75,9 +75,14 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
     /** The first of [actions] this layout has a key for. */
     fun key(vararg actions: KeyAction): KeySpec = actions.firstNotNullOfOrNull { a -> keys.firstOrNull { it.action == a } } ?: keys.last()
 
-    /** [scale] times the keyboard, with the keyboard point ([x], [y]) at the stage point ([atX], [atY]). */
-    fun frame(scale: Float, x: Float, y: Float, atX: Float, atY: Float, ground: Float = Float.MAX_VALUE, sky: Float = 0f, steady: Boolean = false) =
-        Frame(scale, x + (paneWidth / 2f - atX) / scale, y + (height / 2f - atY) / scale, ground, sky, steady)
+    /**
+     * [scale] times the keyboard, with the keyboard point ([x], [y]) at the stage point ([atX], [atY]). A window
+     * without room for the picture asks for nothing or less of it, and from there no camera finds its way.
+     */
+    fun frame(scale: Float, x: Float, y: Float, atX: Float, atY: Float, ground: Float = Float.MAX_VALUE, sky: Float = 0f, steady: Boolean = false): Frame {
+        val seen = if (scale.isFinite()) scale.coerceAtLeast(SMALLEST) else 1f
+        return Frame(seen, x + (paneWidth / 2f - atX) / seen, y + (height / 2f - atY) / seen, ground, sky, steady)
+    }
 
     /** The keyboard at its real size, where it really appears. */
     fun whole(): Frame {
@@ -86,7 +91,7 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
     }
 
     private fun wholeScale(): Float =
-        ((height - insetTop - (if (beside) 0f else kit.dp(120f))) / preview.measuredHeight.coerceAtLeast(1)).coerceAtMost(1f)
+        ((height - insetTop - (if (beside) 0f else kit.dp(120f))) / preview.measuredHeight.coerceAtLeast(1)).coerceIn(SMALLEST, 1f)
 
     val wholeHeight: Int get() = (preview.measuredHeight * wholeScale()).toInt()
 
@@ -210,6 +215,8 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
         const val MOVE_MS = 430L
         /** Between two places on the same screen. */
         const val HOP_MS = 320L
+        /** Enlargement at which there is nothing left to see. */
+        private const val SMALLEST = 0.01f
         val EASE = PathInterpolator(0.4f, 0f, 0.1f, 1f)
         private val EASE_ON = PathInterpolator(0.1f, 0.4f, 0.2f, 1f)
     }

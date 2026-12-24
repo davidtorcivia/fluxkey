@@ -4,7 +4,6 @@ import android.content.Context
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,11 +23,7 @@ class BackupTest {
     private val stored get() = app.getSharedPreferences("fluxkey_prefs", Context.MODE_PRIVATE)
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         forgetStore()
     }
 

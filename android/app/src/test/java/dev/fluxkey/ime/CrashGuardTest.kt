@@ -17,7 +17,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -49,11 +48,7 @@ class CrashGuardTest {
     private var clock = System.currentTimeMillis() - 100_000
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         updatedAt(1000L)
         newProcess()

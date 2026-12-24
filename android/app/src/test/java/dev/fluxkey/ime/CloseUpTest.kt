@@ -20,7 +20,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -45,11 +44,7 @@ class CloseUpTest {
     private val dp get() = a.resources.displayMetrics.density
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         installKeyboard(enabled = true, current = true)
     }

@@ -8,7 +8,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -39,11 +38,8 @@ class LanguageModelTest {
     private val installed = File(app.filesDir, "semantic_lm.gguf")
 
     @Before fun setUp() {
-        try {
-            engine = NativeEngine()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
+        engine = NativeEngine()
         ModelFile::class.java.getDeclaredField("cleaned").apply { isAccessible = true }.set(ModelFile, false)
         model = LanguageModel(app, prefs, engine)
     }

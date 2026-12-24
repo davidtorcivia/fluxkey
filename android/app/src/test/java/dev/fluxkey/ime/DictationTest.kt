@@ -19,7 +19,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -51,11 +50,7 @@ open class DictationTest {
     private var destroyed = false
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         SpeechEngine.provider = { { speech } }
         shadowOf(app).grantPermissions(Manifest.permission.RECORD_AUDIO)

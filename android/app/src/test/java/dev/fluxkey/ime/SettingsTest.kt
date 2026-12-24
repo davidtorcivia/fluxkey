@@ -3,6 +3,7 @@ package dev.fluxkey.ime
 import android.animation.ValueAnimator
 import android.content.Intent
 import android.os.Bundle
+import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
@@ -12,13 +13,14 @@ import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.SeekBar
 import android.widget.Switch
+import java.io.File
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeNoException
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,7 +31,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
-import java.io.File
 
 /** Needs the host build of `libfluxkey`, see [FluxKeyImeServiceTest]. */
 @RunWith(RobolectricTestRunner::class)
@@ -42,11 +43,7 @@ class SettingsTest {
     private val a get() = controller.get()
 
     @Before fun setUp() {
-        try {
-            NativeEngine().close()
-        } catch (e: LinkageError) {
-            assumeNoException("libfluxkey is not built for this machine", e)
-        }
+        needEngine()
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         installKeyboard(enabled = true, current = true)
     }
@@ -93,6 +90,24 @@ class SettingsTest {
         @Suppress("DEPRECATION")
         a.onBackPressed()
         assertTrue(a.isFinishing)
+    }
+
+    /** A window can be a strip: split screen, a free window, the largest display size. */
+    @Test fun `every screen opens in any window, however small, with and without animations`() {
+        val windows = listOf("w320dp-h470dp-mdpi", "w411dp-h180dp-xhdpi", "w411dp-h60dp-xhdpi", "w120dp-h700dp-xhdpi", "w800dp-h120dp-xhdpi", "w60dp-h60dp-xhdpi")
+        for (window in windows) for (scale in listOf(1f, 0f)) {
+            RuntimeEnvironment.setQualifiers(window)
+            setAnimatorScale(scale)
+            start()
+            for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup", "FluxKey")) {
+                if (name != "FluxKey") a.tap(name) else @Suppress("DEPRECATION") a.onBackPressed()
+                repeat(6) { shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS) }
+                assertTrue("$name in $window: ${a.preview.scaleX}", a.preview.scaleX > 0f && a.preview.translationX.isFinite())
+                if (name != "FluxKey" && name != "Backup") a.tap("Back")
+            }
+            controller.pause().stop().destroy()
+        }
+        start()
     }
 
     @Test fun `the open screen and what was typed survive a restart of the activity`() {

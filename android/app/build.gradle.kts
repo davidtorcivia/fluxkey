@@ -85,6 +85,9 @@ android {
         unitTests.all {
             it.systemProperty("java.library.path", rootProject.file("../core/target/release").path)
             it.systemProperty("fluxkey.assets", file("src/main/assets").path)
+            // A native library belongs to the first class loader that asks, and Robolectric has one for each kind of test.
+            it.setForkEvery(1L)
+            it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
             it.testLogging {
                 events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
                 exceptionFormat = TestExceptionFormat.FULL
