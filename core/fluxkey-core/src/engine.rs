@@ -1218,8 +1218,8 @@ impl FluxKeyEngine {
         if !self.last_commit_active {
             return None;
         }
-        if self.decoder.lattice.last()?.moved_space {
-            return self.put_space_back(true).map(|(now, then)| (now, then, false));
+        if self.decoder.lattice.last()?.apart.is_some() {
+            return self.put_space_back(0, true).map(|(now, then)| (now, then, false));
         }
         self.learn_edited_word();
         self.revert_to_keys(0)
@@ -1232,13 +1232,14 @@ impl FluxKeyEngine {
     /// Returns what stands in the text now and what has to stand there, both up to the end of the last finished
     /// word: `quikc brown fo` that became `quick brown fo` gives `quick brown` and `quikc brown`. A word that is
     /// the same in both is only there to find the place. There may be a comma or the like between the two.
+    /// A moved space is one change of two words, so there it can be three: `you can sleep` and `yo ucan sleep`.
     ///
     /// It is learned like [`Self::revert_and_learn_last`].
     pub fn take_back_previous(&mut self) -> Option<(String, String)> {
         let slots = &self.decoder.lattice;
         let last = slots.last()?;
-        if last.moved_space {
-            return self.put_space_back(true);
+        if last.apart.is_some() {
+            return self.put_space_back(0, true);
         }
         let last_word = last.committed.clone();
         let change_before = slots.iter().nth_back(1).and_then(|s| Some((s.committed.clone(), s.changed_from.clone()?)));
@@ -1249,7 +1250,11 @@ impl FluxKeyEngine {
         if last.is_changed() {
             return self.revert_to_keys(0).map(|(now, then, _)| (now, then));
         }
-        if slots.iter().nth_back(1)?.is_changed() {
+        let before = slots.iter().nth_back(1)?;
+        if before.apart.is_some() {
+            return self.put_space_back(1, true);
+        }
+        if before.is_changed() {
             let (now, then, _) = self.revert_to_keys(1)?;
             return Some((format!("{now} {last_word}"), format!("{then} {last_word}")));
         }
@@ -1314,36 +1319,41 @@ impl FluxKeyEngine {
         Some((old_word, raw_cased, learned_new))
     }
 
-    /// The last commit moved the space between the last two words by a letter. It goes back, and it stays there if
-    /// the same keys come again (`by_user`).
-    fn put_space_back(&mut self, by_user: bool) -> Option<(String, String)> {
-        let [.., first, last] = &mut self.decoder.lattice[..] else { return None };
-        let then_first = first.changed_from.take()?;
-        let now = format!("{} {}", first.committed, last.committed);
-        let then = format!("{then_first} {}", last.raw_literal);
-        let keys = format!("{} {}", first.raw_literal, last.raw_literal);
-        first.committed = then_first.clone();
-        last.committed = last.raw_literal.clone();
-        last.moved_space = false;
-        last.user_locked = true;
-        if let Some(p) = &mut self.pending_obs {
-            p.word = last.raw_literal.clone();
-            p.raw_literal = last.raw_literal.clone();
-            p.prev1 = Some(then_first.clone());
+    /// The commit of the last word, or of the one before it (`back` is 1), moved the space in front of that word by a
+    /// letter. It goes back, and it stays there if the same keys come again (`by_user`).
+    fn put_space_back(&mut self, back: usize, by_user: bool) -> Option<(String, String)> {
+        let at = self.decoder.lattice.len().checked_sub(2 + back)?;
+        let [first, second, later @ ..] = &mut self.decoder.lattice[at..] else { return None };
+        // Not if the word before has become another one since.
+        first.changed_from.as_ref()?;
+        let words = |slots: &[LatticeSlot]| slots.iter().map(|s| s.committed.clone()).collect::<Vec<_>>().join(" ");
+        let rest = words(later);
+        let new = format!("{} {}", first.committed, second.committed);
+        [*first, *second] = *second.apart.take()?;
+        for slot in [&mut *first, &mut *second] {
+            slot.user_locked = true;
+            slot.changed_from = None;
         }
-        if let Some(p) = &mut self.edited_obs {
-            p.word = then_first;
-            p.raw_literal = first.raw_literal.clone();
+        let old = format!("{} {}", first.committed, second.committed);
+        let keys = format!("{} {}", first.raw_literal, second.raw_literal);
+        if back == 0 {
+            // What is left is no word to learn.
+            self.pending_obs = None;
+            self.edited_obs = None;
+            self.last_commit_active = false;
+        } else if let Some(p) = &mut self.pending_obs {
+            (p.prev1, p.prev2) = (Some(second.committed.clone()), Some(first.committed.clone()));
         }
-        self.last_commit_active = false;
-        self.replace_in_sentence(&now, &then, 0);
+        let skip = word_count(&rest);
+        self.replace_in_sentence(&new, &old, skip);
         self.post(false);
         if by_user && !self.incognito {
-            let before = self.decoder.preceding_words(2).0;
-            self.brain.record_anti_correction(&keys, &now, before.as_deref());
+            let before = self.decoder.preceding_words(skip + word_count(&old)).0;
+            self.brain.record_anti_correction(&keys, &new, before.as_deref());
             self.brain.stats.record_revert();
         }
-        Some((now, then))
+        let with_rest = |words: String| if rest.is_empty() { words } else { format!("{words} {rest}") };
+        Some((with_rest(new), with_rest(old)))
     }
 
     /// How to learn `typed`. A capital that the keyboard added says nothing, so there the known casing counts.
@@ -1369,8 +1379,8 @@ impl FluxKeyEngine {
     /// (`by_user`), or it could not be made in the text. The word is not changed again, and it is learned as it
     /// is now. If that change was a moved space, the last word goes back as well, to what was typed.
     pub fn revert_retroactive_in_lattice(&mut self, restored_prev_word: &str, by_user: bool) {
-        if self.decoder.lattice.last().is_some_and(|s| s.moved_space) {
-            self.put_space_back(by_user);
+        if self.decoder.lattice.last().is_some_and(|s| s.apart.is_some()) {
+            self.put_space_back(0, by_user);
             return;
         }
         let [.., slot, last] = &mut self.decoder.lattice[..] else { return };

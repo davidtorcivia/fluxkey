@@ -366,6 +366,54 @@ fn a_moved_space_goes_back_and_stays_there() {
 }
 
 #[test]
+fn a_moved_space_goes_back_as_a_whole() {
+    let is_fragment = |t: &Typist| {
+        ["yo", "ucan"].iter().any(|w| t.e.brain.learned_words.contains_key(*w) || t.e.brain.unknown_words.contains_key(*w))
+    };
+    // One more word may follow, finished or not, and a comma after it.
+    for (word, open) in [("sleep", ""), ("sleep", "no"), ("slepe", "")] {
+        let mut t = Typist::new();
+        t.text("yo ucan");
+        t.word(word);
+        t.keys(open);
+        if word == "slepe" {
+            assert_eq!(t.e.take_back_previous(), pair("sleep", "slepe"));
+        }
+        assert_eq!(t.e.take_back_previous(), pair(&format!("you can {word}"), &format!("yo ucan {word}")));
+        assert_eq!(t.finished(), ["yo", "ucan", word]);
+        assert_eq!(t.e.decoder.sentence_words, ["yo", "ucan", word]);
+        assert_eq!(t.e.take_back_previous(), None);
+        assert_eq!(t.keys("w").0, format!("{open}w"));
+        t.space();
+        t.e.flush_pending_observation();
+        assert!(!is_fragment(&t));
+        t.fresh().text("yo");
+        assert!(!t.word("ucan").moved_space, "it was turned down");
+    }
+    let mut t = Typist::new();
+    t.text("yo ucan sleep now");
+    assert_eq!(t.e.take_back_previous(), None, "too long ago");
+
+    // One of the two words is gone, or is another one now.
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.e.on_word_deleted_matching("can");
+    assert_eq!(t.e.take_back_previous(), None);
+    t.e.revert_and_learn_last();
+    assert_eq!(t.finished(), ["you"]);
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.e.set_context_text("we can ");
+    assert_eq!(t.e.take_back_previous(), None);
+    let mut t = Typist::new();
+    t.text("th eback");
+    assert_eq!(t.finished(), ["the", "back"]);
+    assert!(t.word("space").merged_prev_word);
+    assert_eq!(t.e.take_back_previous(), pair("backspace", "back space"));
+    assert_eq!(t.e.take_back_previous(), None);
+}
+
+#[test]
 fn the_newest_change_is_taken_back_while_the_next_word_is_open() {
     let mut t = Typist::new();
     t.text("a quikc");

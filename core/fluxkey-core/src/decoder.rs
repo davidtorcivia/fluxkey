@@ -132,8 +132,9 @@ pub struct LatticeSlot {
     pub changed_from: Option<String>,
     /// When the space after it came.
     pub ended_ms: u64,
-    /// The space before it was moved by one letter when it was committed, which changed the word before too.
-    pub moved_space: bool,
+    /// The space before it was moved by one letter when it was committed, which changed the word before too. These
+    /// are the two words as they were, and from then on the new ones count as typed: neither goes back alone.
+    pub apart: Option<Box<[LatticeSlot; 2]>>,
     /// The keyboard took away a second capital that only came from letting go of Shift too late.
     pub late_shift: bool,
 }
@@ -150,9 +151,16 @@ impl LatticeSlot {
             user_locked: true,
             changed_from: None,
             ended_ms: 0,
-            moved_space: false,
+            apart: None,
             late_shift: false,
         }
+    }
+
+    fn count_as_typed(&mut self) {
+        let has_auto_capital = self.by_hand != self.raw_literal;
+        self.raw_literal = self.committed.clone();
+        self.by_hand = if has_auto_capital { self.committed.to_ascii_lowercase() } else { self.committed.clone() };
+        self.late_shift = false;
     }
 
     /// Whether the keyboard, or the user with its help, turned the typed letters into something else.
@@ -1369,6 +1377,7 @@ impl WordDecoder {
         // 8b. The space of real keys, one letter too early or too late (`th ecat`, `thec at`).
         let mut retroactive = None;
         let mut moved_space = false;
+        let mut was_before = None;
         let reads_now = candidates.first().map_or(0.0, |c| c.spatial_score);
         let moved = (!is_enter).then(|| self.space_elsewhere(&typed, &winner, reads_now, lexicon, lm, brain)).flatten();
         let has_moved = moved.is_some();
@@ -1385,6 +1394,7 @@ impl WordDecoder {
             };
             candidates = vec![candidate(&second)];
             if moved_space {
+                was_before = Some(slot.clone());
                 retroactive =
                     Some(RetroactiveEdit { words_back: 1, old_word: slot.committed.clone(), new_word: first });
             } else {
@@ -1555,7 +1565,10 @@ impl WordDecoder {
             if let Some(edit) = &retroactive {
                 slot.committed = edit.new_word.clone();
             }
-            slot.user_locked |= moved_space;
+            if moved_space {
+                slot.count_as_typed();
+                slot.user_locked = true;
+            }
         }
 
         let late_shift = is_late_shift && winner != as_typed;
@@ -1570,13 +1583,17 @@ impl WordDecoder {
         if merged_prev_word {
             self.lattice.pop();
             self.sentence_words.pop();
+            // The word that had changed this one is gone.
+            if let Some(slot) = self.lattice.last_mut() {
+                slot.changed_from = None;
+            }
         } else if let Some(ref retro) = retroactive {
             // `there I s` for `there is`: what is replaced can be two words.
             let rest = self.sentence_words.len().saturating_sub(retro.old_word.split(' ').count());
             self.sentence_words.truncate(rest);
             self.sentence_words.push(retro.new_word.clone());
         }
-        self.lattice.push(LatticeSlot {
+        let mut slot = LatticeSlot {
             committed: winner.clone(),
             raw_literal: slot_raw,
             by_hand,
@@ -1585,9 +1602,15 @@ impl WordDecoder {
             user_locked: word_case == WordCase::Mixed,
             changed_from: None,
             ended_ms: now_ms,
-            moved_space,
+            apart: None,
             late_shift,
-        });
+        };
+        if let Some(before) = was_before {
+            let typed = LatticeSlot { committed: slot.raw_literal.clone(), candidates: Vec::new(), ..slot.clone() };
+            slot.apart = Some(Box::new([before, typed]));
+            slot.count_as_typed();
+        }
+        self.lattice.push(slot);
         if self.lattice.len() > LATTICE_HISTORY {
             self.lattice.remove(0);
         }
@@ -1662,7 +1685,7 @@ impl WordDecoder {
         if self.sentence_boundary
             || self.after_symbol
             || slot.user_locked
-            || slot.moved_space
+            || slot.apart.is_some()
             || !all_pressed(&slot.taps)
             || !all_pressed(&self.taps)
             || [before, typed].iter().any(|w| w.is_empty() || !w.bytes().all(|b| b.is_ascii_alphabetic()))
