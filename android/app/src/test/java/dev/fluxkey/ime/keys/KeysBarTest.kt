@@ -433,12 +433,30 @@ class KeysBarTest {
     }
 
     @Test fun `bar and page have one ground, and everything on it can be read`() {
-        for (theme in FluxThemes.ALL) {
+        for (theme in listOf("+night", "+notnight").flatMap { light ->
+            RuntimeEnvironment.setQualifiers(light)
+            FluxThemes.ALL.indices.map { FluxThemes.resolve(RuntimeEnvironment.getApplication(), it) }
+        }) {
             val colors = BarColors.of(theme)
             assertEquals(theme.name, theme.bgColor, colors.ground)
             for (ground in listOf(colors.ground, colors.chosen)) assertTrue(theme.name, Palette.contrast(colors.text, ground) >= 4.5)
-            assertTrue(theme.name, Palette.contrast(colors.quiet, colors.ground) >= 3)
+            assertTrue(theme.name, Palette.contrast(colors.quiet, colors.ground) >= 4.5)
             assertTrue(theme.name, colors.chosen != colors.ground)
+        }
+    }
+
+    @Test fun `the new word can be told from the typed one in every theme`() {
+        start()
+        for (theme in FluxThemes.ALL) for (isShowing in listOf(false, true)) {
+            // The words may also be there when the theme changes.
+            signs.startField(FluxThemes.ALL.first { BarColors.of(it).isEven != BarColors.of(theme).isEven }, isPrivate = false, isSameVisit = false)
+            if (isShowing) signs.changed("form", "from")
+            signs.startField(theme, isPrivate = false, isSameVisit = isShowing)
+            if (!isShowing) signs.changed("form", "from")
+            wait(400)
+            val colors = BarColors.of(theme)
+            val wider = middleOf(0).width() > middleOf(1).width() + 0.5f * density
+            assertEquals("${theme.name}: bolder", Palette.contrast(colors.text, colors.quiet) < 1.2f, wider)
         }
     }
 
