@@ -155,6 +155,24 @@ class SettingsTest {
         assertEquals("Type here to try it", fields().single().hint.toString())
     }
 
+    /** The picture gets smaller once there is nothing left to set up, and the list comes up with it. */
+    @Test fun `once the keyboard is chosen the page is as if it had always been`() {
+        fun top() = IntArray(2).also { a.find("Theme")!!.getLocationOnScreen(it) }[1]
+        installKeyboard(enabled = true, current = true)
+        start()
+        val usual = top()
+        controller.pause().stop().destroy()
+
+        installKeyboard(enabled = true, current = false)
+        start()
+        assertTrue("${top()} is not below $usual", top() > usual)
+        controller.windowFocusChanged(false)
+        installKeyboard(enabled = true, current = true)
+        controller.windowFocusChanged(true)
+        a.settle()
+        assertEquals(usual, top())
+    }
+
     // ---- Preferences ----
 
     private fun putModel() = File(app.filesDir, "semantic_lm.gguf").apply {

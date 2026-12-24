@@ -324,6 +324,7 @@ class SettingsActivity : Activity() {
         if (!isShowing(page) || shell.horizon == page.horizon) return
         shell.horizon = page.horizon
         shell.requestLayout()
+        page.resizePicture()
         stage.look(page.crop, motionAllowed(), KeyStage.HOP_MS)
     }
 

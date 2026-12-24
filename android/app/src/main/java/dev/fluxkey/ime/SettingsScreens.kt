@@ -105,7 +105,15 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
                 setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), host.headroom())
         }
         view.pictureHeight = { room.height }
+        picture = room
         add(room)
+    }
+
+    private var picture: View? = null
+
+    /** The picture has another height. Nothing else on the page would make its room be measured again. */
+    fun resizePicture() {
+        picture?.requestLayout()
     }
 
     /** The name of this screen under its picture, and at most one action. Once it is scrolled away it stands next to the way back. */
