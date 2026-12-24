@@ -1,0 +1,182 @@
+package dev.fluxkey.ime.keys
+
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+
+/** `InputDevice.Builder` is there, but not for apps. Its setters differ a little between versions. */
+internal fun inputDevice(
+    id: Int, name: String, sources: Int, isExternal: Boolean = false, isAlphabetic: Boolean = false,
+    width: Float? = null, height: Float? = null, isVirtual: Boolean = false,
+): InputDevice {
+    val type = Class.forName("android.view.InputDevice\$Builder")
+    val builder = type.getConstructor().newInstance()
+    fun set(setter: String, value: Any) {
+        type.methods.first { it.name == setter && it.parameterCount == 1 }.invoke(builder, value)
+    }
+    set("setId", id)
+    set("setName", name)
+    set("setSources", sources)
+    set("setExternal", isExternal)
+    set("setKeyboardType", if (isAlphabetic) InputDevice.KEYBOARD_TYPE_ALPHABETIC else InputDevice.KEYBOARD_TYPE_NONE)
+    // Before Android 17 the number alone says so.
+    if (isVirtual && type.methods.any { it.name == "setIsVirtualDevice" }) set("setIsVirtualDevice", true)
+    val range = type.methods.first { it.name == "addMotionRange" }
+    width?.let { range.invoke(builder, MotionEvent.AXIS_X, sources, 0f, it, 0f, 0f, 0f) }
+    height?.let { range.invoke(builder, MotionEvent.AXIS_Y, sources, 0f, it, 0f, 0f, 0f) }
+    return type.getMethod("build").invoke(builder) as InputDevice
+}
+
+@RunWith(RobolectricTestRunner::class)
+class KeyDeviceTest {
+    private val devices = LinkedHashMap<Int, InputDevice>()
+
+    /** What the key map of each device says for Alt. The others know letters only, and an accent. */
+    private val printed = HashMap<Int, Map<Int, Char>>()
+    private var lookups = 0
+    private val maps = KeyMaps { id, code, meta ->
+        lookups++
+        val letter = code - KeyEvent.KEYCODE_A
+        when {
+            code == KeyEvent.KEYCODE_1 -> if (meta and KeyEvent.META_SHIFT_ON != 0) '!'.code else '1'.code
+            code == KeyEvent.KEYCODE_SPACE -> ' '.code
+            letter !in 0..25 -> 0
+            meta and KeyEvent.META_ALT_ON == 0 -> 'a'.code + letter
+            else -> printed[id]?.get(code)?.code ?: if (code == KeyEvent.KEYCODE_C) 'ç'.code else 0
+        }
+    }
+    private val keyboard = KeyDevice(devices::get, { devices.keys.toIntArray() }, maps)
+
+    private fun add(device: InputDevice) {
+        devices[device.id] = device
+    }
+
+    private fun event(
+        code: Int, deviceId: Int = 0, scan: Int = 30, action: Int = KeyEvent.ACTION_DOWN, repeat: Int = 0, meta: Int = 0, flags: Int = 0,
+    ) = KeyEvent(990, 1000, action, code, repeat, meta, deviceId, scan, flags, InputDevice.SOURCE_KEYBOARD)
+
+    private val titan get() = inputDevice(5, "TitanKey", InputDevice.SOURCE_KEYBOARD, isAlphabetic = true)
+    private val bluetooth get() = inputDevice(7, "Desk", InputDevice.SOURCE_KEYBOARD, isExternal = true, isAlphabetic = true)
+
+    @Test
+    fun `everything of the event arrives`() {
+        val key = keyboard.read(event(KeyEvent.KEYCODE_E, scan = 18, repeat = 3, meta = KeyEvent.META_ALT_ON))
+        assertEquals(KeyIn(KeyEvent.KEYCODE_E, 18, true, 3, 1000, 'e'.code, '2'.code, KeyEvent.META_ALT_ON), key)
+        val up = keyboard.read(event(KeyEvent.KEYCODE_E, scan = 18, action = KeyEvent.ACTION_UP, flags = KeyEvent.FLAG_CANCELED))
+        assertFalse(up.isDown)
+        assertTrue(up.isCancelled)
+    }
+
+    @Test
+    fun `keys without a device are those of the phone, with its printed signs`() {
+        for (letter in Keys.letters) {
+            val key = keyboard.read(event(KeyEvent.KEYCODE_A + (letter - 'a')))
+            assertTrue(key.isBuiltIn)
+            assertEquals(letter.code, key.plain)
+            assertEquals("$letter", Keys.signOf(letter), key.alt.toChar())
+        }
+        assertTrue("a letter from there is proof enough", keyboard.isInUse)
+    }
+
+    @Test
+    fun `signs printed on this phone win over the table`() {
+        printed[5] = (0..25).associate { KeyEvent.KEYCODE_A + it to '!' + it }
+        add(titan)
+        assertEquals('!'.code, keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 5)).alt)
+        assertEquals("the event does not name its device", '#'.code, keyboard.read(event(KeyEvent.KEYCODE_C)).alt)
+    }
+
+    @Test
+    fun `without a phone's key map the keys of the phone have the table`() {
+        add(titan)
+        assertEquals('9'.code, keyboard.read(event(KeyEvent.KEYCODE_C, deviceId = 5)).alt)
+    }
+
+    @Test
+    fun `another keyboard has its own signs`() {
+        add(bluetooth)
+        val key = keyboard.read(event(KeyEvent.KEYCODE_C, deviceId = 7))
+        assertFalse(key.isBuiltIn)
+        assertEquals('ç'.code, key.alt)
+        assertEquals(0, keyboard.read(event(KeyEvent.KEYCODE_D, deviceId = 7)).alt)
+        assertEquals('!'.code, keyboard.read(event(KeyEvent.KEYCODE_1, deviceId = 7, meta = KeyEvent.META_SHIFT_ON)).plain)
+        assertEquals('1'.code, keyboard.read(event(KeyEvent.KEYCODE_1, deviceId = 7, meta = KeyEvent.META_ALT_ON)).plain)
+    }
+
+    @Test
+    fun `keys that an app types have no scan code`() {
+        assertFalse(keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = KeyCharacterMap.VIRTUAL_KEYBOARD, scan = 0)).isBuiltIn)
+        assertFalse(keyboard.isInUse)
+        assertTrue(keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = KeyCharacterMap.VIRTUAL_KEYBOARD)).isBuiltIn)
+        assertTrue(keyboard.isInUse)
+    }
+
+    @Test
+    fun `which keyboards are in use`() {
+        assertFalse(keyboard.isInUse)
+        add(inputDevice(-1, "Virtual", InputDevice.SOURCE_KEYBOARD, isAlphabetic = true, isVirtual = true))
+        add(inputDevice(2, "gpio-keys", InputDevice.SOURCE_KEYBOARD))
+        add(bluetooth)
+        keyboard.devicesChanged()
+        assertFalse(keyboard.isBuiltInThere)
+        assertFalse("not before its first letter", keyboard.isInUse)
+        keyboard.read(event(KeyEvent.KEYCODE_VOLUME_UP, deviceId = 7))
+        assertFalse(keyboard.isInUse)
+        keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 7))
+        assertTrue(keyboard.isInUse)
+        keyboard.fieldClosed()
+        assertFalse(keyboard.isInUse)
+        keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 7))
+        devices.remove(7)
+        keyboard.devicesChanged()
+        assertFalse("it is gone", keyboard.isInUse)
+        add(titan)
+        keyboard.devicesChanged()
+        assertTrue(keyboard.isBuiltInThere)
+        assertTrue(keyboard.isInUse)
+    }
+
+    @Test
+    fun `which phone feels a thumb on its keys`() {
+        add(titan)
+        add(inputDevice(8, "Magic", InputDevice.SOURCE_TOUCHPAD, isExternal = true))
+        assertNull(keyboard.surface())
+        add(inputDevice(6, "touchPad", InputDevice.SOURCE_TOUCHPAD))
+        assertNotNull(keyboard.surface())
+    }
+
+    @Test
+    fun `the user chooses the Sym key`() {
+        keyboard.symKey = 251
+        val key = keyboard.read(event(403, scan = 251))
+        assertEquals(KeyEvent.KEYCODE_SYM, key.code)
+        assertEquals(251, key.scan)
+        keyboard.symKey = -KeyEvent.KEYCODE_ALT_LEFT
+        assertEquals(KeyEvent.KEYCODE_SYM, keyboard.read(event(KeyEvent.KEYCODE_ALT_LEFT, scan = 0)).code)
+    }
+
+    @Test
+    fun `the key map is asked once`() {
+        keyboard.read(event(KeyEvent.KEYCODE_A))
+        lookups = 0
+        for (letter in 0..25) keyboard.read(event(KeyEvent.KEYCODE_A + letter))
+        assertEquals(0, lookups)
+    }
+
+    @Test
+    fun `it works with what Android gives`() {
+        val key = KeyDevice().read(event(KeyEvent.KEYCODE_G))
+        assertEquals('g'.code, key.plain)
+        assertEquals('/'.code, key.alt)
+        assertEquals(' '.code, KeyDevice().read(event(KeyEvent.KEYCODE_SPACE)).plain)
+    }
+}
