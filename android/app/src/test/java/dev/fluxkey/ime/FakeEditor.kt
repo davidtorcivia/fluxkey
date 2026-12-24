@@ -20,6 +20,14 @@ import android.view.inputmethod.EditorInfo
 class FakeEditor(context: Context, text: String = "", private val queued: Boolean = false) {
     val buffer: Editable = SpannableStringBuilder()
     val keys = ArrayList<Int>()
+    val keyEvents = ArrayList<KeyEvent>()
+
+    /** What Enter was to do. */
+    val actions = ArrayList<Int>()
+    var clip = ""
+
+    /** Whether it can copy and the like. */
+    var hasMenu = true
 
     /** The text after each outermost batch of edits, which is when an app reports it. */
     val batches = ArrayList<String>()
@@ -63,6 +71,23 @@ class FakeEditor(context: Context, text: String = "", private val queued: Boolea
         }
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (event.action == KeyEvent.ACTION_DOWN) keys.add(event.keyCode)
+            keyEvents += event
+            return true
+        }
+        override fun performEditorAction(actionCode: Int): Boolean {
+            actions += actionCode
+            return true
+        }
+        override fun performContextMenuAction(id: Int): Boolean {
+            if (!hasMenu) return false
+            if (id == android.R.id.copy || id == android.R.id.cut) clip = buffer.substring(selStart, selEnd)
+            when (id) {
+                android.R.id.copy -> {}
+                android.R.id.cut -> write("")
+                android.R.id.paste -> write(clip)
+                android.R.id.selectAll -> Selection.setSelection(buffer, 0, buffer.length)
+                else -> return false
+            }
             return true
         }
     }

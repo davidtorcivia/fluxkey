@@ -56,6 +56,9 @@ import kotlin.random.Random
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w411dp-h891dp-xxhdpi")
 open class FluxKeyImeServiceTest : ServiceRig() {
+    /** Shift takes back the capitals that the field wants. */
+    protected open val shiftMakesSmall get() = true
+
     // --- Normal typing
 
     @Test fun `types and corrects`() {
@@ -82,7 +85,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         return engine.brainInspector().learned.map { it.word }
     }
 
-    @Test fun `shift inside a word capitalizes one letter and turns off`() {
+    @Test open fun `shift inside a word capitalizes one letter and turns off`() {
         open(text = "my ")
         type("i")
         shift()
@@ -96,7 +99,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertEquals("my iPhone and McDonald sent two PDFs from eBay on macOS, thanks O'Brien |", ed.toString())
     }
 
-    @Test fun `caps lock inside a word lasts until it is turned off`() {
+    @Test open fun `caps lock inside a word lasts until it is turned off`() {
         open(text = "a ")
         type("ab")
         shift(); capsLock()
@@ -229,7 +232,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertTrue("gRu" in learnedWords())
     }
 
-    @Test fun `undoing a correction restores the typed case`() {
+    @Test open fun `undoing a correction restores the typed case`() {
         for ((typed, corrected) in listOf("Qork" to "Work", "QORK" to "WORK", "qork" to "work")) {
             open(text = "my ")
             type("$typed ")
@@ -306,7 +309,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         return ed.toString()
     }
 
-    @Test fun `capitals from the field or a sentence start are not learned`() {
+    @Test open fun `capitals from the field or a sentence start are not learned`() {
         repeat(2) { assertEquals("MEET TADHG NOW |", typeIn("", "meet tadhg now ", TEXT or CAP_CHARACTERS)) }
         repeat(2) { assertEquals("The Kubectl Output |", typeIn("", "the kubectl output ", TEXT or CAP_WORDS)) }
         repeat(2) { assertEquals("Ok. Grafana is down |", typeIn("Ok. ", "grafana is down ", TEXT or CAP_SENTENCES)) }
@@ -453,7 +456,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertEquals("The |", ed.toString())
     }
 
-    @Test fun `caps flags in literal fields`() {
+    @Test open fun `caps flags in literal fields`() {
         open(TEXT or NO_SUGGESTIONS or CAP_WORDS)
         type("ab. cd")
         assertEquals("Ab. Cd|", ed.toString())
@@ -647,11 +650,13 @@ open class FluxKeyImeServiceTest : ServiceRig() {
             { field(noSuggestions or CAP_CHARACTERS, "ch.threema.app", hint = "Enter Threema ID") },
         )
         for (f in fields) repeat(3) {
-            open(f())
+            val info = f()
+            open(info)
             capsLock(); shift()
             type("jonh")
             type("\n")
-            assertEquals("jonh|", ed.toString().trim())
+            val isLower = shiftMakesSmall || info.inputType and CAP_CHARACTERS == 0
+            assertEquals(if (isLower) "jonh|" else "JONH|", ed.toString().trim())
             open(f())
             capsLock(); shift()
             type("zorblfrq\n")
@@ -1274,7 +1279,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertEquals("…", "\n".repeat(3000).plus("x").quotedShort())
     }
 
-    @Test fun `only masked fields hide the key names`() {
+    @Test open fun `only masked fields hide the key names`() {
         open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         assertTrue(kv.isPasswordField)
         open(TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
@@ -2112,7 +2117,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         startService(hasView = false)
     }
 
-    @Test fun `everything works without a view`() {
+    @Test open fun `everything works without a view`() {
         startWithoutView()
         open()
         ime.typeAll("hello teh ")
@@ -2155,7 +2160,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         }
     }
 
-    @Test fun `a view that never was on the screen shows the shift state`() {
+    @Test open fun `a view that never was on the screen shows the shift state`() {
         startWithoutView()
         open(text = "so ")
         shift(); capsLock()
@@ -2167,7 +2172,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         assertEquals(ShiftMode.LOWER, view.shiftMode)
     }
 
-    @Test fun `the source of a letter can know its case`() {
+    @Test open fun `the source of a letter can know its case`() {
         open(text = "so ")
         val case = ArrayList<LetterCase>()
         for ((c, own) in listOf('a' to LetterCase.SHIFT, 'b' to LetterCase.LOWER, 'c' to null)) {
@@ -2537,7 +2542,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         }
     }
 
-    @Test fun `the system is asked again whether to show the keyboard`() {
+    @Test open fun `the system is asked again whether to show the keyboard`() {
         val asked = ArrayList<String>()
         val ops = Class.forName("com.android.internal.inputmethod.IInputMethodPrivilegedOperations")
         val proxy = Proxy.newProxyInstance(ops.classLoader, arrayOf(ops)) { _, method, args ->
@@ -2815,7 +2820,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    @Test fun `what is copied while the keyboard is open can be pasted`() {
+    @Test open fun `what is copied while the keyboard is open can be pasted`() {
         // Clip timestamps come from Robolectric's clock, which starts near 0.
         later(System.currentTimeMillis() - SystemClock.uptimeMillis() - 5000)
         open()
@@ -2914,7 +2919,7 @@ open class FluxKeyImeServiceTest : ServiceRig() {
 
     // --- Cursor reports
 
-    @Test fun `words inserted in front of a word are corrected`() {
+    @Test open fun `words inserted in front of a word are corrected`() {
         open(text = "I like |cats")
         type("teh bgi ")
         assertEquals("I like the big |cats", ed.toString())

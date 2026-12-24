@@ -88,7 +88,7 @@ abstract class ServiceRig {
     protected val engine: NativeEngine
         get() = FluxKeyImeService::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(ime) as NativeEngine
 
-    protected val model: LanguageModel
+    internal val model: LanguageModel
         get() = FluxKeyImeService::class.java.getDeclaredField("model").apply { isAccessible = true }.get(ime) as LanguageModel
 
     protected fun layOut(view: View) {
