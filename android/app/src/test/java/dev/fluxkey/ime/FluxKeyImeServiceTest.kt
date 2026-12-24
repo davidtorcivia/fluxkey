@@ -1918,6 +1918,24 @@ open class FluxKeyImeServiceTest : ServiceRig() {
         }
     }
 
+    @Test fun `Down goes back through every Up, also those that only taught or ended a word`() {
+        for (typed in listOf("so teh is ", "so teh is", "so zylka teh is ", "so teh zylka ", "so teh dont.com")) {
+            startClean()
+            open()
+            type(typed)
+            val seen = arrayListOf(ed.toString())
+            val before = taught()
+            // The second one finds nothing left to do for the last word, or does it.
+            repeat(2) { undo(); seen += ed.toString() }
+            assertFalse(typed, seen[0] == seen[2])
+            for (text in seen.dropLast(1).reversed()) {
+                cycle()
+                assertEquals(typed, text, ed.toString())
+            }
+            assertEquals(typed, before, taught())
+        }
+    }
+
     @Test fun `letters behind digits stay as typed`() {
         for ((typed, there) in listOf("2nd" to "2nd", "10mg" to "10mg", "3pm" to "3pm", "3D" to "3D", "covid19s" to "covid19s", "5teh" to "5teh")) {
             open(text = "the ")
@@ -1938,6 +1956,10 @@ open class FluxKeyImeServiceTest : ServiceRig() {
             "I saw him.| today" to "I saw him| today",
             "foo.|bar" to "foo|bar",
             "I (saw) |today" to "I (saw |today",
+            // Here it stood in front of the mark already.
+            "I saw -|" to "I saw |",
+            "I saw -|today" to "I saw |today",
+            "I saw \n|" to "I saw |",
         )) {
             open()
             report(500) { ed.set(text) }

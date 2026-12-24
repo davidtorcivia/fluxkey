@@ -606,23 +606,26 @@ class InputConnectionBridge {
         }
     }
 
+    /** The [text] that went, and what is [before] the cursor now. With [hasLeftSpace] that ends with the space that stood behind the text. */
+    data class Deleted(val text: String, val before: String, val hasLeftSpace: Boolean = false)
+
     /**
      * Swipe Left: deletes the entire preceding word (including trailing space/NBSP) and returns
      * the exact deleted text + updated preceding context so callers need ZERO follow-up read IPCs!
      */
-    fun deleteLastWordWithContext(ic: InputConnection?): Pair<String, String> {
-        ic ?: return "" to ""
+    fun deleteLastWordWithContext(ic: InputConnection?): Deleted {
+        ic ?: return Deleted("", "")
         ic.beginBatchEdit()
         try {
             ic.finishComposingText()
-            val snap = getSurroundingSnapshot(ic, 96, 1) ?: return "" to ""
+            val snap = getSurroundingSnapshot(ic, 96, 1) ?: return Deleted("", "")
             if (snap.hasSelection) {
                 val sel = ic.getSelectedText(0)?.toString() ?: ""
                 ic.commitText("", 1)
-                return sel to snap.before
+                return Deleted(sel, snap.before)
             }
             val before = snap.before
-            if (before.isEmpty()) return "" to ""
+            if (before.isEmpty()) return Deleted("", "")
 
             var end = before.length
             // Consume trailing spaces / NBSPs (stop at newline).
@@ -631,13 +634,13 @@ class InputConnectionBridge {
             }
             if (end == 0) {
                 ic.deleteSurroundingText(before.length, 0)
-                return before to ""
+                return Deleted(before, "")
             }
             if (before[end - 1] == '\n') {
                 val delCount = before.length - (end - 1)
                 val deleted = before.substring(end - 1)
                 ic.deleteSurroundingText(delCount, 0)
-                return deleted to before.substring(0, end - 1)
+                return Deleted(deleted, before.substring(0, end - 1))
             }
 
             var start = end
@@ -663,12 +666,12 @@ class InputConnectionBridge {
                 // `I saw. |today`: the space after the mark is the only one between the words.
                 ic.deleteSurroundingText(delLen, 0)
                 ic.commitText(before.substring(end, end + 1), 1)
-                return before.substring(start, end) to before.substring(0, start) + before[end]
+                return Deleted(before.substring(start, end), before.substring(0, start) + before[end], hasLeftSpace = true)
             }
             if (delLen > 0) {
                 ic.deleteSurroundingText(delLen, 0)
             }
-            return deleted to before.substring(0, start)
+            return Deleted(deleted, before.substring(0, start))
         } finally {
             ic.endBatchEdit()
         }

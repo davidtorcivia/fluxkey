@@ -78,6 +78,7 @@ internal class UndoLedger {
 
     val newest: Act? get() = acts.lastOrNull()
     val newestUndone: Undone? get() = undone.lastOrNull()
+    val undoneCount: Int get() = undone.size
 
     /** How many deleted texts come back one after the other. */
     val deletions: Int get() = acts.asReversed().takeWhile { it.kind == Act.Kind.DELETION }.size
@@ -101,16 +102,17 @@ internal class UndoLedger {
         return true
     }
 
-    /** [text] was deleted, and [before] is left: more than [PLACE] characters, or all there is. */
-    fun addDeletion(text: String, before: String, timeMs: Long, wasOpen: Boolean = false) {
+    /**
+     * [text] was deleted, and [before] is left: more than [PLACE] characters, or all there is.
+     *
+     * @param hasLeftSpace "saw[.] today": the space at the end of [before] stood behind [text].
+     */
+    fun addDeletion(text: String, before: String, timeMs: Long, wasOpen: Boolean = false, hasLeftSpace: Boolean = false) {
         // "one [two ]" and "one[ two] " are the same, but the space before it may still go.
         val hasBothSpaces = before.isNotEmpty() && isSpace(before.last()) && isSpace(text.last()) && !text.isBlank()
-        // "saw[.] today": the space behind the mark stays.
-        val keepsSpace = before.length > 1 && isSpace(before.last()) && isWordChar(before[before.length - 2]) &&
-            text.none { isWordChar(it) || isSpace(it) }
-        val place = if (hasBothSpaces || keepsSpace) before.dropLast(1) else before
+        val place = if (hasBothSpaces || hasLeftSpace) before.dropLast(1) else before
         val old = if (hasBothSpaces) before.last() + text.dropLast(1) else text
-        val own = if (hasBothSpaces || keepsSpace) " " else ""
+        val own = if (hasBothSpaces || hasLeftSpace) " " else ""
         add(Act(Act.Kind.DELETION, place.takeLast(PLACE), old, "", timeMs, own, wasOpen = wasOpen))
     }
 
@@ -189,9 +191,11 @@ internal class UndoLedger {
         val isUnfinished = open.isEmpty() && words > 0 && isWordChar(settled.last())
         if (isUnfinished) words--
         val isMidWord = isUnfinished || open.isNotEmpty()
-        val isLate = words > 1 || isMidWord && nowMs - maxOf(act.timeMs, takenBackMs) > MID_WORD_MS
+        val isLate = words > 1 || isMidWord && isTooLateMidWord(act, nowMs)
         return if (isLate) null else Found(later, words, isMidWord, isRightBehind = isAt(act.own, 0, later))
     }
+
+    fun isTooLateMidWord(act: Act, nowMs: Long) = nowMs - maxOf(act.timeMs, takenBackMs) > MID_WORD_MS
 
     /**
      * [later] as it has to follow [left], which ends with [Act.old]: no two words become one, and no space is left over where
@@ -283,7 +287,7 @@ internal class UndoLedger {
         private const val MAX_LATER = 200
 
         /** In the middle of a word, Swipe Up is about that word as soon as the user must have seen what happened before. */
-        private const val MID_WORD_MS = 2000L
+        const val MID_WORD_MS = 2000L
 
         private fun isSpace(c: Char) = c == ' ' || c == '\u00A0'
         private fun isWordChar(c: Char) = c.isLetterOrDigit() || c == '\''

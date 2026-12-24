@@ -20,6 +20,12 @@ internal interface BarTaps {
     /** The word as it was typed, or the text that was deleted. */
     fun takeBack()
 
+    /** What Swipe Up may take back next. Null if there is nothing. */
+    fun newest(): Act?
+
+    /** Whether Swipe Up does take [act] back next. */
+    fun takesBack(act: Act): Boolean
+
     /** One of the results of the line, by its place. */
     fun result(index: Int)
     fun fault()
@@ -46,6 +52,10 @@ internal class KeysSigns(
     private var guess: Said? = null
     private var stopFault = {}
     private var stopAct = {}
+
+    /** What the word on the bar offers to take back. */
+    private var offered: Act? = null
+    private var stopCheck = {}
     private var stopGuess = {}
 
     /** The choices in the order in which they were first seen. */
@@ -139,7 +149,9 @@ internal class KeysSigns(
     private fun drop() {
         stopAct()
         stopGuess()
+        stopCheck()
         act = null
+        offered = null
         guess = null
         choices = emptyList()
     }
@@ -151,6 +163,8 @@ internal class KeysSigns(
         say(if (isKnown) "Autocorrected $typed to $word" else "Autocorrected to $word")
         val words = listOfNotNull(BarWord(word, isFixed = true), if (isKnown) BarWord(typed, isQuiet = true, spoken = "Back to $typed") else null)
         did(BarLine(words), CHANGED_MS) { if (it > 0) taps.takeBack() }
+        // The change is noted only after it was shown.
+        if (act != null) stopCheck = timer.after(0L) { offered = taps.newest() }
     }
 
     override fun tookBack(word: String) {
@@ -188,7 +202,9 @@ internal class KeysSigns(
 
     override fun settle() {
         stopAct()
+        stopCheck()
         act = null
+        offered = null
         choices = emptyList()
         refresh()
     }
@@ -230,7 +246,21 @@ internal class KeysSigns(
     override fun clear() {
         keyAt = SystemClock.uptimeMillis()
         nextWord(null)
-        if (act?.isShort == true) settle()
+        if (act?.isShort == true) settle() else check()
+    }
+
+    /** The bar offers only what Swipe Up does. Once the user has gone on too far for that, the words go. */
+    fun check() {
+        val act = act
+        if (act == null || act.isShort || act.line.words.size < 2) return
+        val offered = offered ?: taps.newest() ?: return settle()
+        this.offered = offered
+        stopCheck()
+        stopCheck = timer.after(0L) {
+            if (!taps.takesBack(offered)) return@after settle()
+            val left = offered.timeMs + UndoLedger.MID_WORD_MS + 1 - SystemClock.uptimeMillis()
+            if (left > 0) stopCheck = timer.after(left) { if (!taps.takesBack(offered)) settle() }
+        }
     }
 
     private fun refresh() = bar.show((fault ?: act ?: guess)?.line ?: BarWords.EMPTY)

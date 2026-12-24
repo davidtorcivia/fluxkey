@@ -365,13 +365,13 @@ open class InputConnectionBridgeTest {
 
     @Test fun `delete word returns what it removed`() {
         ed.set("say hello  |")
-        assertEquals("hello  " to "say ", bridge.deleteLastWordWithContext(ic))
+        assertEquals(InputConnectionBridge.Deleted("hello  ", "say "), bridge.deleteLastWordWithContext(ic))
         assertEquals("say |", ed.toString())
     }
 
     @Test fun `delete word with a selection removes only the selection`() {
         ed.set("say |hello| you")
-        assertEquals("hello" to "say ", bridge.deleteLastWordWithContext(ic))
+        assertEquals(InputConnectionBridge.Deleted("hello", "say "), bridge.deleteLastWordWithContext(ic))
         assertEquals("say | you", ed.toString())
     }
 

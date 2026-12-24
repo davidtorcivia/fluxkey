@@ -69,6 +69,9 @@ class KeysBarTest {
 
     private val done = ArrayList<String>()
     private var onChoice: (Int) -> Unit = {}
+
+    /** What Swipe Up would take back. */
+    private var newest: Act? = Act(Act.Kind.CORRECTION, "", "teh", "the", 0L)
     private val taps = object : BarTaps {
         override fun choice(index: Int) {
             done += "choice $index"
@@ -76,6 +79,8 @@ class KeysBarTest {
         }
         override fun nextWord(word: String) { done += "next $word" }
         override fun takeBack() { done += "back" }
+        override fun newest() = newest
+        override fun takesBack(act: Act) = act === newest
         override fun result(index: Int) { done += "result $index" }
         override fun fault() { done += "fault" }
         override fun empty(isHeld: Boolean) { done += if (isHeld) "empty held" else "empty" }

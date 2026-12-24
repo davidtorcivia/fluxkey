@@ -324,6 +324,63 @@ class KeysModeTest : ServiceRig() {
         keys.idle()
     }
 
+    @Test fun `the bar lets go of what Up no longer takes back`() {
+        /** Nothing is learned yet. */
+        fun begin() {
+            startClean()
+            haveKeys()
+            open(lines, "so ")
+        }
+        /** Up does what the bar offers, and if it offers nothing the change stays. */
+        fun check(typed: String, isOffered: Boolean, back: String) {
+            keys.later(50)
+            keys.idle()
+            val there = ed.toString()
+            assertEquals(typed, if (isOffered) 2 else 0, said().size)
+            keys.swipe(Swipe.UP)
+            assertEquals(typed, back, ed.toString())
+            if (!isOffered) assertTrue("$there $back", "the" in back)
+        }
+        for ((typed, isOffered, back) in listOf(
+            Triple("teh so ", true, "so teh so |"),
+            Triple("teh so is", true, "so teh so is|"),
+            Triple("teh so is ", false, "so the so is |"),
+            // A new word that the engine does not know comes first.
+            Triple("teh zylka ", false, "so the zylka |"),
+            // Up is about the capital, about which nothing was said.
+            Triple("teh i ", false, "so the i |"),
+            Triple("teh 4 ", true, "so teh 4 |"),
+            Triple("teh 4 5 ", false, "so the 4 5 |"),
+            Triple("some thing ", true, "so some thing |"),
+        )) {
+            begin()
+            type(typed)
+            keys.idle()
+            if (typed.startsWith("some")) assertEquals(listOf("something", "some thing"), said())
+            check(typed, isOffered, back)
+        }
+        // In the middle of a word it is the word after two seconds.
+        for ((ms, isOffered, back) in listOf(Triple(1500L, true, "so teh i|"), Triple(2100L, false, "so the i |"))) {
+            begin()
+            type("teh ")
+            keys.later(ms - 130)
+            letter('i')
+            check("teh i after $ms", isOffered, back)
+        }
+        begin()
+        type("teh i")
+        keys.later(1500)
+        assertEquals(2, said().size)
+        keys.later(500)
+        check("teh i", false, "so the i |")
+        // The cursor is somewhere else.
+        begin()
+        type("teh ")
+        report(500) { ed.set("so t|he ") }
+        keys.idle()
+        assertEquals(emptyList<String>(), said())
+    }
+
     @Test fun `what a scanner types is no misspelt word`() {
         attach(5)
         for ((typed, there) in listOf("teh wrold " to "teh wrold |", "widgte " to "widgte |", "teh. " to "teh. |")) {
@@ -560,6 +617,22 @@ class KeysModeTest : ServiceRig() {
             assertEquals("the word is open", 3 to 7, ed.composingStart to ed.composingEnd)
             type("s")
             assertEquals("so don${name}s|", ed.toString())
+        }
+        // More text than is read, and words that the sign has changed.
+        var id = 100
+        for (text in listOf("ha ".repeat(50), "The quick brown fox. ".repeat(9), "a".repeat(95) + " ")) for (word in listOf("", "teh", "yo ucan")) {
+            for ((name, sign) in listOf("k" to "'", "v" to "?", "w" to "1")) {
+                open(lines, text, id = id++)
+                type(word)
+                val typed = ed.toString().removeSuffix("|")
+                keys.later(130)
+                val down = SystemClock.uptimeMillis()
+                late(name, KeyEvent.ACTION_DOWN, down, down)
+                keys.pass(400)
+                assertTrue("$ed", sign in ed.toString().takeLast(4))
+                late(name, KeyEvent.ACTION_UP, down, down + 80)
+                assertEquals("$typed$name|".lowercase(), ed.toString().lowercase())
+            }
         }
     }
 

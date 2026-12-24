@@ -192,6 +192,11 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         openDoor(null)
     }
 
+    /** The cursor is elsewhere. */
+    fun checkOffer() {
+        if (isOn) signs.check()
+    }
+
     /** Before the next letter the glass is there again. */
     private fun useGlass() {
         device.giveWay()
@@ -547,6 +552,8 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     override fun nextWord(word: String) = ime.insertNextWord()
     override fun takeBack() = takeBack(undoKey = null)
+    override fun newest() = ime.newestAct
+    override fun takesBack(act: Act) = ime.takesBack(act)
     override fun result(index: Int) = line(LineEvent.Pick(index))
 
     override fun fault() {
