@@ -280,8 +280,11 @@ fn a_late_shift_leaves_one_capital() {
         t.fresh().text("i got my");
         assert_eq!(t.word(typed).committed, typed);
     }
-    t.e.flush_pending_observation();
-    assert_eq!(t.e.brain.learned_words["msc"].canonical, "MSc");
+    // Such capitals are learned at once.
+    let mut other = Typist::new();
+    other.word("DMed");
+    other.e.flush_pending_observation();
+    assert_eq!(other.e.brain.learned_words["dmed"].canonical, "DMed");
     for (typed, want) in [("USed", "Used"), ("BEing", "Being"), ("NEed", "Need"), ("OKay", "Okay"), ("THw", "The")] {
         assert_eq!(t.fresh().word(typed).committed, want);
     }
@@ -446,6 +449,7 @@ fn a_moved_space_goes_back_as_a_whole() {
     t.word("ep");
     t.e.flush_pending_observation();
     assert!(!is_fragment(&t));
+    assert_eq!(t.e.brain.session_cache.keys().collect::<Vec<_>>(), ["sleep"]);
 
     let mut t = Typist::new();
     t.text("yo ucan sleep now");
@@ -623,6 +627,18 @@ fn what_the_user_taught_last_can_be_taken_back() {
 }
 
 #[test]
+fn a_second_look_that_stands_again_does_not_count_for_the_word_before_it() {
+    let mut t = Typist::new();
+    let (old, _, _) = with_second_look(&mut t);
+    let uses = |t: &Typist| t.e.brain.session_cache.get(&old).map(|c| format!("{c:?}"));
+    let before = uses(&t);
+    t.e.take_back_previous().unwrap();
+    t.e.take_back_learning();
+    t.e.flush_pending_observation();
+    assert_eq!(uses(&t), before);
+}
+
+#[test]
 fn only_the_newest_learning_is_taken_back() {
     let mut t = Typist::new();
     t.e.learn_word_explicit("zorbix");
@@ -648,11 +664,13 @@ fn only_the_newest_learning_is_taken_back() {
     ];
     for other in others {
         t.e.learn_word_explicit("mczorb");
+        let count = t.e.brain.learned_words["mczorb"].count;
         other(&mut t);
         t.e.take_back_learning();
-        assert!(t.e.brain.learned_words.contains_key("mczorb"));
+        assert_eq!(t.e.brain.learned_words["mczorb"].count, count);
     }
 
+    let mut t = Typist::new();
     t.e.learn_word_explicit("quikc");
     t.e.set_incognito(true);
     t.e.learn_late("zylka", true);
