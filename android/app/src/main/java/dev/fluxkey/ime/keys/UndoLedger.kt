@@ -1,5 +1,7 @@
 package dev.fluxkey.ime.keys
 
+import dev.fluxkey.ime.needsSpaceAfter
+
 /** Something that the keyboard or a swipe did to the text: [old] became [new]. */
 internal class Act(
     val kind: Kind,
@@ -8,14 +10,17 @@ internal class Act(
     val old: String,
     val new: String,
     val timeMs: Long,
-    /** Words that the same key has put behind it. */
-    val ownWords: Int = 0,
+    /** What the same key has put behind it. */
+    var own: String = "",
 ) {
     enum class Kind {
         CORRECTION,
 
         /** The word before the one that was finished. */
         WORD_BEFORE,
+
+        /** Two words that got their space one letter further left or right. */
+        MOVED_SPACE,
         DELETION,
 
         /** Two spaces became a period and a space. */
@@ -31,6 +36,9 @@ internal class Act(
 
     val isCaseOnly: Boolean get() = old.equals(new, ignoreCase = true)
 
+    /** Something went or came as it was, so what is typed next need not fit to it. */
+    val isWholeText: Boolean get() = kind == Kind.DELETION || kind == Kind.SPEECH || kind == Kind.SPEECH_GONE
+
     override fun toString() = "$kind \"$old\" -> \"$new\""
 }
 
@@ -38,26 +46,27 @@ internal class Act(
  * The newest [Act] in the text.
  *
  * @param later what stands behind it, with the word being typed.
- * @param words how many finished words that is. The keyboard may have put some of them there, see [Act.ownWords].
+ * @param wordsSince how many words the user has finished since.
+ * @param isMidWord the user is in the middle of another one.
+ * @param isRightBehind nothing stands there but what came with the act, see [Act.own].
  */
-internal data class Found(val later: String, val words: Int, val isMidWord: Boolean)
+internal data class Found(val later: String, val wordsSince: Int, val isMidWord: Boolean, val isRightBehind: Boolean)
 
-/** The engine's part when the user has typed on since: [Act.old] stands again where [Act.new] was. */
-internal fun interface LateUndo {
-    /**
-     * @param wordsAfter finished words between [act] and the word being typed. All of them stay, and so does that word.
-     * @param before the text up to the word being typed.
-     */
-    fun tookBack(act: Act, wordsAfter: Int, before: String)
-}
+/** What Swipe Up taught the engine about [typed], to forget exactly that again. */
+internal class Lesson(val typed: String, val rejected: String, val isNewWord: Boolean, val isNewRejection: Boolean)
 
 /**
  * What Swipe Up can take back, the newest last. Each act knows the text around it and finds itself there again, so that
  * nobody has to count what is typed after it. What does not look as expected stays as it is.
  */
 internal class UndoLedger {
-    /** To put an act back that was taken back. [later] was behind it, and [open] of that the word being typed. */
-    class Undone(val act: Act, val later: String, val open: String)
+    /**
+     * To put an act back that was taken back. Then the text ended with [was], and now it ends with [now]. [open] is the word
+     * that was being typed.
+     */
+    class Undone(val act: Act, val was: String, val now: String, val open: String) {
+        var lesson: Lesson? = null
+    }
 
     private val acts = ArrayDeque<Act>()
     private val undone = ArrayDeque<Undone>()
@@ -79,10 +88,10 @@ internal class UndoLedger {
      * A key made [new] of [old], and [before] ends with that and [end]. Not kept if it does not. With other capitals it is
      * the app that changed them.
      */
-    fun addChange(kind: Act.Kind, before: String, old: String, new: String, end: String, timeMs: Long, ownWords: Int = 0) {
+    fun addChange(kind: Act.Kind, before: String, old: String, new: String, end: String, timeMs: Long, own: String = end) {
         val from = before.length - end.length - new.length
         if (from < 0 || !isAt(before, from, new + end, ignoreCase = true)) return
-        add(Act(kind, before.take(from).takeLast(PLACE), old, before.substring(from, from + new.length), timeMs, ownWords))
+        add(Act(kind, before.take(from).takeLast(PLACE), old, before.substring(from, from + new.length), timeMs, own))
     }
 
     /** [text] was deleted, and [before] is left: more than [PLACE] characters, or all there is. */
@@ -91,7 +100,7 @@ internal class UndoLedger {
         val hasBothSpaces = before.isNotEmpty() && isSpace(before.last()) && isSpace(text.last()) && !text.isBlank()
         val place = if (hasBothSpaces) before.dropLast(1) else before
         val old = if (hasBothSpaces) before.last() + text.dropLast(1) else text
-        add(Act(Act.Kind.DELETION, place.takeLast(PLACE), old, "", timeMs))
+        add(Act(Act.Kind.DELETION, place.takeLast(PLACE), old, "", timeMs, own = if (hasBothSpaces) " " else ""))
     }
 
     /** Knows [act] from an earlier visit to this place, unless it is here already. */
@@ -115,9 +124,9 @@ internal class UndoLedger {
         val old = known?.old ?: typed
         if (old != word) {
             val place = known?.place ?: top?.let { "${it.place}${it.old} " } ?: before.dropLast(word.length + end.length)
-            add(Act(Act.Kind.CORRECTION, place.takeLast(PLACE), old, word, timeMs))
+            add(Act(Act.Kind.CORRECTION, place.takeLast(PLACE), old, word, timeMs, end))
         }
-        if (top != null) acts += top
+        if (top != null) acts += top.also { it.own = " $word$end" }
     }
 
     /** The mark that two spaces made is another one now, or null: the user typed it after all. */
@@ -125,6 +134,14 @@ internal class UndoLedger {
         val act = newest?.takeIf { it.kind == Act.Kind.SENTENCE_END } ?: return
         acts.removeLast()
         if (new != null) acts += Act(act.kind, act.place, act.old, new, act.timeMs)
+    }
+
+    /** The mark that came with the newest acts is another one now. */
+    fun changeOwnMark(old: String, new: String) {
+        for (act in acts.reversed()) {
+            if (!act.own.endsWith("$old ")) return
+            act.own = act.own.dropLast(old.length + 1) + new + " "
+        }
     }
 
     /**
@@ -157,18 +174,35 @@ internal class UndoLedger {
         if (act.place.length < PLACE && !isWhole) return null
         val later = find(act, before)?.takeIf { it.endsWith(open) } ?: return null
         val settled = later.dropLast(open.length)
-        var words = settled.indices.count { isWordChar(settled[it]) && (it == 0 || !isWordChar(settled[it - 1])) }
-        val isUnfinished = open.isEmpty() && words > act.ownWords && isWordChar(settled.last())
+        var words = wordsIn(settled) - wordsIn(act.own)
+        val isUnfinished = open.isEmpty() && words > 0 && isWordChar(settled.last())
         if (isUnfinished) words--
         val isMidWord = isUnfinished || open.isNotEmpty()
-        val isLate = words > act.ownWords + 1 || isMidWord && nowMs - maxOf(act.timeMs, takenBackMs) > MID_WORD_MS
-        return if (isLate) null else Found(later, words, isMidWord)
+        val isLate = words > 1 || isMidWord && nowMs - maxOf(act.timeMs, takenBackMs) > MID_WORD_MS
+        return if (isLate) null else Found(later, words, isMidWord, isRightBehind = isAt(act.own, 0, later))
     }
 
-    fun takeBack(found: Found, open: String, nowMs: Long) {
-        undone += Undone(acts.removeLast(), found.later, open)
+    /**
+     * [later] as it has to follow [left], which ends with [Act.old]: no two words become one, and no space is left over where
+     * something went.
+     */
+    fun follow(act: Act, left: String, later: String): String {
+        val first = later.firstOrNull() ?: return later
+        if (!act.isWholeText) return later
+        val isApart = left.isEmpty() || left.last().isWhitespace() || isSpace(left.last())
+        return when {
+            isSpace(first) && isApart -> later.drop(1)
+            !isWordChar(first) || isApart -> later
+            isWordChar(left.last()) || act.kind == Act.Kind.SPEECH_GONE && needsSpaceAfter(left) -> " $later"
+            else -> later
+        }
+    }
+
+    /** The newest act is undone. [now] stands in its place, with all that is behind it. */
+    fun takeBack(found: Found, open: String, nowMs: Long, now: String = newest!!.old + found.later) {
+        val act = acts.removeLast()
+        undone += Undone(act, act.new + found.later, now, open)
         takenBackMs = nowMs
-        val act = undone.last().act
         when (act.kind) {
             Act.Kind.SPEECH -> acts += Act(Act.Kind.SPEECH_GONE, act.place, act.new, act.old, nowMs)
             Act.Kind.SPEECH_GONE -> acts += Act(Act.Kind.SPEECH, act.place, act.new, act.old, nowMs)
@@ -180,7 +214,7 @@ internal class UndoLedger {
     fun putBack(nowMs: Long) {
         val act = undone.removeLast().act
         if (act.kind == Act.Kind.SPEECH || act.kind == Act.Kind.SPEECH_GONE) acts.removeLast()
-        acts += Act(act.kind, act.place, act.old, act.new, nowMs, act.ownWords)
+        acts += Act(act.kind, act.place, act.old, act.new, nowMs, act.own)
     }
 
     /** The app may have sent the text and emptied the field. Then nothing may come back that would fit in there. */
@@ -242,6 +276,8 @@ internal class UndoLedger {
 
         private fun isSpace(c: Char) = c == ' ' || c == '\u00A0'
         private fun isWordChar(c: Char) = c.isLetterOrDigit() || c == '\''
+        private fun wordsIn(text: String) =
+            text.indices.count { isWordChar(text[it]) && (it == 0 || !isWordChar(text[it - 1])) }
 
         /** Editors make other spaces of the ones they are given. */
         private fun isAt(text: String, from: Int, part: String, ignoreCase: Boolean = false): Boolean {

@@ -8,12 +8,16 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Typeface
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
+import android.text.Selection
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.view.KeyEvent
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
@@ -1837,6 +1841,265 @@ open class FluxKeyImeServiceTest {
         assertEquals("one two |", ed.toString())
     }
 
+    @Test fun `a digit is typed behind anything that did not come with the change`() {
+        fun digit() = ime.onSwipeUpUndoOrLearn("5")
+        for ((typed, want) in listOf(
+            "hello teh (" to "Hello the (5|",
+            "hello teh -" to "Hello the -5|",
+            "hello teh - " to "Hello the - 5|",
+            "hello teh \"" to "Hello the \"5|",
+            // The mark ended the word, so it came with the change, also if it is another one by now.
+            "hello teh," to "Hello teh, |",
+        )) {
+            startClean()
+            open()
+            type(typed)
+            digit()
+            assertEquals(want, ed.toString())
+            assertEquals(!want.contains('5'), "teh" in learned())
+        }
+        startClean()
+        open()
+        type("i needthe,")
+        cycle()
+        digit()
+        assertEquals("I needthe? |", ed.toString())
+        open(field(TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, options = EditorInfo.IME_FLAG_NO_ENTER_ACTION))
+        type("hello wrold\n")
+        ed.set("Hello world\n|")
+        digit()
+        assertEquals("Hello world\n5|", ed.toString())
+        open(text = "costs about ")
+        deleteWord()
+        type("$")
+        digit()
+        assertEquals("costs $5|", ed.toString())
+        // Nor does it undo anything while a word is typed.
+        open()
+        type("hello wrold wo")
+        digit()
+        assertEquals("Hello world wo |", ed.toString())
+    }
+
+    private fun learned() = engine.brainInspector().learned.map { it.word }
+
+    @Test fun `a word typed in place of a cleared one is not glued to it`() {
+        for ((typed, pause) in listOf("zylka " to 3000L, "zylka " to 0L, "zylka" to 0L)) {
+            startClean()
+            open(text = "dear ")
+            type("zylla")
+            deleteWord()
+            type(typed)
+            later(pause)
+            undo()
+            assertEquals("dear zylka |", ed.toString())
+            cycle()
+            undo()
+            undo()
+            assertEquals("dear zylla zylka |", ed.toString())
+            cycle()
+            assertEquals("dear zylka |", ed.toString())
+        }
+        open(text = "one two")
+        deleteWord()
+        type("or ")
+        undo()
+        assertEquals("one two or |", ed.toString())
+        open(text = "two ")
+        deleteWord()
+        ed.set(" x|")
+        undo()
+        assertEquals("two x|", ed.toString())
+    }
+
+    @Test fun `swipe up does what the hint says before older changes`() {
+        fun swipeTo(word: String) = repeat(6) { if (" $word " !in ed.toString()) cycle() }
+        startClean()
+        open()
+        type("hello teh wrold ")
+        swipeTo("wrold")
+        assertEquals("Hello the wrold |", ed.toString())
+        assertTrue(hud(), hud().endsWith("Up learn"))
+        undo()
+        assertEquals("Hello the wrold |", ed.toString())
+        assertEquals(listOf("wrold"), learned())
+        undo()
+        assertEquals("Hello teh wrold |", ed.toString())
+        assertEquals(setOf("wrold", "teh"), learned().toSet())
+        repeat(2) { cycle() }
+        assertEquals("Hello the wrold |", ed.toString())
+        assertEquals("forgets both", emptyList<String>(), learned())
+
+        for (end in listOf(" ", ", ")) {
+            startClean()
+            open()
+            type("hello teh zylka$end".trimEnd() + if (end == " ") " " else "")
+            undo()
+            assertEquals("Hello the zylka$end|", ed.toString())
+            assertEquals(listOf("zylka"), learned())
+            undo()
+            assertEquals("Hello teh zylka$end|", ed.toString())
+        }
+        // Where nothing is learned, there is only the change.
+        startClean()
+        open(field(TEXT, options = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
+        type("hello teh zylka ")
+        undo()
+        assertEquals("Hello teh zylka |", ed.toString())
+    }
+
+    @Test fun `a kept word can be typed on`() {
+        startClean()
+        open(text = "so ")
+        type("zorb")
+        undo()
+        assertEquals("so zorb |", ed.toString())
+        cycle()
+        assertEquals("so zorb|", ed.toString())
+        assertEquals(3 to 7, ed.composingStart to ed.composingEnd)
+        type("el")
+        assertEquals("so zorbel|", ed.toString())
+        undo()
+        type("is ")
+        assertEquals(listOf("zorbel"), learned())
+    }
+
+    @Test fun `down restores what was learned before`() {
+        for ((word, typed) in listOf("McZorb" to "mczorb", "eBay" to "ebay")) {
+            for (rest in listOf("", "no", "no ")) {
+                startClean()
+                open(text = "my ")
+                type("$word is so ")
+                assertEquals(listOf(word), learnedWords().filter { it.equals(word, ignoreCase = true) })
+                open(text = "my ")
+                type("$typed $rest")
+                val before = engine.brainInspector()
+                assertEquals("my $word $rest|", ed.toString())
+                undo()
+                // In the middle of a word this was about that word.
+                if (rest != "no") {
+                    assertEquals("my $typed $rest|", ed.toString())
+                    assertTrue(typed in learned())
+                }
+                cycle()
+                assertEquals("my $word $rest|", ed.toString())
+                assertEquals(before.learned.toSet(), engine.brainInspector().learned.toSet())
+                assertEquals(before.anti.toSet(), engine.brainInspector().anti.toSet())
+            }
+        }
+        // A change of the word before teaches no word.
+        whenU("love ")
+        engine.learnWord("u")
+        val before = engine.brainInspector()
+        undo()
+        cycle()
+        assertEquals("When I love |", ed.toString())
+        assertEquals(before.learned, engine.brainInspector().learned)
+        assertEquals(before.anti, engine.brainInspector().anti)
+    }
+
+    @Test fun `a name kept at the start of a sentence keeps its capital`() {
+        startClean()
+        open()
+        type("london")
+        undo()
+        type("is nice ")
+        assertEquals(listOf("London"), learned())
+        open(text = "in ")
+        type("london ")
+        assertEquals("in London |", ed.toString())
+    }
+
+    @Test fun `an I that got its capital is not in the way`() {
+        startClean()
+        open(text = "so ")
+        type("i zyl")
+        undo()
+        assertEquals("so I zyl |", ed.toString())
+        type("and ")
+        assertEquals(listOf("zyl"), learned())
+        // One word later it goes, but only there.
+        open(text = "so ")
+        type("i like ")
+        undo()
+        assertEquals("so i like |", ed.toString())
+        assertFalse("i" in learned())
+        open(text = "so ")
+        type("i am ")
+        assertEquals("so I am |", ed.toString())
+    }
+
+    @Test fun `swipe down works in an app that starts the input anew each time`() {
+        startClean()
+        open()
+        for (word in listOf("hello ", "that ", "teh ")) {
+            type(word)
+            restart()
+        }
+        assertEquals("Hello that the |", ed.toString())
+        undo()
+        restart()
+        assertEquals("Hello that teh |", ed.toString())
+        cycle()
+        restart()
+        assertEquals("Hello that the |", ed.toString())
+        assertEquals(emptyList<String>(), learned())
+        deleteWord()
+        restart()
+        undo()
+        restart()
+        cycle()
+        restart()
+        assertEquals("Hello that |", ed.toString())
+        // Not where the text is another by now.
+        undo()
+        restart()
+        ed.set("Hello them |")
+        restart()
+        ed.set("Hello that the |")
+        cycle()
+        assertNotEquals("Hello that |", ed.toString())
+    }
+
+    @Test fun `a kept word is learned when the user goes elsewhere`() {
+        startClean()
+        open(text = "so ")
+        type("teh ")
+        pause()
+        type("zorbl")
+        // The report of that comes late.
+        report(500) { undo() }
+        assertEquals(emptyList<String>(), learned())
+        report(500) { ed.set("so the| zorbl ") }
+        assertEquals(listOf("zorbl"), learned())
+        backspace()
+        assertEquals(listOf("zorbl"), learnedWords())
+    }
+
+    @Test fun `text with marks of the app is not written again`() {
+        for (isBold in listOf(true, false)) {
+            startClean()
+            open()
+            type("hello teh ")
+            val at = ed.selStart
+            val name = if (isBold) "Anna" else "@Anna"
+            report(500) {
+                ed.buffer.insert(at, "$name ")
+                if (isBold) ed.buffer.setSpan(StyleSpan(Typeface.BOLD), at, at + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                Selection.setSelection(ed.buffer, at + name.length + 1)
+            }
+            undo()
+            assertEquals("Hello the $name |", ed.toString())
+            assertEquals(if (isBold) 1 else 0, ed.buffer.getSpans(0, ed.buffer.length, StyleSpan::class.java).size)
+        }
+        // What the user types in bold is their own.
+        open()
+        ed.buffer.setSpan(StyleSpan(Typeface.BOLD), 0, 0, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        type("hello wrold and ")
+        undo()
+        assertEquals("Hello wrold and |", ed.toString())
+    }
+
     @Test fun `a kept word is learned with the next one`() {
         fun learned() = engine.brainInspector().learned.map { it.word }
         startClean()
@@ -1971,7 +2234,10 @@ open class FluxKeyImeServiceTest {
                 }
                 val change = changes.removeLastOrNull() ?: throw AssertionError("$log // $now // $after")
                 assertTrue("$log $now", now.startsWith(change.with))
-                val expected = change.without + now.removePrefix(change.with)
+                val rest = now.removePrefix(change.with)
+                // Two words stay two, unless the one being typed goes on with what was cleared.
+                val areTwo = change.without.lastOrNull()?.isLetter() == true && rest.firstOrNull()?.isLetter() == true
+                val expected = change.without + (if (areTwo && !(wasOpen && ' ' !in rest)) " " else "") + rest
                 if (after != expected) {
                     // Two words were changed at once: the one before comes first.
                     step("UP") { undo() }
@@ -2092,6 +2358,103 @@ open class FluxKeyImeServiceTest {
         assertEquals("Teh |", ed.toString())
         // The engine still knew that the capital was not the user's.
         assertEquals(listOf("teh"), learnedWords())
+    }
+
+    @Test fun `what was typed before the keyboard is shown can still be undone`() {
+        for ((typed, want) in listOf("teh " to "Teh |", "hello teh, " to "Hello teh, |")) {
+            startClean()
+            val info = field(TEXT or CAP_SENTENCES).apply { fieldId = 7 }
+            ed = FakeEditor(app, "", queued)
+            info.initialSelStart = 0
+            info.initialSelEnd = 0
+            ime.onCreateInputMethodInterface().startInput(ed.ic, info)
+            type(typed)
+            val shown = ed.toString()
+            ime.onStartInputView(info, false)
+            settle()
+            undo()
+            assertEquals(want, ed.toString())
+            cycle()
+            assertEquals(shown, ed.toString())
+            // The same with the keyboard gone in between.
+            ime.onFinishInputView(false)
+            type("wrold ")
+            ime.onStartInputView(info, false)
+            undo()
+            assertTrue("$ed", ed.toString().endsWith("rold |"))
+        }
+    }
+
+    // --- Real keys
+
+    private fun press(text: String) {
+        for (c in text) {
+            later(130)
+            val now = SystemClock.uptimeMillis()
+            if (c == ' ') {
+                ime.onSpaceTap(now)
+            } else {
+                val case = if (c.isUpperCase()) LetterCase.SHIFT else null
+                ime.typeLetter(c.lowercaseChar(), now, case) { engine.pushPress(c.lowercaseChar(), now, it, shiftHeld = false).first }
+            }
+        }
+    }
+
+    @Test fun `a space off by one letter is one change of two words`() {
+        startClean()
+        open(text = "see ")
+        press("th ecat ")
+        assertEquals("see the cat |", ed.toString())
+        assertEquals("th ecat -> the cat | Up undo", hud())
+        undo()
+        assertEquals("see th ecat |", ed.toString())
+        assertEquals("nothing is learned of the pieces", emptyList<String>(), learned())
+        cycle()
+        assertEquals("see the cat |", ed.toString())
+        assertEquals(emptyList<AntiCorrectionEntry>(), engine.brainInspector().anti)
+        for ((rest, want) in listOf("sleep " to "see th ecat sleep |", "sl" to "see th ecat sl|", "" to "see th ecat |")) {
+            startClean()
+            open(text = "see ")
+            press("th ecat $rest")
+            undo()
+            assertEquals(want, ed.toString())
+            assertEquals(emptyList<String>(), learned())
+            // The user wants it so.
+            assertEquals(listOf("th ecat" to "the cat"), engine.brainInspector().anti.map { it.raw to it.rejected })
+        }
+        startClean()
+        open(text = "see ")
+        press("th ecat")
+        symbol(",")
+        assertEquals("see the cat, |", ed.toString())
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("see th ecat, |", ed.toString())
+        // A space deleted by hand changes nothing about it.
+        startClean()
+        open(text = "see ")
+        press("th ecat ")
+        backspace()
+        undo()
+        assertEquals("see th ecat|", ed.toString())
+    }
+
+    @Test fun `no letter is lost if the word before a moved space is gone`() {
+        for (now in listOf("see 5 |", "see TH |", "|")) {
+            startClean()
+            open(text = "see ")
+            press("th ")
+            ed.set(now)
+            press("ecat ")
+            assertEquals(now.replace("|", "ecat |"), ed.toString())
+            assertFalse(hud(), "undo" in hud())
+            undo()
+            assertEquals(now.replace("|", "ecat |"), ed.toString())
+        }
+        startClean()
+        open()
+        fill("maria th")
+        press(" ecat ")
+        assertEquals("maria th ecat |", ed.toString())
     }
 
     @Test fun `the next word is offered without a view`() {

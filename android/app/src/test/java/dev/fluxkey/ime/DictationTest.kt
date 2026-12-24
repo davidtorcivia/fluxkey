@@ -493,9 +493,48 @@ open class DictationTest {
         val both = ed.toString()
         assertTrue(both, both.startsWith(said) && both.length > said.length + 1)
         ime.onSwipeUpUndoOrLearn(null)
-        assertEquals("one two " + both.removePrefix(said), ed.toString())
+        assertEquals("one two " + both.removePrefix(said).trimStart(), ed.toString())
         ime.onSwipeDownCycle()
         assertEquals(both, ed.toString())
+    }
+
+    @Test fun `what was thrown away comes back as words of its own`() {
+        for ((text, letters, want) in listOf(
+            Triple("", "so", "Hello there Gg|"), Triple("", "so ", "Hello there Gg |"), Triple("I say ", "so ", "I say hello there gg |"),
+        )) {
+            open(text)
+            say("Hello there")
+            ime.onVoiceCancel()
+            for (c in letters) if (c == ' ') ime.onSpaceTap(SystemClock.uptimeMillis()) else letter(c)
+            val without = ed.toString()
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals(want, ed.toString())
+            ime.onSwipeDownCycle()
+            assertEquals(without, ed.toString())
+        }
+    }
+
+    @Test fun `what was thrown away does not come back once the text is sent`() {
+        for (sent in listOf({ report(500) { ed.set("|") } }, { ed.set("|"); restart() })) {
+            open("")
+            say("Hello there")
+            report(500) { ime.onVoiceCancel() }
+            letter('s')
+            ime.onSpaceTap(SystemClock.uptimeMillis())
+            later(1000)
+            sent()
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("|", ed.toString())
+        }
+        // Nothing was sent here.
+        for (again in listOf({}, { restart() })) {
+            open("")
+            say("Hello there")
+            report(500) { ime.onVoiceCancel() }
+            again()
+            ime.onSwipeUpUndoOrLearn(null)
+            assertEquals("Hello there|", ed.toString())
+        }
     }
 
     @Test fun `later it is ordinary text`() {

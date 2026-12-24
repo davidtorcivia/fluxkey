@@ -52,9 +52,9 @@ class UndoLedgerTest {
     }
 
     @Test fun `the words that came with an act do not count`() {
-        ledger.addChange(Act.Kind.WORD_BEFORE, "when I love ", "u", "I", " love ", now, ownWords = 1)
+        ledger.addChange(Act.Kind.WORD_BEFORE, "when I love ", "u", "I", " love ", now)
         assertEquals("when u love it ", up("when I love it "))
-        ledger.addChange(Act.Kind.WORD_BEFORE, "when I love ", "u", "I", " love ", now, ownWords = 1)
+        ledger.addChange(Act.Kind.WORD_BEFORE, "when I love ", "u", "I", " love ", now)
         assertNull(up("when I love it so "))
     }
 
@@ -111,6 +111,18 @@ class UndoLedgerTest {
         assertEquals("so ", up("so hello there"))
         assertEquals("so hello there", up("so "))
         assertEquals("so ", up("so hello there"))
+    }
+
+    @Test fun `what comes back has one space on each side`() {
+        fun follow(kind: Act.Kind, left: String, later: String) = ledger.follow(Act(kind, "", "", "", 0), left, later)
+        for ((left, later, want) in listOf(
+            Triple("one two", "x ", " x "), Triple("one two ", " x", "x"), Triple("one two ", "x", "x"), Triple("one two", " x", " x"),
+            Triple("", " x", "x"), Triple("one", ", x", ", x"), Triple("one\n", " x", "x"), Triple("one", "", ""),
+        )) {
+            for (kind in listOf(Act.Kind.DELETION, Act.Kind.SPEECH, Act.Kind.SPEECH_GONE)) assertEquals(want, follow(kind, left, later))
+        }
+        assertEquals(" x", follow(Act.Kind.SPEECH_GONE, "Hello there.", "x"))
+        assertEquals("the user typed it", "  x", follow(Act.Kind.CORRECTION, "teh", "  x"))
     }
 
     @Test fun `only the last ten are kept`() {
