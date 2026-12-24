@@ -25,6 +25,7 @@ internal fun inputDevice(
     }
     set("setId", id)
     set("setName", name)
+    set("setDescriptor", name)
     set("setSources", sources)
     set("setExternal", isExternal)
     set("setKeyboardType", if (isAlphabetic) InputDevice.KEYBOARD_TYPE_ALPHABETIC else InputDevice.KEYBOARD_TYPE_NONE)
@@ -56,7 +57,9 @@ class KeyDeviceTest {
             else -> printed[id]?.get(code)?.code ?: if (code == KeyEvent.KEYCODE_C) 'ç'.code else 0
         }
     }
-    private val keyboard = KeyDevice(devices::get, { devices.keys.toIntArray() }, maps)
+
+    /** It starts when a test first needs it, with the [devices] of that moment. */
+    private val keyboard by lazy { KeyDevice(devices::get, { devices.keys.toIntArray() }, maps) }
 
     private fun add(device: InputDevice) {
         devices[device.id] = device
@@ -124,6 +127,11 @@ class KeyDeviceTest {
 
     @Test
     fun `which keyboards are in use`() {
+        add(titan)
+        assertTrue(keyboard.isBuiltInThere)
+        assertTrue(keyboard.isInUse)
+        devices.clear()
+        keyboard.devicesChanged()
         assertFalse(keyboard.isInUse)
         add(inputDevice(-1, "Virtual", InputDevice.SOURCE_KEYBOARD, isAlphabetic = true, isVirtual = true))
         add(inputDevice(2, "gpio-keys", InputDevice.SOURCE_KEYBOARD))
@@ -143,8 +151,58 @@ class KeyDeviceTest {
         assertFalse("it is gone", keyboard.isInUse)
         add(titan)
         keyboard.devicesChanged()
+        assertTrue("the same as at the start", keyboard.isBuiltInThere)
         assertTrue(keyboard.isBuiltInThere)
         assertTrue(keyboard.isInUse)
+    }
+
+    @Test
+    fun `what comes later is not built in, whatever it says`() {
+        add(inputDevice(2, "gpio-keys", InputDevice.SOURCE_KEYBOARD))
+        assertFalse(keyboard.isInUse)
+        add(inputDevice(9, "scrcpy", InputDevice.SOURCE_KEYBOARD, isAlphabetic = true))
+        keyboard.devicesChanged()
+        assertFalse(keyboard.isBuiltInThere)
+        assertFalse(keyboard.isInUse)
+        assertFalse(keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 9)).isBuiltIn)
+        assertTrue("from its first letter on", keyboard.isInUse)
+        assertFalse(keyboard.isBuiltInThere)
+        devices.remove(9)
+        keyboard.devicesChanged()
+        assertFalse(keyboard.isInUse)
+    }
+
+    @Test
+    fun `keys of an unknown device are not the phone's`() {
+        assertFalse(keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 12)).isBuiltIn)
+        assertFalse(keyboard.isBuiltInThere)
+        keyboard.devicesChanged()
+        assertFalse(keyboard.isInUse)
+    }
+
+    @Test
+    fun `a letter proves the phone's keys as long as they are there`() {
+        // Its type says nothing, so only a letter does.
+        add(inputDevice(5, "TitanKey", InputDevice.SOURCE_KEYBOARD))
+        assertFalse(keyboard.isBuiltInThere)
+        keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 5))
+        assertTrue(keyboard.isBuiltInThere)
+        add(bluetooth)
+        keyboard.devicesChanged()
+        assertTrue(keyboard.isBuiltInThere)
+        devices.remove(5)
+        keyboard.devicesChanged()
+        assertFalse(keyboard.isBuiltInThere)
+        assertFalse(keyboard.isInUse)
+        // The number is another keyboard's now.
+        devices[5] = inputDevice(5, "Desk", InputDevice.SOURCE_KEYBOARD, isExternal = true, isAlphabetic = true)
+        keyboard.devicesChanged()
+        assertFalse(keyboard.read(event(KeyEvent.KEYCODE_A, deviceId = 5)).isBuiltIn)
+        // Without a device there is nothing that could go.
+        keyboard.read(event(KeyEvent.KEYCODE_A))
+        devices.clear()
+        keyboard.devicesChanged()
+        assertTrue(keyboard.isBuiltInThere)
     }
 
     @Test

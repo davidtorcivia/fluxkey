@@ -24,8 +24,13 @@ internal class KeyDevice(
 
     private val known = HashMap<Int, Letters>()
     private var hasBuiltIn: Boolean? = null
-    private var isBuiltInProven = false
+
+    /** The device that a letter came from which only the phone itself can have sent. */
+    private var provenBy: Int? = null
     private var externalInUse: Int? = null
+
+    /** What says it is built in, but came only later, is another app's. */
+    private val ownDevices = devices().filter { !it.isExternal }.map { it.descriptor }.toSet()
 
     /** [KeyIn.id] of the key that the user made Sym, 0 if none. */
     var symKey = 0
@@ -35,7 +40,7 @@ internal class KeyDevice(
 
     /** The keyboard of the phone itself, without a key pressed. */
     val isBuiltInThere: Boolean
-        get() = isBuiltInProven || hasBuiltIn ?: (builtIn() != null).also { hasBuiltIn = it }
+        get() = provenBy != null || hasBuiltIn ?: (builtIn() != null).also { hasBuiltIn = it }
 
     /** The user wants the glass, until they press a letter again. */
     var hasGivenWay = false
@@ -54,7 +59,7 @@ internal class KeyDevice(
         val meta = metaOf(event)
         if (isLetter && event.action == KeyEvent.ACTION_DOWN) {
             if (letters.isBuiltIn) {
-                isBuiltInProven = true
+                provenBy = event.deviceId
                 hasGivenWay = false
             } else if (event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
                 externalInUse = event.deviceId
@@ -112,11 +117,21 @@ internal class KeyDevice(
         known.clear()
         hasBuiltIn = null
         if (externalInUse?.let(find) == null) externalInUse = null
+        if (provenBy?.let(::isOwn) == false && builtIn() == null) provenBy = null
     }
+
+    /** The keys of the phone often come without a device. */
+    private fun isOwn(id: Int) = id <= 0 || find(id)?.let(::isOwn) == true
+    private fun isOwn(device: InputDevice) = !device.isExternal && device.descriptor in ownDevices
 
     fun giveWay() {
         externalInUse = null
         hasGivenWay = true
+    }
+
+    /** The user wants the keys again. */
+    fun comeBack() {
+        hasGivenWay = false
     }
 
     fun fieldClosed() {
@@ -126,7 +141,7 @@ internal class KeyDevice(
     private fun devices() = ids().asSequence().mapNotNull(find)
 
     private fun builtIn() = devices().firstOrNull {
-        !it.isVirtual && !it.isExternal && it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+        !it.isVirtual && isOwn(it) && it.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
     }
 
     private fun charOf(event: KeyEvent, meta: Int) = maps.charOf(event.deviceId, event.keyCode, meta).coerceAtLeast(0)
@@ -135,7 +150,7 @@ internal class KeyDevice(
         val id = event.deviceId
         // The same number stands for typing apps and, on some phones, for keys that a system app sends on.
         val isFromApp = id == KeyCharacterMap.VIRTUAL_KEYBOARD && event.scanCode == 0
-        return known.getOrPut(if (isFromApp) Int.MIN_VALUE else id) { lettersOf(id, !isFromApp && find(id)?.isExternal != true) }
+        return known.getOrPut(if (isFromApp) Int.MIN_VALUE else id) { lettersOf(id, !isFromApp && isOwn(id)) }
     }
 
     private fun lettersOf(id: Int, isBuiltIn: Boolean): Letters {

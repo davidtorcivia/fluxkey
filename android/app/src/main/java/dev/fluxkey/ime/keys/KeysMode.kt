@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -64,6 +65,10 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     private var isSurfaceKnown = false
     private var askedMs = 0L
 
+    /** The key pressed last belongs to the phone and not to another keyboard. */
+    private var isOwnKey = true
+    private var isClosed = false
+
     /** When the key for speech went down. */
     private var talkMs = 0L
     private var door: View? = null
@@ -77,6 +82,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     }
 
     fun close() {
+        isClosed = true
         inputs?.unregisterInputDeviceListener(listener)
         main.removeCallbacksAndMessages(null)
         openDoor(null)
@@ -88,8 +94,10 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     fun onKey(event: KeyEvent): Boolean {
         try {
             val key = device.read(event)
+            isOwnKey = key.isBuiltIn
             noteUse(key)
             if (key.code == KeyEvent.KEYCODE_DICTATE) return onTalkKey(key)
+            if (!isOn && !device.isInUse && isNoneOfGlass(event)) return false
             swipes.onKey(key)
             if (router.onKey(key)) return true
             if (key.isDown && endsWord(key)) ime.endWordForApp()
@@ -103,6 +111,10 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         }
         return false
     }
+
+    /** Back closes the glass, and what an app types is for the app. */
+    private fun isNoneOfGlass(event: KeyEvent) = event.keyCode == KeyEvent.KEYCODE_BACK ||
+        event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD && event.scanCode == 0
 
     /** Both doors lead here. False if the app should have it, to scroll. */
     fun onMotion(event: MotionEvent): Boolean {
@@ -161,7 +173,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     /** The bar or the glass comes in. The word being typed stays open. */
     private fun update() {
-        if (device.isInUse == isOn) return
+        if (isClosed || device.isInUse == isOn) return
         isOn = !isOn
         if (isOn) line.prepare() else guarded { leave() }
         ime.onKeysChanged()
@@ -201,11 +213,12 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     }
 
     fun finishField() {
+        if (isClosed) return
         forget()
         if (isOn) signs.finishField()
         // The next field of a form follows at once.
         main.post {
-            if (ime.currentInputStarted) return@post
+            if (isClosed || ime.currentInputStarted) return@post
             device.fieldClosed()
             update()
         }
@@ -334,10 +347,12 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     override fun letter(char: Char, downMs: Long, shift: KeyShift) {
         write()
-        ime.typeKey(char, downMs, if (shift == KeyShift.NONE) null else LetterCase.SHIFT, isShiftHeld = shift == KeyShift.HELD)
+        val ownCase = if (shift == KeyShift.NONE) null else LetterCase.SHIFT
+        ime.typeKey(char, downMs, ownCase, isShiftHeld = shift == KeyShift.HELD, isOwnKey)
     }
 
     override fun changeHeldLetter(sign: String?) = ime.changeHeldLetter(sign)
+    override fun restoreHeldLetter() = ime.restoreHeldLetter()
 
     override fun sign(text: String) {
         write()
@@ -436,6 +451,10 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     override fun line(event: LineEvent) {
         if (!line.isOpen) {
+            if (event is LineEvent.Open && device.hasGivenWay && device.isBuiltInThere && isOwnKey) {
+                device.comeBack()
+                update()
+            }
             // Without the bar nobody could see it.
             if (!device.isInUse) return
             show()

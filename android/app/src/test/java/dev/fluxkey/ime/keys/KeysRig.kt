@@ -65,6 +65,8 @@ internal class FakeKeyboard : KeyDeeds, KeyMoment {
         text.append(sign ?: last.uppercase())
     }
 
+    override fun restoreHeldLetter() = write("not held")
+
     override fun sign(text: String) {
         write("sign $text")
         this.text.append(text)

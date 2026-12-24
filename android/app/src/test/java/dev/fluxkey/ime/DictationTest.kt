@@ -673,6 +673,22 @@ open class DictationTest {
         await("the last call") { speech.calls.last() == "finish" }
     }
 
+    @Test fun `back closes the glass and keeps the words`() {
+        open("so ", type = TEXT)
+        say("hello there")
+        val there = ed.toString()
+        assertEquals("so hello there|", there)
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            val event = KeyEvent(0, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK, 0, 0, -1, 0, KeyEvent.FLAG_FROM_SYSTEM)
+            assertFalse("the system closes the keyboard", ime.keys.onKey(event))
+        }
+        assertEquals(there, ed.toString())
+        ime.onFinishInputView(false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("so hello there", ed.toString().replace("|", "").trimEnd())
+        isMicrophoneOff()
+    }
+
     @Test fun `the keyboard is hidden right after Done`() {
         finishSlowly()
         ime.onFinishInputView(false)

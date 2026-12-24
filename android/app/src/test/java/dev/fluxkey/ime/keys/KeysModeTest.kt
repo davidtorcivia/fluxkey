@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -24,6 +25,7 @@ import dev.fluxkey.ime.HapticsEngine
 import dev.fluxkey.ime.InlineSuggestionHost
 import dev.fluxkey.ime.KeyboardCanvasView
 import dev.fluxkey.ime.NO_SUGGESTIONS
+import dev.fluxkey.ime.Notices
 import dev.fluxkey.ime.ServiceRig
 import dev.fluxkey.ime.TEXT
 import dev.fluxkey.ime.autofill.RemoteChip
@@ -41,6 +43,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.util.ReflectionHelpers
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Real keys from their events to the bar, in the real service. */
 class KeysModeTest : ServiceRig() {
@@ -244,6 +247,115 @@ class KeysModeTest : ServiceRig() {
         assertEquals("Hello|", ed.toString())
     }
 
+    @Test fun `Sym brings the keys back from the glass`() {
+        haveKeys()
+        open(text = "so ")
+        type("te")
+        ime.keys.empty(isHeld = true)
+        assertFalse(ime.keys.isOn)
+        // Not the ways in which it is hit by accident or held for something else.
+        keys.later(300)
+        keys.press(Keys.SYM, 600)
+        keys.idle()
+        assertFalse(ime.keys.isOn)
+        sym()
+        assertTrue(ime.keys.isOn)
+        assertTrue(ime.keys.isLineOpen)
+        assertEquals("so te|", ed.toString())
+        type("euro ")
+        assertEquals("so te€|", ed.toString())
+    }
+
+    @Test fun `right Alt of another keyboard does not bring the keys back`() {
+        haveKeys()
+        attach(5)
+        open()
+        type("a")
+        settle()
+        ime.keys.empty(isHeld = true)
+        assertFalse(ime.keys.isOn)
+        keys.later(300)
+        keys.press(Keys.ALT, 60)
+        keys.idle()
+        assertFalse(ime.keys.isOn)
+        assertFalse(ime.keys.isLineOpen)
+    }
+
+    /** What comes without a key: from a script, or from a computer that shows the phone. */
+    private fun inject(code: Int, deviceId: Int = -1, scan: Int = 0, meta: Int = 0) = listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP).map {
+        val now = SystemClock.uptimeMillis()
+        val event = KeyEvent(now, now, it, code, 0, meta, deviceId, scan, 0, InputDevice.SOURCE_KEYBOARD)
+        if (it == KeyEvent.ACTION_DOWN) ime.onKeyDown(code, event) else ime.onKeyUp(code, event)
+    }
+
+    @Test fun `what an app types is the app's while the glass is there`() {
+        open(text = "so ")
+        for (code in listOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_DEL)) {
+            assertEquals(listOf(false, false), inject(code))
+        }
+        assertFalse(ime.keys.isOn)
+        assertEquals("so |", ed.toString())
+        haveKeys()
+        assertEquals(listOf(true, true), inject(KeyEvent.KEYCODE_A))
+        assertEquals("so a|", ed.toString())
+    }
+
+    /** Another keyboard types [text], a key every [gap] ms. */
+    private fun machine(text: String, gap: Long) {
+        for (c in text) {
+            keys.later(gap - 1)
+            keys.press(if (c == '\n') Keys.ENTER else "$c", 1)
+        }
+        keys.idle()
+    }
+
+    @Test fun `what a scanner types is no misspelt word`() {
+        attach(5)
+        for ((typed, there) in listOf("teh wrold " to "teh wrold |", "widgte " to "widgte |", "teh. " to "teh. |")) {
+            open(id = typed.length)
+            machine(typed.filter { it != '.' }.trim(), gap = 4)
+            if ('.' in typed) ime.onSymbolTap(".") else machine(" ", gap = 4)
+            assertEquals(there, ed.toString())
+        }
+        open(lines, id = 2)
+        machine("brkt\n", gap = 4)
+        assertTrue("$ed", ed.toString().startsWith("brkt"))
+        assertEquals(emptyList<Any>(), engine.brainInspector().learned)
+        assertEquals(emptyList<Any>(), engine.brainInspector().anti)
+        // Hands are not that fast, and the phone's own keys have hands on them.
+        open(id = 3)
+        machine("teh wrold ", gap = 40)
+        assertEquals("The world |", ed.toString())
+        keys.deviceId = 0
+        open(id = 4)
+        machine("teh ", gap = 20)
+        assertEquals("The |", ed.toString())
+        // A word begun on the glass, and one with a slower letter in it.
+        keys.deviceId = 5
+        open(id = 6)
+        machine("te", gap = 4)
+        machine("h ", gap = 40)
+        assertEquals("The |", ed.toString())
+    }
+
+    @Test fun `nothing is built once the keyboard is gone`() {
+        haveKeys()
+        open()
+        type("he")
+        val gone = ime.keys
+        ime.keys.empty(isHeld = true)
+        ime.keys.finishField()
+        val made = AtomicInteger()
+        stopService()
+        ime.notices = Proxy.newProxyInstance(Notices::class.java.classLoader, arrayOf(Notices::class.java)) { _, _, _ -> made.incrementAndGet(); null } as Notices
+        ime.haveKeys()
+        gone.finishField()
+        gone.onHidden()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0, made.get())
+        assertFalse(gone.isOn)
+    }
+
     @Test fun `the bar covers no text and grows once`() {
         haveKeys()
         open()
@@ -321,6 +433,127 @@ class KeysModeTest : ServiceRig() {
         assertEquals("so teh dog |", ed.toString())
         assertEquals(0, felt { type("abc") })
         assertEquals(emptyList<String>(), said())
+    }
+
+    @Test fun `the bar offers only what Up does next`() {
+        FluxPrefs(app).putSnippet("adr", "1 Main Street")
+        FluxPrefs(app).putSnippet("two", "1 Main Street,\nSpringfield")
+        haveKeys()
+        open()
+        type("teh")
+        find("adr")
+        assertEquals("The 1 Main Street|", ed.toString())
+        assertEquals(emptyList<String>(), said())
+        keys.swipe(Swipe.UP)
+        assertEquals("The |", ed.toString())
+        assertEquals(emptyList<String>(), said())
+        keys.swipe(Swipe.UP)
+        assertEquals("Teh |", ed.toString())
+        assertEquals(listOf("Teh"), said())
+        // Two spaces.
+        type("wrold")
+        space(); space()
+        assertEquals("Teh world. |", ed.toString())
+        assertEquals(emptyList<String>(), said())
+
+        open(text = "at ")
+        type("adr ")
+        assertEquals(listOf("1 Main Street", "adr"), said())
+        keys.later(500)
+        bar.onWord(1)
+        assertEquals("at adr |", ed.toString())
+        keys.swipe(Swipe.DOWN)
+        assertEquals("at 1 Main Street |", ed.toString())
+        assertEquals(listOf("1 Main Street", "adr"), said())
+
+        open(lines, "at ")
+        type("two ")
+        assertEquals(2, said().size)
+        // This app makes one line of it, so the trigger could not come back.
+        open(text = "at ")
+        ed.buffer.filters = arrayOf(android.text.InputFilter { text, from, to, _, _, _ ->
+            if ("\n" in text.subSequence(from, to)) text.subSequence(from, to).toString().replace("\n", " ") else null
+        })
+        type("two ")
+        assertEquals("at 1 Main Street, Springfield |", ed.toString())
+        assertEquals(1, said().size)
+    }
+
+    @Test fun `a key let go in time is no capital, whenever the news comes`() {
+        haveKeys()
+        FluxPrefs(app).holdLetter = HoldLetter.CAPITAL
+        fun late(name: String, action: Int, downMs: Long, ms: Long) {
+            val (code, scan) = Keys.codeOf(name)
+            val event = KeyEvent(downMs, ms, action, code, 0, 0, 0, scan, 0, InputDevice.SOURCE_KEYBOARD)
+            if (action == KeyEvent.ACTION_DOWN) ime.onKeyDown(code, event) else ime.onKeyUp(code, event)
+        }
+        /** Down, and its up after 80 ms becomes known only much later. */
+        fun busy(name: String) {
+            keys.later(130)
+            val down = SystemClock.uptimeMillis()
+            late(name, KeyEvent.ACTION_DOWN, down, down)
+            keys.pass(400)
+            late(name, KeyEvent.ACTION_UP, down, down + 80)
+        }
+        open(text = "so ")
+        busy("t")
+        assertEquals("so t|", ed.toString())
+        type("eh ")
+        assertEquals("so the |", ed.toString())
+        open(id = 2)
+        busy("t")
+        assertEquals("T|", ed.toString())
+        type("eh ")
+        assertEquals("The |", ed.toString())
+        open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD, id = 3)
+        busy("t")
+        assertEquals("t|", ed.toString())
+
+        FluxPrefs(app).holdLetter = HoldLetter.SIGN
+        for ((name, held) in listOf("k" to "so don'", "w" to "so don1", "v" to "so don? ")) {
+            open(text = "so ", id = 10 + held.length + name[0].code)
+            type("don")
+            keys.later(130)
+            val down = SystemClock.uptimeMillis()
+            late(name, KeyEvent.ACTION_DOWN, down, down)
+            keys.pass(400)
+            assertTrue("$ed", ed.toString().startsWith(held.trimEnd()))
+            late(name, KeyEvent.ACTION_UP, down, down + 80)
+            assertEquals("so don$name|", ed.toString())
+            assertEquals("the word is open", 3 to 7, ed.composingStart to ed.composingEnd)
+            type("s")
+            assertEquals("so don${name}s|", ed.toString())
+        }
+    }
+
+    @Test fun `an app that reports late or starts anew does not take the last key away`() {
+        haveKeys()
+        FluxPrefs(app).holdLetter = HoldLetter.CAPITAL
+        val raw = TEXT or NO_SUGGESTIONS
+        fun restart(type: Int) {
+            val info = field(type).apply { fieldId = 1; initialSelStart = ed.selStart; initialSelEnd = ed.selEnd }
+            ime.onCreateInputMethodInterface().restartInput(ed.ic, info)
+            ime.onStartInputView(info, true)
+        }
+        for (isRestart in listOf(true, false)) {
+            fun tell(type: Int, was: Int) = if (isRestart) restart(type) else {
+                keys.later(250)
+                ime.onUpdateSelection(was, was, ed.selStart, ed.selEnd, ed.composingStart, ed.composingEnd)
+            }
+            open(field(raw, hint = "Username").apply { fieldId = 1 }, "")
+            keys.later(130)
+            keys.down("a")
+            tell(raw, 0)
+            keys.pass(400)
+            keys.up("a")
+            assertEquals("A|", ed.toString())
+
+            open(text = "so ", id = 1)
+            ime.onSymbolTap("/")
+            tell(TEXT, 3)
+            sym("n")
+            assertEquals("so ${Siblings.next("/")}|", ed.toString())
+        }
     }
 
     @Test fun `another choice for the last word`() {

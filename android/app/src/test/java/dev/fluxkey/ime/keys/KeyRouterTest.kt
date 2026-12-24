@@ -123,6 +123,45 @@ class KeyRouterTest {
     }
 
     @Test
+    fun `a timer that is faster than the news of the key takes its capital back`() {
+        fun late(name: String, isDown: Boolean, downMs: Long) = router.onKey(Keys.event(name, isDown, downMs))
+        down("h")
+        val at = timer.nowMs
+        pause(400)
+        late("h", false, at + 80)
+        expect("h, held capital, not held")
+        late("i", true, at + 200)
+        expect("i")
+        tap(Keys.SPACE)
+        done()
+        // The next letter says so as well, even while the first one is still down.
+        down("t", 200)
+        val then = timer.nowMs
+        pause(400)
+        late("h", true, then + 120)
+        late("t", false, then + 160)
+        expect("t, held capital, not held, h")
+        tap(Keys.SPACE)
+        done()
+        board.holdLetter = HoldLetter.SIGN
+        down("k", 200)
+        val sign = timer.nowMs
+        pause(400)
+        late("k", false, sign + 100)
+        expect("k, held ', not held")
+    }
+
+    @Test
+    fun `a letter that was held stays a capital`() {
+        down("h"); pause(400)
+        // It went down before the letter.
+        router.onKey(Keys.event("t", false, timer.nowMs - 300))
+        up("h")
+        tap("i")
+        expect("h, held capital, i")
+    }
+
+    @Test
     fun `holding gives the printed sign or nothing, if wanted`() {
         board.holdLetter = HoldLetter.SIGN
         type("don")
@@ -285,6 +324,24 @@ class KeyRouterTest {
         for (i in 9..18) repeat(Keys.BACK, i)
         expect("delete word, delete word, delete word")
         up(Keys.BACK, 20)
+    }
+
+    @Test
+    fun `Backspace takes back what the same Alt has written`() {
+        down(Keys.ALT); tap("w", 60); tap("q", 60); down(Keys.BACK, 60)
+        expect("sign 1, sign 0, back")
+        for (i in 1..8) repeat(Keys.BACK, i, if (i == 1) 400 else 50)
+        for (i in 9..10) repeat(Keys.BACK, i)
+        assertEquals(List(8) { "back again" } + "delete word", board.log)
+        done()
+        up(Keys.BACK); tap(Keys.BACK, 60); up(Keys.ALT)
+        expect("back")
+        // Another Alt, and twice with one.
+        down(Keys.ALT, 300); tap(Keys.BACK, 60); tap(Keys.BACK, 60); up(Keys.ALT)
+        expect("delete word, delete word")
+        // A tap on Alt before does not count.
+        tap(Keys.ALT, 300); tap("w"); down(Keys.ALT, 300); tap(Keys.BACK, 60); up(Keys.ALT)
+        expect("sign 1, delete word")
     }
 
     @Test

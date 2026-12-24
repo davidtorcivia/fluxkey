@@ -116,7 +116,7 @@ internal class RealKeys(private val ime: () -> FluxKeyImeService, private val ed
 /** The phone has keys of its own, and they were used before. */
 internal fun FluxKeyImeService.haveKeys() {
     val device = keys.javaClass.getDeclaredField("device").apply { isAccessible = true }.get(keys)
-    device.javaClass.getDeclaredField("isBuiltInProven").apply { isAccessible = true }.set(device, true)
+    device.javaClass.getDeclaredField("provenBy").apply { isAccessible = true }.set(device, 0)
     keys.javaClass.getDeclaredMethod("update").apply { isAccessible = true }.invoke(keys)
 }
 

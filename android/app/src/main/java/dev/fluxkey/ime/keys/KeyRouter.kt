@@ -143,6 +143,9 @@ internal class KeyRouter(
         /** It did something while it was down, so letting it go means nothing. */
         var isUsed = false
 
+        /** A character was written with it, so Backspace is there to correct that. */
+        var hasWritten = false
+
         /** It was only brushed, or it is an AltGr. Then it does nothing until it is up. */
         var isSlip = false
 
@@ -155,6 +158,7 @@ internal class KeyRouter(
             if (!isDown) {
                 downMs = key.timeMs
                 isUsed = false
+                hasWritten = false
                 isSlip = false
                 stickyBefore = sticky
             }
@@ -218,6 +222,10 @@ internal class KeyRouter(
     private var heldSign: String? = null
     private var holdDueMs = NEVER
 
+    /** The letter that was changed because its key was held, and when. Its up can be on the way since before that. */
+    private var changedId = 0
+    private var changedMs = NEVER
+
     /** When the last key went down that wrote something, and the last one of any use. */
     private var lastWrittenMs = NEVER
     private var isAfterSpace = false
@@ -237,6 +245,7 @@ internal class KeyRouter(
     fun onKey(key: KeyIn): Boolean {
         if (moment.field == KeyFieldKind.NONE) forget()
         settle(key.timeMs)
+        checkChanged(key)
         val isOurs = when {
             !key.isDown -> up(key)
             key.repeat > 0 -> repeat(key)
@@ -293,6 +302,7 @@ internal class KeyRouter(
         }
         waiting.clear()
         dropHold()
+        changedMs = NEVER
         tapDueMs = NEVER
         talkMs = NEVER
         lastWrittenMs = NEVER
@@ -668,7 +678,7 @@ internal class KeyRouter(
                 }
                 moment.isSpeaking -> deeds.dropSpeech()
                 isRaw -> return false
-                isAlt -> deeds.deleteWord()
+                isAlt && !alt.hasWritten -> deeds.deleteWord()
                 else -> {
                     press?.repeats = Repeats.TEXT
                     deeds.backspace(isRepeat = false)
@@ -711,6 +721,7 @@ internal class KeyRouter(
             return false
         }
         // With AltGr a key has a second letter.
+        if (isAlt && alt.isHeld) alt.hasWritten = true
         if (isSign && !isAltGr(key) || !Character.isLetter(char) || char > Char.MAX_VALUE.code) {
             deeds.sign(string(char))
             return true
@@ -750,6 +761,12 @@ internal class KeyRouter(
         holdDueMs = key.timeMs + KeyTimes.HOLD_LETTER
     }
 
+    private fun checkChanged(key: KeyIn) {
+        if (changedMs == NEVER || key.repeat > 0 || !key.isDown && key.id != changedId) return
+        if (key.timeMs < changedMs) deeds.restoreHeldLetter()
+        changedMs = NEVER
+    }
+
     private fun dropHold() {
         holdDueMs = NEVER
         heldId = 0
@@ -772,8 +789,12 @@ internal class KeyRouter(
             if (due == NEVER || due > timeMs) return
             when (due) {
                 holdDueMs -> {
+                    changedId = heldId
                     dropHold()
-                    if (!moment.isLineOpen && !moment.isSpeaking) deeds.changeHeldLetter(heldSign)
+                    if (!moment.isLineOpen && !moment.isSpeaking) {
+                        changedMs = due
+                        deeds.changeHeldLetter(heldSign)
+                    }
                 }
                 tapDueMs -> tap()
                 else -> {

@@ -66,6 +66,9 @@ internal interface KeyDeeds {
     /** The letter that was just written becomes a capital, or [sign] instead of it. */
     fun changeHeldLetter(sign: String? = null)
 
+    /** That key had been let go in time, which nobody knew yet. The letter is what it was. */
+    fun restoreHeldLetter()
+
     fun sign(text: String)
     fun space(downMs: Long)
     fun backspace(isRepeat: Boolean)

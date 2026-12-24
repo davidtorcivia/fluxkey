@@ -119,10 +119,21 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val mark: MarkSpacing?,
         val autoShift: ShiftMode?,
     ) {
+        var case = LetterCase.LOWER
+        val written: String get() = if (case == LetterCase.LOWER) char.toString() else char.uppercase()
+
         /** The [contextEpoch] for which it is the last thing that happened. */
         var epoch = -1L
     }
     private var lastLetter: LastLetter? = null
+
+    /** Puts back the letter that was changed because its key was held, and the [contextEpoch] for which that counts. */
+    private var restoreLetter: ((InputConnection) -> Unit)? = null
+    private var changedEpoch = -1L
+
+    /** How many letters of the word being typed came from another keyboard, one after the other faster than anybody types. */
+    private var scannedLetters = 0
+    private var scannedMs = 0L
 
     /** The sign typed last if it has siblings, and the [contextEpoch] for which it is the last thing that happened. */
     private var lastSign = ""
@@ -197,6 +208,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     companion object {
         private const val CONTEXT = 96
+
+        /** A barcode scanner types like a keyboard, only faster than any hand, and what it types is no misspelt word. */
+        private const val SCANNER_MS = 25L
+        private const val SCANNED_WORD = 3
         private val SENTENCE_ENDS = setOf(".", "!", "?")
         private val NO_WORD = Regex("[^\\p{L}\\p{N}']+")
         private val PUNCT_CYCLE = listOf(".", ",", "?", "!", "...", ":", ";", "-")
@@ -429,6 +444,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             if (!isSamePlace) forgetLastAction(restarting || isTypedOn, before)
             setContext(before)
             contextEpoch++
+            if (restarting) keepLastKey(before)
             if (isSamePlace) {
                 if (undoneEpoch == ownPlaceEpoch) undoneEpoch = contextEpoch
                 ownPlaceEpoch = contextEpoch
@@ -634,11 +650,22 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             suppressDoubleSpaceOnce = true
             knownAtCleanWordBoundary = false
             contextEpoch++
+            keepLastKey(before)
             setContext(before)
             syncLastActionFromText(before, showHud = false)
             setAutoShiftFromText(before)
         }
         lastTrackedCursor = newSelStart
+    }
+
+    /**
+     * The app reports late what was typed, or starts anew after each change, and [contextEpoch] has just gone on for that. If
+     * [before] still ends with the last letter or sign, nothing has come after it.
+     */
+    private fun keepLastKey(before: String) {
+        val isLast = { epoch: Long, text: String -> epoch == contextEpoch - 1 && before.endsWith(text, ignoreCase = true) }
+        lastLetter?.let { if (isLast(it.epoch, it.char.toString())) it.epoch = contextEpoch }
+        if (isLast(signEpoch, lastSign)) signEpoch = contextEpoch
     }
 
     /** After a move that may only be the late report of what was typed. The change is still there in [before]. */
@@ -784,7 +811,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return
         if (dictation != null) endDictationNow()
         val letter = LastLetter(char, push, lastAction, currentMark(), shift.takeIf { shiftIsAuto })
-        writeLetter(ic, char, timeMs, ownCase, push)
+        letter.case = writeLetter(ic, char, timeMs, ownCase, push)
         lastLetter = letter.also { it.epoch = contextEpoch }
     }
 
@@ -795,15 +822,30 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         lastLetter = null
         val mark = currentMark()
         contextEpoch++
-        if (activeRawWord.isEmpty()) {
+        val open = activeRawWord.toString()
+        if (sign != null) {
+            val before = icBridge.readContextBeforeCursor(ic, CONTEXT)
+            restoreLetter = { restoreText(it, before, open) }
+        } else if (open.isEmpty()) {
+            restoreLetter = { icBridge.replaceBeforeCursor(it, letter.char.uppercase(), letter.written, "") }
+        } else {
+            val wasCapitalAuto = isCapitalAuto
+            restoreLetter = {
+                engine.popTap()
+                showTypedWord(it, currentMark(), letter.push(letter.case))
+                isCapitalAuto = wasCapitalAuto
+            }
+        }
+        if (open.isEmpty()) {
             val new = if (sign == null) letter.char.uppercase() else ""
             if (!withInternalEdit { icBridge.replaceBeforeCursor(ic, letter.char.toString(), new, "") }) return
         } else {
             val (rest, _) = engine.popTap()
-            if (sign == null && activeRawWord.length == 1) isCapitalAuto = false
+            if (sign == null && open.length == 1) isCapitalAuto = false
             showTypedWord(ic, mark, if (sign == null) letter.push(LetterCase.SHIFT) else rest)
         }
         haptics.tap()
+        changedEpoch = contextEpoch
         if (sign == null) return
         if (activeRawWord.isEmpty()) {
             // As if there had been no letter.
@@ -812,9 +854,35 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             letter.autoShift?.let(::setShift)
         }
         onSymbolTap(sign)
+        changedEpoch = contextEpoch
     }
 
-    private fun writeLetter(ic: InputConnection, char: Char, timeMs: Long, ownCase: LetterCase?, push: (LetterCase) -> String) {
+    /** Takes [changeHeldLetter] back. Not if anything has happened since. */
+    internal fun restoreHeldLetter() {
+        val ic = currentInputConnection ?: return
+        val restore = restoreLetter?.takeIf { changedEpoch == contextEpoch } ?: return
+        restoreLetter = null
+        withInternalEdit { restore(ic) }
+    }
+
+    /** The text before the cursor is [before] again, which ended with the word being typed, [open]. */
+    private fun restoreText(ic: InputConnection, before: String, open: String) {
+        val now = icBridge.readContextBeforeCursor(ic, CONTEXT)
+        val kept = minOf(now.commonPrefixWith(before).length, before.length - open.length)
+        if (!icBridge.replaceBeforeCursor(ic, now.drop(kept), before.substring(kept).dropLast(open.length), open)) return
+        contextEpoch++
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        markSpacing = null
+        if (open.isNotEmpty()) continueWord(open, before.dropLast(open.length), SystemClock.uptimeMillis())
+        knownAtCleanWordBoundary = false
+        setAutoShiftKnown(false)
+    }
+
+    /** Returns the case that it was written in. */
+    private fun writeLetter(
+        ic: InputConnection, char: Char, timeMs: Long, ownCase: LetterCase?, push: (LetterCase) -> String,
+    ): LetterCase {
         var letterCase = ownCase ?: when {
             shift == ShiftMode.LOWER -> LetterCase.LOWER
             icBridge.capsEveryLetter || shift == ShiftMode.ONE_SHOT && shiftIsAuto -> LetterCase.AUTO
@@ -835,7 +903,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (icBridge.isRawField) {
             knownAtCleanWordBoundary = false
             withInternalEdit { ic.commitText((if (letterCase == LetterCase.LOWER) char else char.uppercaseChar()).toString(), 1) }
-            return
+            return letterCase
         }
         if (char !in 'a'..'z') {
             if (activeRawWord.isNotEmpty()) commitAsTyped(ic, appendSpace = false)
@@ -888,7 +956,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
         if (midWordRawEdit) {
             withInternalEdit { ic.commitText(typedChar.toString(), 1) }
-            return
+            return letterCase
         }
 
         if (activeRawWord.isEmpty()) isCapitalAuto = letterCase == LetterCase.AUTO
@@ -900,9 +968,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 ic.finishComposingText()
                 ic.commitText(typedChar.toString(), 1)
             }
-            return
+            return letterCase
         }
         showTypedWord(ic, mark, raw)
+        return letterCase
     }
 
     /** [mark] is from before this key, see [currentMark]. */
@@ -1147,7 +1216,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return null
         // The switch in the settings can change while the keyboard is open.
         updateNextWordWanted()
-        if (isWordLiteral || isInFrontOfWord && trailing.isEmpty()) {
+        val isScanned = scannedLetters >= SCANNED_WORD && scannedLetters == activeRawWord.length
+        if (isScanned && isCapitalAuto) {
+            val word = activeRawWord.toString()
+            val scanned = if (icBridge.capsEveryLetter) word.lowercase() else word.replaceFirstChar { it.lowercase() }
+            activeRawWord.setLength(0)
+            activeRawWord.append(scanned)
+            withInternalEdit { icBridge.setComposing(ic, scanned) }
+        }
+        if (isWordLiteral || isScanned || isInFrontOfWord && trailing.isEmpty()) {
             commitAsTyped(ic, appendSpace)
             return null
         }
@@ -2522,8 +2599,17 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     internal fun endSpeech() = endDictationNow()
 
-    internal fun typeKey(char: Char, downMs: Long, ownCase: LetterCase?, isShiftHeld: Boolean) =
+    /** @param isOwnKey it is one of the phone. */
+    internal fun typeKey(char: Char, downMs: Long, ownCase: LetterCase?, isShiftHeld: Boolean, isOwnKey: Boolean) {
+        scannedLetters = when {
+            isOwnKey -> 0
+            activeRawWord.isEmpty() -> 1
+            scannedLetters > 0 && downMs - scannedMs < SCANNER_MS -> scannedLetters + 1
+            else -> 0
+        }
+        scannedMs = downMs
         typeLetter(char, downMs, ownCase) { engine.pushPress(char, downMs, it, isShiftHeld).first }
+    }
 
     /** The app is about to change the text or to move the cursor, and what it reports then is news. */
     internal fun endWordForApp() {
