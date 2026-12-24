@@ -315,12 +315,26 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             // From Android 12 on, method.xml says that this ends nothing. Before, the system would make a new view and
             // start the input again, in the middle of a word.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) super.onConfigurationChanged(newConfig)
+            checkIsWanted()
             return
         }
         super.onConfigurationChanged(newConfig)
         engine.setLandscape(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
         // Live-sync Auto Dark/Light, Material You Monet palette, and foldable/tablet split layout!
         keyboardView?.applyPrefs()
+    }
+
+    private var showFlags = 0
+
+    override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean {
+        showFlags = flags
+        return super.onShowInputRequested(flags, configChange)
+    }
+
+    /** With a physical keyboard, the user may not want the one on the screen. The system asks that only when it starts over. */
+    private fun checkIsWanted() {
+        if (!isShowInputRequested) return
+        if (onShowInputRequested(showFlags, true)) updateInputViewShown() else requestHideSelf(0)
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {

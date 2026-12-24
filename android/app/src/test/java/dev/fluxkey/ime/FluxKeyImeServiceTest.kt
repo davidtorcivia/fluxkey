@@ -12,6 +12,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
@@ -44,6 +45,7 @@ import org.w3c.dom.Element
 import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
@@ -2162,6 +2164,43 @@ open class FluxKeyImeServiceTest {
             assertEquals(3 to 5, ed.composingStart to ed.composingEnd)
             type("h ")
             assertEquals("so the |", ed.toString())
+        }
+    }
+
+    @Test fun `the system is asked again whether to show the keyboard`() {
+        val asked = ArrayList<String>()
+        val ops = Class.forName("com.android.internal.inputmethod.IInputMethodPrivilegedOperations")
+        val proxy = Proxy.newProxyInstance(ops.classLoader, arrayOf(ops)) { _, method, args ->
+            asked += method.name
+            args?.filterIsInstance<CompletableFuture<Any?>>()?.forEach { it.complete(null) }
+            null
+        }
+        val service = InputMethodService::class.java
+        val privileged = ReflectionHelpers.getField<Any>(ime, "mPrivOps")
+        ReflectionHelpers.callInstanceMethod<Any>(privileged, "set", ReflectionHelpers.ClassParameter(ops, proxy))
+        open(text = "so ")
+        ReflectionHelpers.setField(service, ime, "mShowInputRequested", true)
+        setHandledChanges(Build.VERSION.SDK_INT)
+        val real = Configuration(ime.resources.configuration)
+        fun change(config: Configuration) {
+            asked.clear()
+            @Suppress("DEPRECATION")
+            ime.resources.updateConfiguration(config, null)
+            ime.onConfigurationChanged(config)
+        }
+        try {
+            ime.onShowInputRequested(0, false)
+            change(real.withKeyboard())
+            assertEquals(listOf("hideMySoftInput"), asked.filter { "hide" in it })
+            change(real)
+            assertEquals(emptyList<String>(), asked.filter { "hide" in it })
+            // The user wants it all the same.
+            Settings.Secure.putInt(app.contentResolver, "show_ime_with_hard_keyboard", 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            change(real.withKeyboard())
+            assertEquals(emptyList<String>(), asked.filter { "hide" in it })
+        } finally {
+            change(real)
         }
     }
 
