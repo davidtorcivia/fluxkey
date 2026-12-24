@@ -1,5 +1,6 @@
 package dev.fluxkey.ime
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -190,6 +191,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
         super.onDestroy()
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Deprecated("Uses framework back handling for zero-dependency APK")
     override fun onBackPressed() {
         if (wordsDone > 0 && !savedOnExit) {

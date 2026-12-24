@@ -346,6 +346,7 @@ class SettingsActivity : Activity() {
         }
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Deprecated("Still how Android 12 and older report Back")
     override fun onBackPressed() {
         @Suppress("DEPRECATION")
