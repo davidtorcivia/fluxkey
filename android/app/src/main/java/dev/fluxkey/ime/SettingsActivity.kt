@@ -346,6 +346,7 @@ class SettingsActivity : Activity() {
         }
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Deprecated("Still how Android 12 and older report Back")
     override fun onBackPressed() {
         @Suppress("DEPRECATION")
@@ -580,7 +581,7 @@ class SettingsActivity : Activity() {
         main.postDelayed(hideMessageLater, a11y.getRecommendedTimeoutMillis(6000, flags).toLong())
     }
 
-    private fun hideMessage() {
+    internal fun hideMessage() {
         main.removeCallbacks(hideMessageLater)
         shell.message.removeAllViews()
         onMessageGone?.let {

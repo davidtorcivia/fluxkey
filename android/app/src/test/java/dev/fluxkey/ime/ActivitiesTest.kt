@@ -2,6 +2,7 @@ package dev.fluxkey.ime
 
 import android.net.Uri
 import android.os.Looper
+import android.view.ViewGroup
 import android.widget.Switch
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -17,6 +18,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.concurrent.CountDownLatch
@@ -285,6 +287,18 @@ class ActivitiesTest {
         val interrupted = calibrated(restart = true)
         assertTrue(whole.sumOf { it.samples } > 0)
         assertEquals(emptyList<Any>(), whole.zip(interrupted).filter { (a, b) -> a != b })
+    }
+
+    /** On a large screen nobody can keep it upright. */
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-mdpi") fun `calibration fits a tablet held sideways`() {
+        val c = Robolectric.buildActivity(CalibrationActivity::class.java).setup()
+        val root = c.get().findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as ViewGroup
+        val (poster, sentence, keyboard) = List(3, root::getChildAt)
+        assertEquals(root.height, keyboard.bottom)
+        assertTrue("${keyboard.height} of ${root.height}", keyboard.height in 1..root.height / 2)
+        assertTrue("${sentence.height}", sentence.height > 80)
+        assertTrue("${poster.height}", poster.height > 150)
+        c.pause().stop().destroy()
     }
 
     @Test fun `calibration trains on top of what the keyboard saved meanwhile`() {

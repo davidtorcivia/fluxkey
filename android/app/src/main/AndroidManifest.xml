@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Only for the downloads of the language and the speech model, when the user asks for it in the settings. -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -11,11 +12,13 @@
     <application
         android:name=".FluxKeyApp"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="false"
-        android:theme="@style/Theme.FluxKey">
+        android:theme="@style/Theme.FluxKey"
+        tools:targetApi="33">
 
         <service
             android:name=".FluxKeyImeService"
@@ -32,6 +35,7 @@
 
         <activity
             android:name=".SettingsActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation"
             android:exported="true"
             android:label="@string/app_name"
             android:windowSoftInputMode="adjustResize|stateHidden">

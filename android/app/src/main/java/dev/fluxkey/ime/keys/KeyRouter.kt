@@ -17,8 +17,18 @@ internal object KeyTimes {
     /** Sym let go sooner after that leaves the microphone open. */
     const val HANDS_FREE = 600L
 
-    /** Sym with letters this close before and after it was hit by accident. */
+    /** Sym with keys this close before and after it was hit by accident. */
     const val SLIP = 150L
+
+    /** Sym and a key that go down together are one finger on two keys. */
+    const val BRUSH = 50L
+
+    /** The same for Alt before a key. It is often held for the very next one, and does less harm. */
+    const val ALT_BRUSH = 30L
+
+    /** Sym and Enter send only if Sym was down for this long, and no other key went down for [SEND_PAUSE]. */
+    const val SEND = 100L
+    const val SEND_PAUSE = 250L
 
     /** No finger presses a key again this fast. The contact bounced. */
     const val BOUNCE_AFTER_UP = 15L
@@ -70,7 +80,7 @@ private fun isModifier(code: Int) = isShift(code) || isCtrl(code) ||
 private fun isEnter(code: Int) = code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER
 
 private fun isSym(key: KeyIn) = key.code == KeyEvent.KEYCODE_SYM ||
-    // A keyboard on a cable has no Sym.
+    // A keyboard on a cable has no Sym. Where its right Alt writes something, it does that instead.
     !key.isBuiltIn && key.code == KeyEvent.KEYCODE_ALT_RIGHT ||
     key.scan == SYM_SCAN && (key.code == KeyEvent.KEYCODE_UNKNOWN || key.code > LAST_KNOWN_CODE)
 
@@ -82,6 +92,10 @@ private fun isCharacter(key: KeyIn) = key.plain > ' '.code && !isWritingCode(key
 /** On a full keyboard Alt and a letter without a sign can be a shortcut. */
 private fun isAltForApp(key: KeyIn) =
     !key.isBuiltIn && isCharacter(key) && key.alt == 0 && key.meta and KeyEvent.META_ALT_LEFT_ON != 0
+
+/** A character that a full keyboard has for its right Alt, like the @ of a German one. */
+private fun isAltGr(key: KeyIn) =
+    !key.isBuiltIn && isCharacter(key) && key.alt > ' '.code && key.meta and KeyEvent.META_ALT_RIGHT_ON != 0
 
 private fun isWritingCode(code: Int) =
     code == KeyEvent.KEYCODE_SPACE || code == KeyEvent.KEYCODE_DEL || isEnter(code)
@@ -129,7 +143,11 @@ internal class KeyRouter(
         /** It did something while it was down, so letting it go means nothing. */
         var isUsed = false
 
+        /** It was only brushed, or it is an AltGr. Then it does nothing until it is up. */
+        var isSlip = false
+
         val isDown get() = keys.isNotEmpty()
+        val isHeld get() = isDown && !isSlip
 
         operator fun contains(id: Int) = id in keys
 
@@ -137,6 +155,7 @@ internal class KeyRouter(
             if (!isDown) {
                 downMs = key.timeMs
                 isUsed = false
+                isSlip = false
                 stickyBefore = sticky
             }
             if (key.id !in keys) keys += key.id
@@ -184,8 +203,7 @@ internal class KeyRouter(
     private val modifiers = arrayOf(shift, alt, ctrl, sym)
 
     private val waiting = ArrayDeque<Waiting>()
-    private var isSymAfterLetter = false
-    private var isSymSlip = false
+    private var isSymAfterKey = false
     private var wasSpeakingAtSym = false
     private var wasLineOpenAtSym = false
     private var lastChord = 0
@@ -193,14 +211,17 @@ internal class KeyRouter(
     /** When the present press of Sym opened the microphone. */
     private var talkMs = NEVER
 
-    /** Sym was tapped right after a letter. A letter right after it would make that a slip. */
+    /** Sym was tapped right after a key. A key right after it would make that a slip. */
     private var tapDueMs = NEVER
 
     private var heldId = 0
     private var heldSign: String? = null
     private var holdDueMs = NEVER
 
-    private var lastLetterMs = NEVER
+    /** When the last key went down that wrote something, and the last one of any use. */
+    private var lastWrittenMs = NEVER
+    private var isAfterSpace = false
+    private var lastKeyMs = NEVER
     private var lastWordMs = NEVER
 
     /** The cursor was moved in the empty line. The next key is for the text again. */
@@ -274,7 +295,8 @@ internal class KeyRouter(
         dropHold()
         tapDueMs = NEVER
         talkMs = NEVER
-        lastLetterMs = NEVER
+        lastWrittenMs = NEVER
+        lastKeyMs = NEVER
         isLineUsedToMove = false
         setTimer(0)
         showWaiting()
@@ -390,15 +412,18 @@ internal class KeyRouter(
             return true
         }
         val howShift = shiftFor(key)
-        val isAlt = isAltFor(key)
+        if (key.isBuiltIn && alt.isDown && key.timeMs - alt.downMs < KeyTimes.ALT_BRUSH) alt.isSlip = true
+        val isAltGr = isAltGr(key)
+        val isAlt = isAltGr || isAltFor(key)
         shift.isUsed = shift.isUsed || key.code != KeyEvent.KEYCODE_SPACE
         alt.isUsed = true
         useSticky(isWordEnd = key.code == KeyEvent.KEYCODE_SPACE || isEnter(key.code))
 
-        if (sym.isDown && !isSymSlip) {
-            val firstMs = waiting.firstOrNull()?.key?.timeMs ?: key.timeMs
-            isSymSlip = isCharacter(key) && isSymAfterLetter && firstMs - sym.downMs < KeyTimes.SLIP
-            if (!isSymSlip) {
+        val sinceMs = key.timeMs - lastKeyMs
+        lastKeyMs = key.timeMs
+        if (sym.isHeld) {
+            sym.isSlip = isAltGr || isSymSlip(key, sinceMs)
+            if (!sym.isSlip) {
                 waiting += Waiting(key, press, howShift, isAlt)
                 return true
             }
@@ -409,6 +434,16 @@ internal class KeyRouter(
             }
         }
         return write(key, press, howShift, isAlt)
+    }
+
+    /** Whether Sym was not meant when [key] went down, [sinceMs] after the key before it. */
+    private fun isSymSlip(key: KeyIn, sinceMs: Long): Boolean {
+        val heldMs = key.timeMs - sym.downMs
+        if (key.isBuiltIn && heldMs < KeyTimes.BRUSH) return true
+        // What was sent cannot be taken back.
+        if (isEnter(key.code)) return heldMs < KeyTimes.SEND || sinceMs < KeyTimes.SEND_PAUSE
+        val firstMs = waiting.firstOrNull()?.key?.timeMs ?: key.timeMs
+        return isCharacter(key) && isSymAfterKey && firstMs - sym.downMs < KeyTimes.SLIP
     }
 
     /** Terminals get their keys as they are. */
@@ -443,13 +478,15 @@ internal class KeyRouter(
     private fun modifierDown(modifier: Modifier, key: KeyIn, field: KeyFieldKind): Boolean {
         modifier.down(key)
         if (sym.isDown) modifier.isUsed = true
+        // After a space it comes early for the next key, and so does Shift after anything.
+        if (modifier === alt) alt.isSlip = isBrushed(key) && !isAfterSpace
         // Apps select text with a real Shift and the arrows.
         return key.isBuiltIn && (field != KeyFieldKind.KEYS || moment.isLineOpen)
     }
 
     private fun letGo(modifier: Modifier, key: KeyIn) {
         modifier.up(key.id)
-        if (modifier.isDown || modifier.isUsed || key.isCancelled) return
+        if (modifier.isDown || modifier.isUsed || modifier.isSlip || key.isCancelled) return
         if (key.timeMs - modifier.downMs >= KeyTimes.TAP || moment.isSpeaking || !ownsKeys(moment.field)) return
         modifier.sticky = when (modifier.sticky) {
             Sticky.NONE -> Sticky.NEXT
@@ -474,7 +511,8 @@ internal class KeyRouter(
         else -> KeyShift.NONE
     }
 
-    private fun isAltFor(key: KeyIn) = alt.isDown || alt.sticky != Sticky.NONE ||
+    /** For Backspace a waiting Alt is not enough: a word is more than a letter. */
+    private fun isAltFor(key: KeyIn) = alt.isHeld || alt.sticky != Sticky.NONE && key.code != KeyEvent.KEYCODE_DEL ||
         !key.isBuiltIn && key.meta and KeyEvent.META_ALT_LEFT_ON != 0
 
     private fun findLost(key: KeyIn) {
@@ -508,17 +546,20 @@ internal class KeyRouter(
         sym.down(key)
         shift.isUsed = true
         alt.isUsed = true
-        isSymAfterLetter = key.timeMs - lastLetterMs < KeyTimes.SLIP
-        isSymSlip = false
+        isSymAfterKey = key.timeMs - lastWrittenMs < KeyTimes.SLIP
+        sym.isSlip = isBrushed(key)
         wasSpeakingAtSym = moment.isSpeaking
         wasLineOpenAtSym = moment.isLineOpen
         lastChord = 0
         talkMs = NEVER
     }
 
+    /** [modifier] went down together with the last key that wrote something. */
+    private fun isBrushed(modifier: KeyIn) = modifier.isBuiltIn && modifier.timeMs - lastWrittenMs < KeyTimes.BRUSH
+
     private fun symUp(key: KeyIn) {
         sym.up(key.id)
-        val isTap = !sym.isUsed && !isSymSlip && !key.isCancelled && key.timeMs - sym.downMs < KeyTimes.TAP
+        val isTap = !sym.isUsed && !sym.isSlip && !key.isCancelled && key.timeMs - sym.downMs < KeyTimes.TAP
         val first = waiting.firstOrNull()?.key
         when {
             talkMs != NEVER -> {
@@ -527,10 +568,10 @@ internal class KeyRouter(
             }
             first == null -> when {
                 !isTap -> {}
-                isSymAfterLetter && key.timeMs - sym.downMs < KeyTimes.SLIP -> tapDueMs = sym.downMs + KeyTimes.SLIP
+                isSymAfterKey && key.timeMs - sym.downMs < KeyTimes.SLIP -> tapDueMs = sym.downMs + KeyTimes.SLIP
                 else -> tap()
             }
-            key.isCancelled || isSymAfterLetter && first.timeMs - sym.downMs < KeyTimes.SLIP -> {}
+            key.isCancelled || isSymAfterKey && first.timeMs - sym.downMs < KeyTimes.SLIP -> {}
             // Nobody searches for these. The fingers only left in the wrong order.
             isEnter(first.code) || first.code == KeyEvent.KEYCODE_DEL -> command(waiting.removeFirst().key, key.timeMs)
             // Sym was brushed on the way to Space.
@@ -614,6 +655,8 @@ internal class KeyRouter(
 
     /** [press] is null if the key went down some time ago. Then it cannot go to the app any more. */
     private fun write(key: KeyIn, press: Press?, howShift: KeyShift, isAlt: Boolean): Boolean {
+        lastWrittenMs = key.timeMs
+        isAfterSpace = key.code == KeyEvent.KEYCODE_SPACE
         val isInLine = isInLine()
         val isRaw = moment.field == KeyFieldKind.KEYS && press != null
         when {
@@ -654,7 +697,6 @@ internal class KeyRouter(
     private fun writeCharacter(
         key: KeyIn, press: Press?, howShift: KeyShift, isAlt: Boolean, isInLine: Boolean, isRaw: Boolean,
     ): Boolean {
-        lastLetterMs = key.timeMs
         val isNumber = moment.field == KeyFieldKind.NUMBER && key.isBuiltIn && !isInLine
         val isSign = (isAlt || isNumber) && key.alt > ' '.code
         val char = if (isSign) key.alt else key.plain
@@ -668,12 +710,13 @@ internal class KeyRouter(
         } else if (isRaw) {
             return false
         }
-        if (isSign || !Character.isLetter(char) || char > Char.MAX_VALUE.code) {
+        // With AltGr a key has a second letter.
+        if (isSign && !isAltGr(key) || !Character.isLetter(char) || char > Char.MAX_VALUE.code) {
             deeds.sign(string(char))
             return true
         }
         val isFirst = moment.isWordEmpty
-        deeds.letter(char.toChar(), key.timeMs, howShift)
+        deeds.letter(Character.toLowerCase(char).toChar(), key.timeMs, howShift)
         if (press != null && !wasSpeaking && key.isBuiltIn && moment.field == KeyFieldKind.TEXT) hold(key, howShift, isFirst)
         return true
     }

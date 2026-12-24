@@ -12,7 +12,6 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.view.InputDevice
-import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -21,6 +20,7 @@ import android.view.WindowInsets
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import dev.fluxkey.ime.keys.HoldLetter
+import dev.fluxkey.ime.keys.KeyDevice
 import dev.fluxkey.ime.keys.Recorder
 import kotlin.math.abs
 import kotlin.math.min
@@ -36,8 +36,8 @@ internal fun hasRealKeys(prefs: FluxPrefs): Boolean = prefs.realKeysUsed || Inpu
 private val InputDevice.isRealKeyboard: Boolean
     get() = !isVirtual && keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && supportsSource(InputDevice.SOURCE_KEYBOARD)
 
-/** A key of the Unihertz Titan 2 Elite. [sign] is printed small on it, for Alt. */
-internal class HardKey(val code: Int, val scan: Int, val label: String, val sign: String, val row: Int, val column: Int, val span: Int = 1) {
+/** A key of the Unihertz Titan 2 Elite. */
+internal class HardKey(val code: Int, val scan: Int, val label: String, val row: Int, val column: Int, val span: Int = 1) {
     val rect = RectF()
     val path = Path()
     val isLetter get() = code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z
@@ -50,23 +50,23 @@ internal class HardKey(val code: Int, val scan: Int, val label: String, val sign
 
     companion object {
         /** Ten columns, four rows. The order of Sym, Alt, Fn and the left Shift is an assumption. */
-        fun all(): List<HardKey> = letters("QWERTYUIOP", "0123()_-+@", 0, 0, 16) +
-            letters("ASDFGHJKL", "*456/:#'\"", 1, 0, 30) +
-            HardKey(KeyEvent.KEYCODE_DEL, 14, "", "", 1, 9) +
-            HardKey(KeyEvent.KEYCODE_ALT_RIGHT, 100, "alt", "", 2, 0) +
-            letters("ZXCVBNM", "789?!,.", 2, 1, 44) +
-            HardKey(KeyEvent.KEYCODE_SYM, 253, "sym", "", 2, 8) +
-            HardKey(KeyEvent.KEYCODE_ENTER, 28, "", "", 2, 9) +
-            HardKey(KeyEvent.KEYCODE_SHIFT_LEFT, 42, "", "", 3, 0) +
-            HardKey(FN, 251, "fn", "", 3, 1) +
-            HardKey(KeyEvent.KEYCODE_BACK, 158, "", "", 3, 2) +
-            HardKey(KeyEvent.KEYCODE_HOME, 102, "", "", 3, 3) +
-            HardKey(KeyEvent.KEYCODE_SPACE, 57, "", "", 3, 4, 4) +
-            HardKey(KeyEvent.KEYCODE_APP_SWITCH, 580, "", "", 3, 8) +
-            HardKey(KeyEvent.KEYCODE_SHIFT_RIGHT, 54, "", "", 3, 9)
+        fun all(): List<HardKey> = letters("QWERTYUIOP", 0, 0, 16) +
+            letters("ASDFGHJKL", 1, 0, 30) +
+            HardKey(KeyEvent.KEYCODE_DEL, 14, "", 1, 9) +
+            HardKey(KeyEvent.KEYCODE_ALT_RIGHT, 100, "alt", 2, 0) +
+            letters("ZXCVBNM", 2, 1, 44) +
+            HardKey(KeyEvent.KEYCODE_SYM, 253, "sym", 2, 8) +
+            HardKey(KeyEvent.KEYCODE_ENTER, 28, "", 2, 9) +
+            HardKey(KeyEvent.KEYCODE_SHIFT_LEFT, 42, "", 3, 0) +
+            HardKey(FN, 251, "fn", 3, 1) +
+            HardKey(KeyEvent.KEYCODE_BACK, 158, "", 3, 2) +
+            HardKey(KeyEvent.KEYCODE_HOME, 102, "", 3, 3) +
+            HardKey(KeyEvent.KEYCODE_SPACE, 57, "", 3, 4, 4) +
+            HardKey(KeyEvent.KEYCODE_APP_SWITCH, 580, "", 3, 8) +
+            HardKey(KeyEvent.KEYCODE_SHIFT_RIGHT, 54, "", 3, 9)
 
-        private fun letters(letters: String, signs: String, row: Int, column: Int, scan: Int) = letters.mapIndexed { i, c ->
-            HardKey(KeyEvent.KEYCODE_A + (c - 'A'), scan + i, c.toString(), signs[i].toString(), row, column + i)
+        private fun letters(letters: String, row: Int, column: Int, scan: Int) = letters.mapIndexed { i, c ->
+            HardKey(KeyEvent.KEYCODE_A + (c - 'A'), scan + i, c.toString(), row, column + i)
         }
 
         /** What this vendor calls its Fn key. Android has no name for it. */
@@ -417,22 +417,26 @@ internal class KeysPicture(private val kit: Kit, private val prefs: FluxPrefs) :
 
     // ---- What is printed ----
 
-    private var signs: Map<Int, String>? = null
+    private var signs = signsNow()
 
-    /** Asks the keyboard what Alt writes. One that is built in and says nothing is taken for the phone in the picture. */
+    /** What the keyboard writes with Alt. */
     fun readSigns() {
-        val devices = InputDevice.getDeviceIds().toList().mapNotNull(InputDevice::getDevice).filter { it.isRealKeyboard }
-        val device = devices.firstOrNull { !it.isExternal } ?: devices.firstOrNull()
-        val found = HashMap<Int, String>()
-        if (device != null) for (k in keys) if (k.isLetter) {
-            val sign = device.keyCharacterMap.get(k.code, KeyEvent.META_ALT_ON)
-            if (sign > ' '.code && sign and KeyCharacterMap.COMBINING_ACCENT == 0) found[k.code] = String(Character.toChars(sign))
-        }
-        signs = if (found.isEmpty() && device?.isExternal != true) null else found
+        signs = signsNow()
         invalidate()
     }
 
-    fun signOf(k: HardKey): String = signs.let { if (it == null) k.sign else it[k.code].orEmpty() }
+    private fun signsNow(): Map<Int, String> {
+        val devices = InputDevice.getDeviceIds().toList().mapNotNull(InputDevice::getDevice).filter { it.isRealKeyboard }
+        val device = devices.firstOrNull { !it.isExternal } ?: devices.firstOrNull()
+        val reader = KeyDevice()
+        return keys.filter { it.isLetter }.associate { k ->
+            // Keys that belong to no device are those of the phone.
+            val sign = reader.read(KeyEvent(0L, 0L, KeyEvent.ACTION_UP, k.code, 0, 0, device?.id ?: 0, k.scan)).alt
+            k.code to if (sign > ' '.code) String(Character.toChars(sign)) else ""
+        }
+    }
+
+    fun signOf(k: HardKey): String = signs[k.code].orEmpty()
 
     companion object {
         private const val COLUMNS = 10
@@ -623,6 +627,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     override val leavesFor = 230L
 
     init {
+        Recorder.endIfLeft()
         addWide(name)
         add(settings)
         add(recording)
@@ -705,6 +710,10 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     }
 
     override fun onFocus(isHere: Boolean) {
+        if (isHere && Recorder.current != null) {
+            Recorder.endIfLeft()
+            if (Recorder.current == null) end()
+        }
         Recorder.current?.focus(isHere, SystemClock.uptimeMillis())
         if (!isHere) picture.rest()
     }
@@ -749,6 +758,8 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     private fun record() {
         if (!host.isShowing(this)) return
         waitForSym(false)
+        // Or it would delete this recording instead of the old one.
+        host.hideMessage()
         Recorder.current = Recorder(Recorder.about(host), SystemClock.uptimeMillis())
         view.scrollTo(0, 0)
         view.requestFocus()
@@ -758,10 +769,14 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     /** Ends it. What was typed so far is kept if it is at least one sentence. */
     private fun stop() {
         keep()
+        end()
+        view.post { view.scrollTo(0, column.height) }
+    }
+
+    private fun end() {
         Recorder.current = null
         picture.asked = { false }
         kit.sync()
-        view.post { view.scrollTo(0, column.height) }
     }
 
     private fun keep() {

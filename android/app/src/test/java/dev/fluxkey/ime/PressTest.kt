@@ -83,4 +83,36 @@ class PressTest {
         assertEquals("quick" to "quikc", engine.takeBackPrevious())
         assertEquals("brown", type("wn").first)
     }
+
+    @Test
+    fun `a moved space goes back as a whole from behind one more word`() {
+        word("yo")
+        assertTrue(word("ucan").movedSpace)
+        word("sleep")
+        assertEquals("you can sleep" to "yo ucan sleep", engine.takeBackPrevious())
+        assertNull(engine.takeBackPrevious())
+    }
+
+    private fun words() = engine.brainInspector().learned.map { it.word to it.count }.toSet()
+
+    @Test
+    fun `what was taught last is taken back`() {
+        engine.learnWord("McZorb")
+        val before = words()
+        assertEquals("McZorb", word("mczorb").committed)
+        assertEquals("McZorb" to "mczorb", engine.revertAndLearn())
+        assertEquals(setOf("mczorb"), words().map { it.first }.toSet())
+        engine.takeBackLearning()
+        assertEquals(before, words())
+        engine.takeBackLearning()
+        assertEquals(before, words())
+    }
+
+    @Test
+    fun `a word that is gone is learned without the capital of the keyboard`() {
+        engine.learnLate("London", isByHand = false)
+        engine.learnLate("Zylka", isByHand = false)
+        engine.learnLate("Mirko", isByHand = true)
+        assertEquals(setOf("London", "zylka", "Mirko"), words().map { it.first }.toSet())
+    }
 }

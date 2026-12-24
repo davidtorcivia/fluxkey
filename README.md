@@ -7,6 +7,7 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
 - **Compact & Context-Aware Layouts:** Adjustable 4-row default and Ultra-Minimal 3-row mode, dedicated `123` / `=\<` symbol pages, every emoji of Unicode 18 that the phone can draw with keyword search and skin tones (hold an emoji), automatic `NumPad` / `PhonePad` for numeric and phone fields, URL (`/`, `.com`) and Email (`@`, `.com`) bottom rows, One-Handed Quick Dock, and ergonomic Foldable/Tablet Split mode (`>= 600 dp`).
 - **Knows What a Field Is For:** Corrects message boxes even where the app asks for no suggestions, as Instagram does, and picks up on them in unknown apps. Usernames, codes, and program code stay as typed; passwords are never learned.
 - **Voice Typing:** Hold the emoji key and speak, up to three minutes at a time. Punctuation comes by itself, and the sound never leaves the phone. Needs a one-time download of 34 MB.
+- **Real Keys:** On a phone with a keyboard of its own, everything happens on the keys, and a thin bar at the lower edge is all that is left on the screen. See [Real keys](#real-keys).
 - **Close-Up Settings:** Every settings screen is a close-up of your own keys. Seven themes plus Match system, and gestures that play on the keys.
 - **Inline Autofill:** Logins, passkeys, and addresses from any password manager that supports Android's inline suggestions, above the keys (Android 11+).
 - **Fleksy-Class Gestures & Hardened Incognito:**
@@ -29,6 +30,25 @@ Ultra-fast, lightweight, 100% offline, English-only Android keyboard inspired by
     - It works on a background thread while you type. At Space the keyboard uses what is ready and otherwise decides without it; it waits a few milliseconds at most.
     - On 25,106 words of text that nothing was tuned on, typed with simulated careful taps and before anything is learned, 99.35% came out right instead of 98.93%, and 0.18% instead of 0.32% were right as typed and then changed. One check takes about 6 ms on a fast phone from 2023.
   - Portable local backup of learned words, shortcuts, touch calibration and settings, by hand or as a file that is kept up to date once a day, a page to review and remove learned words, and Guided Calibration that can show where each key is hit.
+
+## Real keys
+Made for phones like the Titan 2 Elite, whose keys can feel a thumb that swipes over them. Without that, and on keyboards with a cable or Bluetooth, everything works with the keys alone. There, the right Alt is Sym unless it types signs.
+
+| Keys | |
+|---|---|
+| Shift or Alt | for the next key; twice, until the word ends |
+| Hold a letter | capital, or the printed sign, or nothing |
+| Swipe left / right / up / down | delete word, space, take back, next choice |
+| Alt + Backspace | delete word |
+| Shift + Enter | new line |
+| Sym | opens the line: find signs, emoji and shortcuts by name. Space takes one, Sym keeps the letters, Back closes it. While it is empty, a thumb on the keys moves the cursor |
+| Sym + C, X, V, A | copy, cut, paste, select all |
+| Sym + Z, N, Backspace | swipe up, down, left |
+| Sym + Enter | send |
+| Sym + Space, held | speak |
+| Sym + another letter | Ctrl and that letter |
+
+The bar shows what was corrected, what else it could be, and the word that probably comes next. Another keyboard has the bar from its first letter on; a tap on the empty bar brings the keyboard on the screen back. On a phone with its own keys, hold the bar for that. The next letter from a key ends it.
 
 ## Build & Install
 Requires JDK 21, Android SDK/NDK, Rust (`cargo-ndk` + `aarch64-linux-android` & `x86_64-linux-android` targets), and Gradle.
@@ -54,9 +74,9 @@ Each build puts what a crash report is read with into `symbols/<version>/` (giti
 
 ```bash
 # Names the function and line of an exception
-$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.12.2/mapping.txt fluxkey-crash.txt
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.13.0/mapping.txt fluxkey-crash.txt
 # The same for the "pc" of a native frame that has the BuildId of our library
-$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.12.2/arm64-v8a/libfluxkey.so 0x4fe2a
+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.13.0/arm64-v8a/libfluxkey.so 0x4fe2a
 ```
 
 ## Tests & Benchmarks

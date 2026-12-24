@@ -62,8 +62,8 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
     private fun placeOf(id: Int) = if (id == TYPED) bar.typedRow(box) else bar.cellOf(id, box)
 
     private fun nameOf(id: Int): String = when {
-        id == TYPED -> bar.state?.typed.let { if (it.isNullOrEmpty()) "Search" else "Searching $it" }
-        id >= KeysBar.RESULT -> bar.state?.results?.getOrNull(id - KeysBar.RESULT)?.let(::spokenName).orEmpty()
+        id == TYPED -> bar.state?.typed.let { if (it.isNullOrEmpty() || bar.isPrivate) "Search" else "Searching $it" }
+        id >= KeysBar.RESULT -> bar.state?.let { it.results.getOrNull(id - KeysBar.RESULT)?.let { r -> spokenName(r, it.typed, bar.isPrivate) } }.orEmpty()
         else -> bar.line.words.getOrNull(id)?.spoken.orEmpty()
     }
 
@@ -178,7 +178,11 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
         private const val NONE = Int.MIN_VALUE
         private const val TYPED = 900
 
-        fun spokenName(result: LineResult): String {
+        /** A sign can find itself, and then it is as secret as the letters. */
+        fun spokenName(result: LineResult, typed: String, isPrivate: Boolean): String =
+            if (isPrivate && result.label.equals(typed, ignoreCase = true)) "What was typed" else spokenName(result)
+
+        private fun spokenName(result: LineResult): String {
             val sign = KeySpeech.symbol(result.label)
             return if (sign != result.label || result.label.any { it.isLetterOrDigit() && it.code < 0x2000 }) sign else EmojiCatalog.spokenName(result.label)
         }

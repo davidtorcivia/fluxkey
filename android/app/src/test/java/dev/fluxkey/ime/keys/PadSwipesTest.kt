@@ -179,6 +179,18 @@ class PadSwipesTest {
     }
 
     @Test
+    fun `nor if the first one lay still and sent nothing`() {
+        for (silence in listOf(16L, 30L, 40L, 55L, 70L, 200L)) for (distance in listOf(160, 300, 380, 540, 700)) {
+            expect {
+                touch(PadAction.DOWN, 900, 280, 0)
+                touch(PadAction.MOVE, 902, 281, 200)
+                touch(PadAction.MOVE, 902 - distance, 281, 200 + silence)
+                touch(PadAction.UP, 902 - distance, 281, 250 + silence)
+            }
+        }
+    }
+
+    @Test
     fun `a longer reach`() {
         expect { swipes.reach = 1.5f; slide(700, 300, 450, 300, 0, 120) }
         expect("LEFT") { swipes.reach = 1.5f; slide(700, 300, 380, 300, 0, 120) }

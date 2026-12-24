@@ -226,6 +226,43 @@ fn a_space_in_the_middle_of_a_word_goes_away() {
 }
 
 #[test]
+fn a_capital_inside_a_sentence_is_mostly_a_name() {
+    for (before, typed, want) in [
+        ("we saw", "yair", "hair"),
+        ("we saw", "Yair", "Yair"),
+        ("we saw", "stormblood", "storm blood"),
+        ("we saw", "Stormblood", "Stormblood"),
+        ("we saw", "STORMBLOOD", "STORMBLOOD"),
+        // Names that somebody knows, contractions and clear slips are still put right.
+        ("we went to", "Lonfon", "London"),
+        ("i think they", "Dont", "Don't"),
+        ("we saw", "Peolpe", "People"),
+        // Anything can have a capital here.
+        ("", "Stormblood", "Storm blood"),
+        ("WE SAW", "STORMBLOOD", "STORM BLOOD"),
+    ] {
+        let mut t = Typist::new();
+        if !before.is_empty() {
+            t.text(before);
+        }
+        assert_eq!(t.word(typed).committed, want, "{before} {typed}");
+    }
+    // Glass knows no more than before.
+    let on_glass = |first: LetterCase| {
+        let mut t = Typist::new();
+        t.text("we saw");
+        for (i, c) in "yair".chars().enumerate() {
+            t.now += GAP;
+            let g = t.e.spatial.layout[letter_idx(c).unwrap()];
+            t.e.push_letter(TapPoint::simple(g.x, g.y, t.now), if i == 0 { first } else { LetterCase::Lower });
+        }
+        t.space();
+        t.e.decoder.lattice.last().unwrap().candidates.iter().map(|c| c.score).collect::<Vec<_>>()
+    };
+    assert_eq!(on_glass(LetterCase::Shift), on_glass(LetterCase::Lower));
+}
+
+#[test]
 fn a_late_shift_leaves_one_capital() {
     let mut t = Typist::new();
     for (typed, want) in [("THe", "The"), ("LOndon", "London"), ("WHat", "What"), ("HIs", "His"), ("WAs", "Was")] {
@@ -236,6 +273,20 @@ fn a_late_shift_leaves_one_capital() {
     assert_eq!(t.fresh().word("THsi").committed, "This", "a slip in it as well");
     for typed in ["IDs", "PCs", "TVs", "MPs", "DJs", "CDs", "THE", "iPhone", "McDonald", "PhD", "OK"] {
         assert_eq!(t.fresh().word(typed).committed, typed);
+    }
+    // Nobody knows them with one capital, or they are initials with an ending.
+    for typed in ["MSc", "BSc", "DMed", "DMing", "IDed", "OKed", "KOed", "ODed", "IMed", "IDing", "OSs", "KVm", "ZOrbix"] {
+        assert_eq!(t.fresh().word(typed).committed, typed);
+        t.fresh().text("i got my");
+        assert_eq!(t.word(typed).committed, typed);
+    }
+    // Such capitals are learned at once.
+    let mut other = Typist::new();
+    other.word("DMed");
+    other.e.flush_pending_observation();
+    assert_eq!(other.e.brain.learned_words["dmed"].canonical, "DMed");
+    for (typed, want) in [("USed", "Used"), ("BEing", "Being"), ("NEed", "Need"), ("OKay", "Okay"), ("THw", "The")] {
+        assert_eq!(t.fresh().word(typed).committed, want);
     }
     // Two single taps on Shift are no accident.
     t.fresh();
@@ -366,6 +417,64 @@ fn a_moved_space_goes_back_and_stays_there() {
 }
 
 #[test]
+fn a_moved_space_goes_back_as_a_whole() {
+    let is_fragment = |t: &Typist| {
+        ["yo", "ucan"].iter().any(|w| t.e.brain.learned_words.contains_key(*w) || t.e.brain.unknown_words.contains_key(*w))
+    };
+    // One more word may follow, finished or not, and a comma after it.
+    for (word, open) in [("sleep", ""), ("sleep", "no"), ("slepe", "")] {
+        let mut t = Typist::new();
+        t.text("yo ucan");
+        t.word(word);
+        t.keys(open);
+        if word == "slepe" {
+            assert_eq!(t.e.take_back_previous(), pair("sleep", "slepe"));
+        }
+        assert_eq!(t.e.take_back_previous(), pair(&format!("you can {word}"), &format!("yo ucan {word}")));
+        assert_eq!(t.finished(), ["yo", "ucan", word]);
+        assert_eq!(t.e.decoder.sentence_words, ["yo", "ucan", word]);
+        assert_eq!(t.e.take_back_previous(), None);
+        assert_eq!(t.keys("w").0, format!("{open}w"));
+        t.space();
+        t.e.flush_pending_observation();
+        assert!(!is_fragment(&t));
+        t.fresh().text("yo");
+        assert!(!t.word("ucan").moved_space, "it was turned down");
+    }
+    // At once.
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.keys("sle");
+    assert_eq!(t.e.take_back_previous(), pair("you can", "yo ucan"));
+    t.word("ep");
+    t.e.flush_pending_observation();
+    assert!(!is_fragment(&t));
+    assert_eq!(t.e.brain.session_cache.keys().collect::<Vec<_>>(), ["sleep"]);
+
+    let mut t = Typist::new();
+    t.text("yo ucan sleep now");
+    assert_eq!(t.e.take_back_previous(), None, "too long ago");
+
+    // One of the two words is gone, or is another one now.
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.e.on_word_deleted_matching("can");
+    assert_eq!(t.e.take_back_previous(), None);
+    t.e.revert_and_learn_last();
+    assert_eq!(t.finished(), ["you"]);
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.e.set_context_text("we can ");
+    assert_eq!(t.e.take_back_previous(), None);
+    let mut t = Typist::new();
+    t.text("th eback");
+    assert_eq!(t.finished(), ["the", "back"]);
+    assert!(t.word("space").merged_prev_word);
+    assert_eq!(t.e.take_back_previous(), pair("backspace", "back space"));
+    assert_eq!(t.e.take_back_previous(), None);
+}
+
+#[test]
 fn the_newest_change_is_taken_back_while_the_next_word_is_open() {
     let mut t = Typist::new();
     t.text("a quikc");
@@ -454,4 +563,161 @@ fn a_private_field_forgets_what_was_taken_back() {
     t.e.reset_sentence();
     t.e.set_incognito(false);
     assert_eq!(t.fresh().word("quikc").committed, "quick");
+}
+
+/// The user's words and rejected corrections, all of them.
+fn taught(t: &Typist) -> (Vec<String>, Vec<String>) {
+    let sorted = |mut all: Vec<String>| {
+        all.sort();
+        all
+    };
+    let brain = &t.e.brain;
+    (
+        sorted(brain.learned_words.iter().map(|w| format!("{w:?}")).collect()),
+        sorted(brain.anti_corrections.iter().map(|a| format!("{a:?}")).collect()),
+    )
+}
+
+#[test]
+fn what_the_user_taught_last_can_be_taken_back() {
+    fn up(t: &mut Typist) {
+        t.e.revert_and_learn_last().unwrap();
+    }
+    fn up_later(t: &mut Typist) {
+        t.e.take_back_previous().unwrap();
+    }
+    let nothing = |_: &mut Typist| {};
+    // What is typed, what the user does then, and the word that this is about.
+    type Do = fn(&mut Typist);
+    let ways: [(Do, Do, &str); 10] = [
+        (|t| drop(t.word("quikc")), up, "quikc"),
+        (|t| drop(t.word("mczorb")), up, "mczorb"),
+        (|t| drop(t.word("THe")), up, "THe"),
+        (|t| drop((t.text("a quikc brown"), t.keys("fo"))), up_later, "quikc"),
+        (|t| drop((t.text("yo ucan"), t.keys("fo"))), up_later, "yo ucan"),
+        (|t| drop(t.text("yo ucan sleep")), up_later, "yo ucan"),
+        (|t| drop(with_second_look(t)), up_later, ""),
+        (nothing, |t| t.e.learn_word_explicit("McZorb"), "mczorb"),
+        (nothing, |t| t.e.learn_late("Quikc", false), "quikc"),
+        (nothing, |t| t.e.learn_late("THe", true), "THe"),
+    ];
+    for (i, (typed, teach, word)) in ways.into_iter().enumerate() {
+        for taught_before in [false, true] {
+            let mut t = Typist::new();
+            t.e.learn_word_explicit("McZorb");
+            typed(&mut t);
+            if taught_before && !word.is_empty() {
+                t.e.brain.learn_word(word, Some("quack"), Some("a"));
+                t.e.brain.learned_words.values_mut().for_each(|w| w.pinned = false);
+                t.e.brain.keep_capitals(&word.to_uppercase());
+            }
+            let before = taught(&t);
+            teach(&mut t);
+            assert_ne!(taught(&t), before, "{i}");
+            t.e.take_back_learning();
+            assert_eq!(taught(&t), before, "{i}");
+            // The way it was typed is not in the text any more, so nothing of it is learned later.
+            t.e.flush_pending_observation();
+            assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "{i}");
+            assert!(t.e.brain.unknown_words.get(word).is_none_or(|u| u.kept == 0), "{i}");
+            t.e.take_back_learning();
+            assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "only once: {i}");
+        }
+    }
+}
+
+#[test]
+fn a_second_look_that_stands_again_does_not_count_for_the_word_before_it() {
+    let mut t = Typist::new();
+    let (old, _, _) = with_second_look(&mut t);
+    let uses = |t: &Typist| t.e.brain.session_cache.get(&old).map(|c| format!("{c:?}"));
+    let before = uses(&t);
+    t.e.take_back_previous().unwrap();
+    t.e.take_back_learning();
+    t.e.flush_pending_observation();
+    assert_eq!(uses(&t), before);
+}
+
+#[test]
+fn only_the_newest_learning_is_taken_back() {
+    let mut t = Typist::new();
+    t.e.learn_word_explicit("zorbix");
+    t.e.learn_word_explicit("mczorb");
+    t.e.take_back_learning();
+    t.e.take_back_learning();
+    assert_eq!(taught(&t).0.len(), 1);
+    t.e.take_back_learning();
+    assert!(t.e.brain.learned_words.contains_key("zorbix"));
+
+    // Something else was learned since: a word that stayed, one that was forgotten, one in a file.
+    type Do = fn(&mut Typist);
+    t.word("quikc");
+    t.e.revert_and_learn_last();
+    let others: [Do; 4] = [
+        |t| drop((t.word("hello"), t.word("there"))),
+        |t| assert!(t.e.forget_word_explicit("zorbix")),
+        |t| assert!(t.e.remove_anti_correction("quikc", "quick")),
+        |t| {
+            let saved = t.e.save_brain_bytes();
+            t.e.load_brain_bytes(&saved).unwrap();
+        },
+    ];
+    for other in others {
+        t.e.learn_word_explicit("mczorb");
+        let count = t.e.brain.learned_words["mczorb"].count;
+        other(&mut t);
+        t.e.take_back_learning();
+        assert_eq!(t.e.brain.learned_words["mczorb"].count, count);
+    }
+
+    let mut t = Typist::new();
+    t.e.learn_word_explicit("quikc");
+    t.e.set_incognito(true);
+    t.e.learn_late("zylka", true);
+    t.e.take_back_learning();
+    t.e.set_incognito(false);
+    t.e.take_back_learning();
+    assert!(t.e.brain.learned_words.contains_key("quikc"));
+    assert!(!t.e.brain.learned_words.contains_key("zylka"));
+}
+
+#[test]
+fn a_word_that_is_gone_is_learned_like_one_that_is_there() {
+    // How it stands in the text, whether the user made the capitals, and how it is learned.
+    for (word, is_by_hand, want) in [
+        ("London", false, "London"),
+        ("London", true, "London"),
+        ("Zylka", false, "zylka"),
+        ("Zylka", true, "Zylka"),
+        ("zylka", true, "zylka"),
+        ("McZorb", true, "McZorb"),
+        ("NASA", false, "NASA"),
+        ("ZYLKA", false, "zylka"),
+        ("Hello", false, "hello"),
+        ("", false, ""),
+        ("\u{c9}t\u{e9}", false, "\u{c9}t\u{e9}"),
+    ] {
+        let mut t = Typist::new();
+        t.e.learn_late(word, is_by_hand);
+        let learned: Vec<&str> = t.e.brain.learned_words.values().map(|w| w.canonical.as_str()).collect();
+        assert_eq!(learned.join(" "), want, "{word}");
+        assert!(t.e.brain.learned_words.values().all(|w| w.pinned));
+    }
+    // As the engine does it while it still has the word.
+    for word in ["London", "Zylka"] {
+        let mut t = Typist::new();
+        for (i, c) in word.chars().enumerate() {
+            let case = if i == 0 { LetterCase::Auto } else { LetterCase::Lower };
+            t.now += GAP;
+            t.e.push_press(c, t.now, case, false);
+        }
+        t.e.learn_word_explicit(word);
+        let mut late = Typist::new();
+        late.e.learn_late(word, false);
+        assert_eq!(taught(&t), taught(&late));
+    }
+    let mut t = Typist::new();
+    t.e.learn_late("THe", true);
+    assert_eq!(t.word("THe").committed, "THe");
+    assert_eq!(t.word("the").committed, "the");
 }

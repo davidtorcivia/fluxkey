@@ -1,7 +1,9 @@
 package dev.fluxkey.ime
 
 import android.content.Context
+import dev.fluxkey.ime.keys.FindLine
 import dev.fluxkey.ime.keys.HoldLetter
+import dev.fluxkey.ime.keys.LineEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -65,6 +67,11 @@ class BackupTest {
         prefs.setSymKey(403, 251)
         prefs.keySwipePercent = 70
         prefs.recordRecentEmoji("\uD83E\uDD80")
+        prefs.putSnippet("adr", "Private Lane")
+        val line = FindLine(app, prefs)
+        repeat(2) { line.on(LineEvent.Type("arrow")); line.on(LineEvent.Next); line.on(LineEvent.Take) }
+        line.on(LineEvent.Type("adr")); line.on(LineEvent.Take)
+        prefs.putSnippet("adr", "")
         prefs.ggufModelPath = "/data/model"
         prefs.rememberField("com.example.app #1 1", true)
         putVoice(app)
@@ -73,6 +80,8 @@ class BackupTest {
         val saved = Backup.build(app)!!
         assertEquals("the fields the user typed in and the model stay here", emptyList<String>(),
             entries(saved).values.map { String(it, Charsets.ISO_8859_1) }.filter { "example" in it || "model" in it })
+        val settings = String(entries(saved).getValue("settings.json"))
+        assertTrue(settings, "arrow" in settings && "adr" in settings && "Private" !in settings)
 
         assertEquals(listOf("settings.json", "words.flb"), entries(saved).keys.sorted())
 
@@ -82,6 +91,7 @@ class BackupTest {
         assertEquals(BrainImport.IMPORTED, restore(saved))
         assertEquals(setOf("zorbl"), wordsHere())
         assertEquals(before, stored.all - "model_call_ms")
+        assertEquals("what the line was taught", "←", line.on(LineEvent.Type("arrow")).let { line.state!!.results.first().insert })
         assertEquals("a setting that was never changed is at its default again", 30, prefs.swipeThresholdDp)
         assertEquals(6f, prefs.modelCallMs)
     }

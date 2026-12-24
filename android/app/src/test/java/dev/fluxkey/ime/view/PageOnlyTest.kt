@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Insets
+import android.view.View
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import dev.fluxkey.ime.FieldKind
@@ -68,6 +69,15 @@ class PageOnlyTest {
         // It leaves more than half of a low screen to the app.
         rig = rig("w891dp-h360dp-land-notnight-420dpi")
         assertTrue(rig.view.height < 180 * rig.dp)
+    }
+
+    @Test
+    fun whatIsAroundItCanSayHowHighItIs() {
+        fun exactly(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)
+        rig.view.measure(exactly(1080), exactly(300))
+        assertEquals(300, rig.view.measuredHeight)
+        rig.view.measure(exactly(1080), View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.AT_MOST))
+        assertEquals(430, rig.view.measuredHeight)
     }
 
     @Test

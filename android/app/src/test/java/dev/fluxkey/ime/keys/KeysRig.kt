@@ -150,12 +150,19 @@ internal object Keys {
         "fn" to (403 to 251), "fn as ctrl" to (KeyEvent.KEYCODE_CTRL_LEFT to 251),
         "left" to (KeyEvent.KEYCODE_DPAD_LEFT to 105), "esc" to (KeyEvent.KEYCODE_ESCAPE to 1),
         "volume" to (KeyEvent.KEYCODE_VOLUME_UP to 115), "red" to (KeyEvent.KEYCODE_UNKNOWN to 249),
+        "speech" to (KeyEvent.KEYCODE_DICTATE to 319),
         "home" to (KeyEvent.KEYCODE_HOME to 102),
     )
 
+    /** `KEYCODE_*` and scan code. */
+    fun codeOf(name: String): Pair<Int, Int> {
+        val letter = name.singleOrNull()?.takeIf { it in signs } ?: return special.getValue(name)
+        return KeyEvent.KEYCODE_A + (letter - 'a') to scanOf(letter)
+    }
+
     fun event(name: String, isDown: Boolean, timeMs: Long, repeat: Int = 0, meta: Int = 0, isCancelled: Boolean = false): KeyIn {
         val letter = name.singleOrNull()?.takeIf { it in signs }
-        val (code, scan) = if (letter != null) KeyEvent.KEYCODE_A + (letter - 'a') to scanOf(letter) else special.getValue(name)
+        val (code, scan) = codeOf(name)
         val plain = if (letter != null) letter.code else mapOf(SPACE to 32, ENTER to 10, "tab" to 9, "recent" to 9)[name] ?: 0
         return KeyIn(code, scan, isDown, repeat, timeMs, plain, if (letter != null) signOf(letter).code else plain, meta, isCancelled)
     }

@@ -13,7 +13,7 @@ internal data class KeyIn(
     val timeMs: Long,
     /** The character without Alt, 0 if there is none. Letters are never capitals here, but other keys give their sign for Shift. */
     val plain: Int,
-    /** The character printed for Alt, 0 if there is none. */
+    /** The character printed for Alt, 0 if there is none. With the right Alt of another keyboard: what only that one writes. */
     val alt: Int,
     /** `KeyEvent.META_*`. */
     val meta: Int,

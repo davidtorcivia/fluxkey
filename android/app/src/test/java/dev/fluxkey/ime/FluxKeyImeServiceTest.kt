@@ -1,6 +1,5 @@
 package dev.fluxkey.ime
 
-import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
@@ -8,11 +7,16 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.graphics.Typeface
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
+import android.text.Selection
+import android.text.Spanned
+import android.text.style.StyleSpan
 import android.view.KeyEvent
 import android.view.View
 import android.view.accessibility.AccessibilityEvent
@@ -23,7 +27,6 @@ import androidx.autofill.inline.Renderer
 import dev.fluxkey.ime.autofill.RemoteChip
 import dev.fluxkey.ime.autofill.chipViews
 import dev.fluxkey.ime.autofill.response
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -34,16 +37,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
-import org.robolectric.android.controller.ServiceController
-import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import org.w3c.dom.Element
 import java.io.File
 import java.lang.reflect.Proxy
-import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilderFactory
@@ -55,156 +55,9 @@ import kotlin.random.Random
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(qualifiers = "w411dp-h891dp-xxhdpi")
-open class FluxKeyImeServiceTest {
-    /** The kind of [FakeEditor] to type into. */
-    protected open val queued get() = false
-    protected val app: Application = RuntimeEnvironment.getApplication()
-    private lateinit var controller: ServiceController<FluxKeyImeService>
-    protected lateinit var ime: FluxKeyImeService
-    protected lateinit var kv: KeyboardCanvasView
-    protected lateinit var ed: FakeEditor
-    private var destroyed = false
-    protected val keyCenters = HashMap<Char, Pair<Float, Float>>()
-    private val brainFile get() = File(app.filesDir, "brain.flb")
-
-    @Before fun setUp() {
-        needEngine()
-        // The process-wide store outlives a test, its directory does not.
-        BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
-        startService()
-    }
-
-    @After fun tearDown() {
-        if (::controller.isInitialized && !destroyed) stopService()
-    }
-
-    private fun stopService() {
-        controller.destroy()
-        destroyed = true
-    }
-
-    protected fun startClean() {
-        stopService()
-        app.filesDir.listFiles()!!.forEach { it.deleteRecursively() }
-        setUp()
-    }
-
-    protected open fun startService(hasView: Boolean = true) {
-        destroyed = false
-        controller = Robolectric.buildService(FluxKeyImeService::class.java).create()
-        ime = controller.get()
-        if (hasView) {
-            kv = ime.onCreateInputView() as KeyboardCanvasView
-            layOut(kv)
-        }
-        // The same view again, to learn where its keys are.
-        val recorder = Proxy.newProxyInstance(
-            KeyboardListener::class.java.classLoader, arrayOf(KeyboardListener::class.java),
-        ) { _, method, args ->
-            if (method.name == "onLetterLayoutChanged") {
-                val rects = args[1] as FloatArray
-                (args[0] as String).forEachIndexed { i, c -> keyCenters[c.lowercaseChar()] = rects[i * 4] to rects[i * 4 + 1] }
-            }
-            null
-        } as KeyboardListener
-        layOut(KeyboardCanvasView(app, FluxPrefs(app), recorder))
-        settle()
-        if (engine.stats().lexiconWords < 1000) {
-            // Not every way of running unit tests packages the app's assets.
-            val assets = File(System.getProperty("fluxkey.assets") ?: "src/main/assets")
-            assertTrue(engine.loadLexicon(File(assets, "lexicon.flx").readBytes()) > 0)
-            assertTrue(engine.loadNgram(File(assets, "ngram.fln").readBytes()))
-        }
-    }
-
-    protected val engine: NativeEngine
-        get() = FluxKeyImeService::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(ime) as NativeEngine
-
-    private val model: LanguageModel
-        get() = FluxKeyImeService::class.java.getDeclaredField("model").apply { isAccessible = true }.get(ime) as LanguageModel
-
-    protected fun layOut(view: View) {
-        view.measure(
-            View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.AT_MOST),
-        )
-        view.layout(0, 0, view.measuredWidth, view.measuredHeight)
-    }
-
-    /** Waits for the service's background thread. */
-    protected fun settle() {
-        val f = FluxKeyImeService::class.java.getDeclaredField("ioExecutor").apply { isAccessible = true }
-        runCatching { (f.get(ime) as java.util.concurrent.ExecutorService).submit {}.get() }
-        runCatching { modelThread(model).submit {}.get() }
-        shadowOf(Looper.getMainLooper()).idle()
-    }
-
-    protected fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") =
-        open(field(type, pkg).apply { fieldId = id }, text)
-
-    protected fun open(info: EditorInfo, text: String = "") {
-        ed = FakeEditor(app, text, queued)
-        info.initialSelStart = ed.selStart
-        info.initialSelEnd = ed.selEnd
-        ime.onCreateInputMethodInterface().startInput(ed.ic, info)
-        ime.onStartInputView(info, false)
-        settle()
-        later(1000)
-    }
-
-    protected fun later(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
-
-    // What the user does. A subclass can do the same in another way.
-
-    protected open fun letter(c: Char) {
-        val (x, y) = keyCenters.getValue(c)
-        later(120)
-        ime.onLetterTap(x, y, SystemClock.uptimeMillis(), 60f, 50f, 0f, c)
-        later(5)
-    }
-
-    protected open fun capital(c: Char) {
-        if (kv.shiftMode == ShiftMode.LOWER) shift()
-        letter(c)
-    }
-
-    protected open fun symbol(text: String) = ime.onSymbolTap(text)
-
-    protected open fun space() {
-        later(120)
-        ime.onSpaceTap(SystemClock.uptimeMillis())
-    }
-
-    protected open fun enter() = ime.onEnterTap()
-    protected open fun backspace() = ime.onBackspaceTap()
-    protected open fun shift() = ime.onShiftTap()
-    protected open fun capsLock() = ime.onShiftDoubleTap()
-    protected open fun deleteWord() = ime.onSwipeLeftDeleteWord()
-    protected open fun cycle() = ime.onSwipeDownCycle()
-    protected open fun undo() = ime.onSwipeUpUndoOrLearn(null)
-
-    protected open fun type(s: String) {
-        for (c in s) when (c) {
-            ' ' -> space()
-            '\n' -> enter()
-            in 'a'..'z' -> letter(c)
-            in 'A'..'Z' -> capital(c.lowercaseChar())
-            else -> symbol(c.toString())
-        }
-    }
-
-    /** Runs [edit] and reports the resulting selection to the keyboard [delay] ms later. */
-    protected fun report(delay: Long = 5, edit: () -> Unit) {
-        val (s, e) = ed.selStart to ed.selEnd
-        edit()
-        later(delay)
-        ime.onUpdateSelection(s, e, ed.selStart, ed.selEnd, ed.composingStart, ed.composingEnd)
-    }
-
-    /** Everything the HUD pill shows right now. */
-    protected fun hud(): String = listOf("primary", "alt").joinToString(" | ") { name ->
-        GhostHud::class.java.getDeclaredField(name).apply { isAccessible = true }.get(kv.hud) as String
-    }
+open class FluxKeyImeServiceTest : ServiceRig() {
+    /** Shift takes back the capitals that the field wants. */
+    protected open val shiftMakesSmall get() = true
 
     // --- Normal typing
 
@@ -216,13 +69,13 @@ open class FluxKeyImeServiceTest {
 
     @Test fun `sentence caps after punctuation, numbers and enter`() {
         open()
-        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
         type("hello. ")
-        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
         open(text = "at 10")
         type(". ")
         assertEquals("at 10. |", ed.toString())
-        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
     }
 
     // --- Capitals inside words
@@ -232,26 +85,26 @@ open class FluxKeyImeServiceTest {
         return engine.brainInspector().learned.map { it.word }
     }
 
-    @Test fun `shift inside a word capitalizes one letter and turns off`() {
+    @Test open fun `shift inside a word capitalizes one letter and turns off`() {
         open(text = "my ")
         type("i")
         shift()
-        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
         type("p")
         assertEquals("my iP|", ed.toString())
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
         type("hone ")
         assertEquals("my iPhone |", ed.toString())
         type("and McDonald sent two PDFs from eBay on macOS,thanks O'Brien ")
         assertEquals("my iPhone and McDonald sent two PDFs from eBay on macOS, thanks O'Brien |", ed.toString())
     }
 
-    @Test fun `caps lock inside a word lasts until it is turned off`() {
+    @Test open fun `caps lock inside a word lasts until it is turned off`() {
         open(text = "a ")
         type("ab")
         shift(); capsLock()
         type("cd")
-        assertEquals(ShiftMode.CAPS_LOCK, kv.shiftMode)
+        assertEquals(ShiftMode.CAPS_LOCK, shiftMode)
         assertEquals("a abCD|", ed.toString())
         shift()
         type("ef ")
@@ -295,7 +148,7 @@ open class FluxKeyImeServiceTest {
         type("iP")
         backspace()
         assertEquals("my i|", ed.toString())
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
         type("p")
         assertEquals("my ip|", ed.toString())
         repeat(2) { backspace() }
@@ -331,7 +184,7 @@ open class FluxKeyImeServiceTest {
         later(1000)
         type("P")
         assertEquals("my iP|hone", ed.toString())
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
 
         open()
         report { type("mcd") }
@@ -379,7 +232,7 @@ open class FluxKeyImeServiceTest {
         assertTrue("gRu" in learnedWords())
     }
 
-    @Test fun `undoing a correction restores the typed case`() {
+    @Test open fun `undoing a correction restores the typed case`() {
         for ((typed, corrected) in listOf("Qork" to "Work", "QORK" to "WORK", "qork" to "work")) {
             open(text = "my ")
             type("$typed ")
@@ -456,7 +309,7 @@ open class FluxKeyImeServiceTest {
         return ed.toString()
     }
 
-    @Test fun `capitals from the field or a sentence start are not learned`() {
+    @Test open fun `capitals from the field or a sentence start are not learned`() {
         repeat(2) { assertEquals("MEET TADHG NOW |", typeIn("", "meet tadhg now ", TEXT or CAP_CHARACTERS)) }
         repeat(2) { assertEquals("The Kubectl Output |", typeIn("", "the kubectl output ", TEXT or CAP_WORDS)) }
         repeat(2) { assertEquals("Ok. Grafana is down |", typeIn("Ok. ", "grafana is down ", TEXT or CAP_SENTENCES)) }
@@ -569,7 +422,7 @@ open class FluxKeyImeServiceTest {
 
     @Test fun `literal field gets exactly the typed letters`() {
         open(username())
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
         type("teh wolrd.foo  x")
         assertEquals("teh wolrd.foo  x|", ed.toString())
         assertEquals(-1, ed.composingStart)
@@ -603,7 +456,7 @@ open class FluxKeyImeServiceTest {
         assertEquals("The |", ed.toString())
     }
 
-    @Test fun `caps flags in literal fields`() {
+    @Test open fun `caps flags in literal fields`() {
         open(TEXT or NO_SUGGESTIONS or CAP_WORDS)
         type("ab. cd")
         assertEquals("Ab. Cd|", ed.toString())
@@ -649,7 +502,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `Instagram messages are corrected from the first word`() {
         for (pkg in listOf("com.instagram.android", "com.whatsapp", "com.Slack")) {
             open(field(noSuggestions, pkg))
-            assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+            assertEquals(ShiftMode.ONE_SHOT, shiftMode)
             type("teh wolrd dont work  see you tomorow ")
             assertEquals("The world don't work. See you tomorrow |", ed.toString())
             assertTrue(FluxPrefs(app).proseFields.isEmpty())
@@ -662,7 +515,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `an unknown app is learned from the second word on`() {
         val box = { field(noSuggestions, id = messageBox) }
         open(box())
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
         type("teh")
         assertEquals(-1, ed.composingStart)
         type(" w")
@@ -676,7 +529,7 @@ open class FluxKeyImeServiceTest {
         // From the first word next time, also after the keyboard was restarted.
         stopService(); startService()
         open(box())
-        assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
+        assertEquals(ShiftMode.ONE_SHOT, shiftMode)
         type("teh wolrd ")
         assertEquals("The world |", ed.toString())
         // Other fields of that app are not affected.
@@ -797,11 +650,13 @@ open class FluxKeyImeServiceTest {
             { field(noSuggestions or CAP_CHARACTERS, "ch.threema.app", hint = "Enter Threema ID") },
         )
         for (f in fields) repeat(3) {
-            open(f())
+            val info = f()
+            open(info)
             capsLock(); shift()
             type("jonh")
             type("\n")
-            assertEquals("jonh|", ed.toString().trim())
+            val isLower = shiftMakesSmall || info.inputType and CAP_CHARACTERS == 0
+            assertEquals(if (isLower) "jonh|" else "JONH|", ed.toString().trim())
             open(f())
             capsLock(); shift()
             type("zorblfrq\n")
@@ -1195,10 +1050,10 @@ open class FluxKeyImeServiceTest {
             open(text = "so ")
             type("hello$mark")
             assertEquals("so hello$mark |", ed.toString())
-            val shift = kv.shiftMode
+            val shift = shiftMode
             space()
             assertEquals("so hello$mark |", ed.toString())
-            assertEquals(shift, kv.shiftMode)
+            assertEquals(shift, shiftMode)
             // The next one is meant.
             space()
             assertEquals("so hello$mark  |", ed.toString())
@@ -1424,7 +1279,7 @@ open class FluxKeyImeServiceTest {
         assertEquals("…", "\n".repeat(3000).plus("x").quotedShort())
     }
 
-    @Test fun `only masked fields hide the key names`() {
+    @Test open fun `only masked fields hide the key names`() {
         open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         assertTrue(kv.isPasswordField)
         open(TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
@@ -1835,6 +1690,265 @@ open class FluxKeyImeServiceTest {
         assertEquals("one two |", ed.toString())
     }
 
+    @Test fun `a digit is typed behind anything that did not come with the change`() {
+        fun digit() = ime.onSwipeUpUndoOrLearn("5")
+        for ((typed, want) in listOf(
+            "hello teh (" to "Hello the (5|",
+            "hello teh -" to "Hello the -5|",
+            "hello teh - " to "Hello the - 5|",
+            "hello teh \"" to "Hello the \"5|",
+            // The mark ended the word, so it came with the change, also if it is another one by now.
+            "hello teh," to "Hello teh, |",
+        )) {
+            startClean()
+            open()
+            type(typed)
+            digit()
+            assertEquals(want, ed.toString())
+            assertEquals(!want.contains('5'), "teh" in learned())
+        }
+        startClean()
+        open()
+        type("i needthe,")
+        cycle()
+        digit()
+        assertEquals("I needthe? |", ed.toString())
+        open(field(TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE, options = EditorInfo.IME_FLAG_NO_ENTER_ACTION))
+        type("hello wrold\n")
+        ed.set("Hello world\n|")
+        digit()
+        assertEquals("Hello world\n5|", ed.toString())
+        open(text = "costs about ")
+        deleteWord()
+        type("$")
+        digit()
+        assertEquals("costs $5|", ed.toString())
+        // Nor does it undo anything while a word is typed.
+        open()
+        type("hello wrold wo")
+        digit()
+        assertEquals("Hello world wo |", ed.toString())
+    }
+
+    private fun learned() = engine.brainInspector().learned.map { it.word }
+
+    @Test fun `a word typed in place of a cleared one is not glued to it`() {
+        for ((typed, pause) in listOf("zylka " to 3000L, "zylka " to 0L, "zylka" to 0L)) {
+            startClean()
+            open(text = "dear ")
+            type("zylla")
+            deleteWord()
+            type(typed)
+            later(pause)
+            undo()
+            assertEquals("dear zylka |", ed.toString())
+            cycle()
+            undo()
+            undo()
+            assertEquals("dear zylla zylka |", ed.toString())
+            cycle()
+            assertEquals("dear zylka |", ed.toString())
+        }
+        open(text = "one two")
+        deleteWord()
+        type("or ")
+        undo()
+        assertEquals("one two or |", ed.toString())
+        open(text = "two ")
+        deleteWord()
+        ed.set(" x|")
+        undo()
+        assertEquals("two x|", ed.toString())
+    }
+
+    @Test fun `swipe up does what the hint says before older changes`() {
+        fun swipeTo(word: String) = repeat(6) { if (" $word " !in ed.toString()) cycle() }
+        startClean()
+        open()
+        type("hello teh wrold ")
+        swipeTo("wrold")
+        assertEquals("Hello the wrold |", ed.toString())
+        assertTrue(hud(), hud().endsWith("Up learn"))
+        undo()
+        assertEquals("Hello the wrold |", ed.toString())
+        assertEquals(listOf("wrold"), learned())
+        undo()
+        assertEquals("Hello teh wrold |", ed.toString())
+        assertEquals(setOf("wrold", "teh"), learned().toSet())
+        repeat(2) { cycle() }
+        assertEquals("Hello the wrold |", ed.toString())
+        assertEquals("forgets both", emptyList<String>(), learned())
+
+        for (end in listOf(" ", ", ")) {
+            startClean()
+            open()
+            type("hello teh zylka$end".trimEnd() + if (end == " ") " " else "")
+            undo()
+            assertEquals("Hello the zylka$end|", ed.toString())
+            assertEquals(listOf("zylka"), learned())
+            undo()
+            assertEquals("Hello teh zylka$end|", ed.toString())
+        }
+        // Where nothing is learned, there is only the change.
+        startClean()
+        open(field(TEXT, options = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
+        type("hello teh zylka ")
+        undo()
+        assertEquals("Hello teh zylka |", ed.toString())
+    }
+
+    @Test fun `a kept word can be typed on`() {
+        startClean()
+        open(text = "so ")
+        type("zorb")
+        undo()
+        assertEquals("so zorb |", ed.toString())
+        cycle()
+        assertEquals("so zorb|", ed.toString())
+        assertEquals(3 to 7, ed.composingStart to ed.composingEnd)
+        type("el")
+        assertEquals("so zorbel|", ed.toString())
+        undo()
+        type("is ")
+        assertEquals(listOf("zorbel"), learned())
+    }
+
+    @Test fun `down restores what was learned before`() {
+        for ((word, typed) in listOf("McZorb" to "mczorb", "eBay" to "ebay")) {
+            for (rest in listOf("", "no", "no ")) {
+                startClean()
+                open(text = "my ")
+                type("$word is so ")
+                assertEquals(listOf(word), learnedWords().filter { it.equals(word, ignoreCase = true) })
+                open(text = "my ")
+                type("$typed $rest")
+                val before = engine.brainInspector()
+                assertEquals("my $word $rest|", ed.toString())
+                undo()
+                // In the middle of a word this was about that word.
+                if (rest != "no") {
+                    assertEquals("my $typed $rest|", ed.toString())
+                    assertTrue(typed in learned())
+                }
+                cycle()
+                assertEquals("my $word $rest|", ed.toString())
+                assertEquals(before.learned.toSet(), engine.brainInspector().learned.toSet())
+                assertEquals(before.anti.toSet(), engine.brainInspector().anti.toSet())
+            }
+        }
+        // A change of the word before teaches no word.
+        whenU("love ")
+        engine.learnWord("u")
+        val before = engine.brainInspector()
+        undo()
+        cycle()
+        assertEquals("When I love |", ed.toString())
+        assertEquals(before.learned, engine.brainInspector().learned)
+        assertEquals(before.anti, engine.brainInspector().anti)
+    }
+
+    @Test fun `a name kept at the start of a sentence keeps its capital`() {
+        startClean()
+        open()
+        type("london")
+        undo()
+        type("is nice ")
+        assertEquals(listOf("London"), learned())
+        open(text = "in ")
+        type("london ")
+        assertEquals("in London |", ed.toString())
+    }
+
+    @Test fun `an I that got its capital is not in the way`() {
+        startClean()
+        open(text = "so ")
+        type("i zyl")
+        undo()
+        assertEquals("so I zyl |", ed.toString())
+        type("and ")
+        assertEquals(listOf("zyl"), learned())
+        // One word later it goes, but only there.
+        open(text = "so ")
+        type("i like ")
+        undo()
+        assertEquals("so i like |", ed.toString())
+        assertFalse("i" in learned())
+        open(text = "so ")
+        type("i am ")
+        assertEquals("so I am |", ed.toString())
+    }
+
+    @Test fun `swipe down works in an app that starts the input anew each time`() {
+        startClean()
+        open()
+        for (word in listOf("hello ", "that ", "teh ")) {
+            type(word)
+            restart()
+        }
+        assertEquals("Hello that the |", ed.toString())
+        undo()
+        restart()
+        assertEquals("Hello that teh |", ed.toString())
+        cycle()
+        restart()
+        assertEquals("Hello that the |", ed.toString())
+        assertEquals(emptyList<String>(), learned())
+        deleteWord()
+        restart()
+        undo()
+        restart()
+        cycle()
+        restart()
+        assertEquals("Hello that |", ed.toString())
+        // Not where the text is another by now.
+        undo()
+        restart()
+        ed.set("Hello them |")
+        restart()
+        ed.set("Hello that the |")
+        cycle()
+        assertNotEquals("Hello that |", ed.toString())
+    }
+
+    @Test fun `a kept word is learned when the user goes elsewhere`() {
+        startClean()
+        open(text = "so ")
+        type("teh ")
+        pause()
+        type("zorbl")
+        // The report of that comes late.
+        report(500) { undo() }
+        assertEquals(emptyList<String>(), learned())
+        report(500) { ed.set("so the| zorbl ") }
+        assertEquals(listOf("zorbl"), learned())
+        backspace()
+        assertEquals(listOf("zorbl"), learnedWords())
+    }
+
+    @Test fun `text with marks of the app is not written again`() {
+        for (isBold in listOf(true, false)) {
+            startClean()
+            open()
+            type("hello teh ")
+            val at = ed.selStart
+            val name = if (isBold) "Anna" else "@Anna"
+            report(500) {
+                ed.buffer.insert(at, "$name ")
+                if (isBold) ed.buffer.setSpan(StyleSpan(Typeface.BOLD), at, at + 4, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                Selection.setSelection(ed.buffer, at + name.length + 1)
+            }
+            undo()
+            assertEquals("Hello the $name |", ed.toString())
+            assertEquals(if (isBold) 1 else 0, ed.buffer.getSpans(0, ed.buffer.length, StyleSpan::class.java).size)
+        }
+        // What the user types in bold is their own.
+        open()
+        ed.buffer.setSpan(StyleSpan(Typeface.BOLD), 0, 0, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        type("hello wrold and ")
+        undo()
+        assertEquals("Hello wrold and |", ed.toString())
+    }
+
     @Test fun `a kept word is learned with the next one`() {
         fun learned() = engine.brainInspector().learned.map { it.word }
         startClean()
@@ -1969,7 +2083,10 @@ open class FluxKeyImeServiceTest {
                 }
                 val change = changes.removeLastOrNull() ?: throw AssertionError("$log // $now // $after")
                 assertTrue("$log $now", now.startsWith(change.with))
-                val expected = change.without + now.removePrefix(change.with)
+                val rest = now.removePrefix(change.with)
+                // Two words stay two, unless the one being typed goes on with what was cleared.
+                val areTwo = change.without.lastOrNull()?.isLetter() == true && rest.firstOrNull()?.isLetter() == true
+                val expected = change.without + (if (areTwo && !(wasOpen && ' ' !in rest)) " " else "") + rest
                 if (after != expected) {
                     // Two words were changed at once: the one before comes first.
                     step("UP") { undo() }
@@ -2000,7 +2117,7 @@ open class FluxKeyImeServiceTest {
         startService(hasView = false)
     }
 
-    @Test fun `everything works without a view`() {
+    @Test open fun `everything works without a view`() {
         startWithoutView()
         open()
         ime.typeAll("hello teh ")
@@ -2043,7 +2160,7 @@ open class FluxKeyImeServiceTest {
         }
     }
 
-    @Test fun `a view that never was on the screen shows the shift state`() {
+    @Test open fun `a view that never was on the screen shows the shift state`() {
         startWithoutView()
         open(text = "so ")
         shift(); capsLock()
@@ -2055,7 +2172,7 @@ open class FluxKeyImeServiceTest {
         assertEquals(ShiftMode.LOWER, view.shiftMode)
     }
 
-    @Test fun `the source of a letter can know its case`() {
+    @Test open fun `the source of a letter can know its case`() {
         open(text = "so ")
         val case = ArrayList<LetterCase>()
         for ((c, own) in listOf('a' to LetterCase.SHIFT, 'b' to LetterCase.LOWER, 'c' to null)) {
@@ -2066,7 +2183,7 @@ open class FluxKeyImeServiceTest {
                 case += it
                 engine.pushTap(x, y, SystemClock.uptimeMillis(), 0f, 0f, 0f, it).first
             }
-            assertEquals(ShiftMode.LOWER, kv.shiftMode)
+            assertEquals(ShiftMode.LOWER, shiftMode)
         }
         assertEquals("so AbC|", ed.toString())
         assertEquals(listOf(LetterCase.SHIFT, LetterCase.LOWER, LetterCase.SHIFT), case)
@@ -2083,13 +2200,273 @@ open class FluxKeyImeServiceTest {
         ime.onStartInputView(info, false)
         settle()
         assertEquals(0 to 1, ed.composingStart to ed.composingEnd)
-        assertEquals(ShiftMode.LOWER, kv.shiftMode)
+        assertEquals(ShiftMode.LOWER, shiftMode)
         type("eh ")
         assertEquals("The |", ed.toString())
         undo()
         assertEquals("Teh |", ed.toString())
         // The engine still knew that the capital was not the user's.
         assertEquals(listOf("teh"), learnedWords())
+    }
+
+    @Test fun `what was typed before the keyboard is shown can still be undone`() {
+        for ((typed, want) in listOf("teh " to "Teh |", "hello teh, " to "Hello teh, |")) {
+            startClean()
+            val info = field(TEXT or CAP_SENTENCES).apply { fieldId = 7 }
+            ed = FakeEditor(app, "", queued)
+            info.initialSelStart = 0
+            info.initialSelEnd = 0
+            ime.onCreateInputMethodInterface().startInput(ed.ic, info)
+            type(typed)
+            val shown = ed.toString()
+            ime.onStartInputView(info, false)
+            settle()
+            undo()
+            assertEquals(want, ed.toString())
+            cycle()
+            assertEquals(shown, ed.toString())
+            // The same with the keyboard gone in between.
+            ime.onFinishInputView(false)
+            type("wrold ")
+            ime.onStartInputView(info, false)
+            undo()
+            assertTrue("$ed", ed.toString().endsWith("rold |"))
+        }
+    }
+
+    // --- Real keys
+
+    private fun press(text: String) {
+        for (c in text) {
+            later(130)
+            val now = SystemClock.uptimeMillis()
+            if (c == ' ') {
+                ime.onSpaceTap(now)
+            } else {
+                val case = if (c.isUpperCase()) LetterCase.SHIFT else null
+                ime.typeLetter(c.lowercaseChar(), now, case) { engine.pushPress(c.lowercaseChar(), now, it, shiftHeld = false).first }
+            }
+        }
+    }
+
+    @Test fun `a space off by one letter is one change of two words`() {
+        startClean()
+        open(text = "see ")
+        press("th ecat ")
+        assertEquals("see the cat |", ed.toString())
+        assertEquals("th ecat -> the cat | Up undo", hud())
+        undo()
+        assertEquals("see th ecat |", ed.toString())
+        assertEquals("nothing is learned of the pieces", emptyList<String>(), learned())
+        cycle()
+        assertEquals("see the cat |", ed.toString())
+        assertEquals(emptyList<AntiCorrectionEntry>(), engine.brainInspector().anti)
+        for ((rest, want) in listOf("sleep " to "see th ecat sleep |", "sl" to "see th ecat sl|", "" to "see th ecat |")) {
+            startClean()
+            open(text = "see ")
+            press("th ecat $rest")
+            undo()
+            assertEquals(want, ed.toString())
+            assertEquals(emptyList<String>(), learned())
+            // The user wants it so.
+            assertEquals(listOf("th ecat" to "the cat"), engine.brainInspector().anti.map { it.raw to it.rejected })
+        }
+        startClean()
+        open(text = "see ")
+        press("th ecat")
+        symbol(",")
+        assertEquals("see the cat, |", ed.toString())
+        ime.onSwipeUpUndoOrLearn("5")
+        assertEquals("see th ecat, |", ed.toString())
+        // A space deleted by hand changes nothing about it.
+        startClean()
+        open(text = "see ")
+        press("th ecat ")
+        backspace()
+        undo()
+        assertEquals("see th ecat|", ed.toString())
+    }
+
+    @Test fun `no letter is lost if the word before a moved space is gone`() {
+        for (now in listOf("see 5 |", "see TH |", "|")) {
+            startClean()
+            open(text = "see ")
+            press("th ")
+            ed.set(now)
+            press("ecat ")
+            assertEquals(now.replace("|", "ecat |"), ed.toString())
+            assertFalse(hud(), "undo" in hud())
+            undo()
+            assertEquals(now.replace("|", "ecat |"), ed.toString())
+        }
+        startClean()
+        open()
+        fill("maria th")
+        press(" ecat ")
+        assertEquals("maria th ecat |", ed.toString())
+    }
+
+    @Test fun `words with letters that the engine does not know stay as typed`() {
+        for ((typed, want) in listOf(
+            "schön " to "schön |", "élan " to "élan |", "naïve " to "naïve |", "Ärger " to "Ärger |", "ÉLAN " to "ÉLAN |",
+            "привет " to "привет |", "teh schön teh " to "the schön the |", "schönteh, wrold " to "schönteh, world |",
+            "l'été " to "l'été |",
+        )) {
+            open(text = "so ")
+            for (c in typed) if (c.isLetter() || c == ' ') press(c.toString()) else symbol(c.toString())
+            assertEquals("so $want", ed.toString())
+        }
+        startClean()
+        open()
+        press("élan ")
+        assertEquals("Élan |", ed.toString())
+        press("vital  ")
+        assertEquals("Élan vital. |", ed.toString())
+        assertEquals(emptyList<String>(), learnedWords())
+
+        // Backspace, and on from there.
+        open(text = "so ")
+        press("schönw")
+        backspace()
+        press("eteh ")
+        assertEquals("so schöneteh |", ed.toString())
+        repeat(7) { backspace() }
+        assertEquals("so sch|", ed.toString())
+        press("öntn ")
+        assertEquals("so schöntn |", ed.toString())
+        deleteWord()
+        assertEquals("so |", ed.toString())
+        undo()
+        assertEquals("so schöntn |", ed.toString())
+        open(text = "so schö")
+        press("teh wrold ")
+        assertEquals("so schöteh world |", ed.toString())
+        // Up to there the word is known.
+        open(text = "so ")
+        press("tehö")
+        repeat(2) { backspace() }
+        press("h ")
+        assertEquals("so the |", ed.toString())
+        // Behind it, an older change goes back as usual.
+        open(text = "so ")
+        press("wrold schön ")
+        undo()
+        assertEquals("so wrold schön |", ed.toString())
+        cycle()
+        assertEquals("so world schön |", ed.toString())
+        // Where words need no spaces, a new one begins.
+        open(text = "\u4F60\u597D")
+        press("teh ")
+        assertEquals("\u4F60\u597Dthe |", ed.toString())
+    }
+
+    @Test fun `a letter that is held becomes a capital`() {
+        startClean()
+        open(text = "my ")
+        press("z")
+        ed.batches.clear()
+        ime.changeHeldLetter()
+        assertEquals("my Z|", ed.toString())
+        press("ylka ")
+        assertEquals("my Zylka |", ed.toString())
+        undo()
+        assertEquals("the capital is the user's", listOf("Zylka"), learned())
+        open(text = "in ")
+        press("zylka ")
+        assertEquals("in Zylka |", ed.toString())
+
+        // Automatic at the start, and then meant.
+        startClean()
+        open()
+        press("z")
+        ime.changeHeldLetter()
+        press("orbl")
+        undo()
+        press("is ")
+        assertEquals(listOf("Zorbl"), learned())
+
+        // The engine knows as well.
+        open(text = "my ")
+        press("iph")
+        ime.changeHeldLetter()
+        assertEquals("my ipH|", ed.toString())
+        assertEquals("ipH", engine.pushApostrophe().first.dropLast(1))
+
+        // Only the last letter, and only once.
+        for (between in listOf({ backspace() }, { symbol("-") }, { space() }, { ime.changeHeldLetter() })) {
+            open(text = "my ")
+            press("ab")
+            between()
+            val now = ed.toString()
+            ime.changeHeldLetter()
+            assertEquals(now, ed.toString())
+        }
+        open(text = "my ")
+        press("schö")
+        ime.changeHeldLetter()
+        assertEquals("my schÖ|", ed.toString())
+        press("n")
+        ime.changeHeldLetter()
+        press("e ")
+        assertEquals("my schÖNe |", ed.toString())
+        open(username())
+        press("ab")
+        ime.changeHeldLetter()
+        assertEquals("aB|", ed.toString())
+    }
+
+    @Test fun `a letter that is held becomes a sign`() {
+        for ((text, typed, sign, want) in listOf(
+            listOf("so ", "a", "@", "so @|"),
+            listOf("so ", "teha", ",", "so the, |"),
+            listOf("so ", "teha", "@", "so teh@|"),
+            listOf("", "a", "(", "(|"),
+            listOf("so ", "schön", "?", "so schö? |"),
+        )) {
+            open(text = text)
+            press(typed)
+            ime.changeHeldLetter(sign)
+            assertEquals(want, ed.toString())
+        }
+        // A sentence still begins.
+        open()
+        press("a")
+        ime.changeHeldLetter("(")
+        press("hello")
+        assertEquals("(Hello|", ed.toString())
+        // As if the sign had been typed right away.
+        for (before in listOf("hello:", "hello :", "hello;", "hello.", "hello, ", "till 5 p.m.", "he said \"hello,", "see example.")) {
+            for (sign in listOf(")", "-", "/", "\"", "'", "?")) {
+                open()
+                type(before + sign)
+                val want = ed.toString()
+                for (letter in listOf("a", "ö")) {
+                    open()
+                    type(before)
+                    press(letter)
+                    ime.changeHeldLetter(sign)
+                    assertEquals(want, ed.toString())
+                }
+            }
+        }
+        open(username(), "ab")
+        press("c")
+        ime.changeHeldLetter("4")
+        assertEquals("ab4|", ed.toString())
+    }
+
+    @Test fun `the next word is offered without a view`() {
+        startWithoutView()
+        open()
+        val offered = ArrayList<String>()
+        ime.notices = object : Notices by ime.notices {
+            override fun offerNextWord(word: String) = offered.plusAssign(word)
+        }
+        ime.typeAll("hello ")
+        suggest("world")
+        assertEquals(listOf("world"), offered)
+        ime.onHudPillTap()
+        assertEquals("Hello world |", ed.toString())
     }
 
     @Test fun `a word is over if the text is another when the keyboard is shown`() {
@@ -2162,6 +2539,43 @@ open class FluxKeyImeServiceTest {
             assertEquals(3 to 5, ed.composingStart to ed.composingEnd)
             type("h ")
             assertEquals("so the |", ed.toString())
+        }
+    }
+
+    @Test open fun `the system is asked again whether to show the keyboard`() {
+        val asked = ArrayList<String>()
+        val ops = Class.forName("com.android.internal.inputmethod.IInputMethodPrivilegedOperations")
+        val proxy = Proxy.newProxyInstance(ops.classLoader, arrayOf(ops)) { _, method, args ->
+            asked += method.name
+            args?.filterIsInstance<CompletableFuture<Any?>>()?.forEach { it.complete(null) }
+            null
+        }
+        val service = InputMethodService::class.java
+        val privileged = ReflectionHelpers.getField<Any>(ime, "mPrivOps")
+        ReflectionHelpers.callInstanceMethod<Any>(privileged, "set", ReflectionHelpers.ClassParameter(ops, proxy))
+        open(text = "so ")
+        ReflectionHelpers.setField(service, ime, "mShowInputRequested", true)
+        setHandledChanges(Build.VERSION.SDK_INT)
+        val real = Configuration(ime.resources.configuration)
+        fun change(config: Configuration) {
+            asked.clear()
+            @Suppress("DEPRECATION")
+            ime.resources.updateConfiguration(config, null)
+            ime.onConfigurationChanged(config)
+        }
+        try {
+            ime.onShowInputRequested(0, false)
+            change(real.withKeyboard())
+            assertEquals(listOf("hideMySoftInput"), asked.filter { "hide" in it })
+            change(real)
+            assertEquals(emptyList<String>(), asked.filter { "hide" in it })
+            // The user wants it all the same.
+            Settings.Secure.putInt(app.contentResolver, "show_ime_with_hard_keyboard", 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            change(real.withKeyboard())
+            assertEquals(emptyList<String>(), asked.filter { "hide" in it })
+        } finally {
+            change(real)
         }
     }
 
@@ -2406,7 +2820,7 @@ open class FluxKeyImeServiceTest {
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    @Test fun `what is copied while the keyboard is open can be pasted`() {
+    @Test open fun `what is copied while the keyboard is open can be pasted`() {
         // Clip timestamps come from Robolectric's clock, which starts near 0.
         later(System.currentTimeMillis() - SystemClock.uptimeMillis() - 5000)
         open()
@@ -2505,7 +2919,7 @@ open class FluxKeyImeServiceTest {
 
     // --- Cursor reports
 
-    @Test fun `words inserted in front of a word are corrected`() {
+    @Test open fun `words inserted in front of a word are corrected`() {
         open(text = "I like |cats")
         type("teh bgi ")
         assertEquals("I like the big |cats", ed.toString())

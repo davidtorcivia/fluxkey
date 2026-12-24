@@ -22,6 +22,7 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import dev.fluxkey.ime.FluxThemes
+import dev.fluxkey.ime.Palette
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,8 +63,12 @@ class KeysBarTest {
     }
 
     private val done = ArrayList<String>()
+    private var onChoice: (Int) -> Unit = {}
     private val taps = object : BarTaps {
-        override fun choice(index: Int) { done += "choice $index" }
+        override fun choice(index: Int) {
+            done += "choice $index"
+            onChoice(index)
+        }
         override fun nextWord(word: String) { done += "next $word" }
         override fun takeBack() { done += "back" }
         override fun result(index: Int) { done += "result $index" }
@@ -401,6 +406,42 @@ class KeysBarTest {
         assertNull(bar.mark)
     }
 
+    @Test fun `a fault that comes under the line or the page is seen when they are gone`() {
+        start()
+        signs.page = View(bar.context)
+        signs.isPageOpen = true
+        signs.fault("Allow the microphone")
+        wait(KeysSigns.FAULT_MS + 500)
+        signs.isPageOpen = false
+        open("a")
+        wait(KeysSigns.FAULT_MS + 500)
+        assertEquals(BarForm.OPEN, bar.form)
+        signs.line(null)
+        wait(KeysSigns.FAULT_MS - 500)
+        assertEquals(listOf("Allow the microphone"), shown())
+        wait(600)
+        assertTrue(shown().isEmpty())
+    }
+
+    @Test fun `on a low screen the page takes no more than it needs`() {
+        start("w640dp-h320dp-land-notnight-xhdpi")
+        signs.page = View(bar.context)
+        signs.isPageOpen = true
+        wait(400)
+        assertTrue("${bar.height} of $high", bar.height < high / 2)
+        assertEquals(bar.height, signs.page!!.height)
+    }
+
+    @Test fun `bar and page have one ground, and everything on it can be read`() {
+        for (theme in FluxThemes.ALL) {
+            val colors = BarColors.of(theme)
+            assertEquals(theme.name, theme.bgColor, colors.ground)
+            for (ground in listOf(colors.ground, colors.chosen)) assertTrue(theme.name, Palette.contrast(colors.text, ground) >= 4.5)
+            assertTrue(theme.name, Palette.contrast(colors.quiet, colors.ground) >= 3)
+            assertTrue(theme.name, colors.chosen != colors.ground)
+        }
+    }
+
     @Test fun `choices keep their places while the mark goes on`() {
         start()
         signs.choices(listOf("our", "out", "over"))
@@ -502,6 +543,27 @@ class KeysBarTest {
         assertTrue(shown().isEmpty())
     }
 
+    @Test fun `choices also keep their places when one is tapped`() {
+        start()
+        val all = listOf("our", "out", "over", "oar")
+        var at = 1
+        fun say() = signs.choices(all.drop(at) + all.take(at))
+        signs.choices(all)
+        say()
+        onChoice = {
+            at = (at + it) % all.size
+            say()
+        }
+        for (i in listOf(3, 0, 2)) {
+            tap(i)
+            assertEquals(all, shown())
+            assertEquals(i, bar.line.marked)
+        }
+        assertEquals(listOf("choice 2", "choice 1", "choice 2"), done)
+        tap(2)
+        assertTrue("the present one is what was wanted", shown().isEmpty())
+    }
+
     @Test fun `every result can be tapped, and nothing beside them`() {
         start()
         open()
@@ -561,6 +623,28 @@ class KeysBarTest {
         signs.changed("our", "ouy")
         wait(KeysSigns.CHANGED_MS + 2000)
         assertEquals(listOf("our", "ouy"), shown())
+    }
+
+    @Test fun `nothing typed in a private field is spoken, but a lock is`() {
+        start(reader = true)
+        signs.startField(FluxThemes.byId(0), isPrivate = true, isSameVisit = false)
+        window.events.clear()
+        signs.waiting(KeyMark.SHIFT, true)
+        assertEquals(listOf("Caps lock"), spoken())
+        open("", found("€"))
+        open("hu")
+        open("hun", emptyList())
+        open("5", found("5", "⁵"))
+        wait(400)
+        assertEquals(3, names().size)
+        assertEquals(listOf("Search", "What was typed"), names().take(2))
+        val all = window.events.flatMap { it.text + it.contentDescription }.filterNotNull().map { it.toString() }
+        assertTrue("$all", all.any { it.startsWith("First result: ") } && "No results" in all)
+        assertTrue("$all", all.none { "hu" in it || "5" in it })
+        signs.createBar(bar.context)
+        assertTrue(bar.isPrivate)
+        signs.startField(FluxThemes.byId(0), isPrivate = false, isSameVisit = false)
+        assertTrue(!bar.isPrivate)
     }
 
     @Test fun `a screen reader finds the results of the line`() {

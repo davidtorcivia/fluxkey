@@ -37,13 +37,16 @@ internal interface Notices {
     /** [word] stands there, and it could be one of [others]. */
     fun choices(word: String, others: List<String>)
 
-    /** The user swiped to [word]. [old] and [new] are the word before if that is what can be taken back next. */
-    fun chose(word: String, old: String?, new: String?)
-    fun choseMark(mark: String)
+    /**
+     * The user swiped to [word], and [others] are left. [old] and [new] are the word before if that is what can be taken back
+     * next.
+     */
+    fun chose(word: String, old: String?, new: String?, others: List<String>)
+    fun choseMark(mark: String, others: List<String>)
 
     /** [count] texts can come back. */
     fun deleted(text: String, count: Int, isOpenWord: Boolean, others: List<String>)
-    fun deletedSpeech()
+    fun deletedSpeech(text: String)
 
     /** Something else the user should know. It [isNeeded] even if they want no hints. */
     fun message(text: String, ms: Long, isNeeded: Boolean = false)
@@ -91,10 +94,10 @@ internal class PillNotices(
 
     override fun choices(word: String, others: List<String>) = show(word, "Down ${list(others)}", 1500L)
 
-    override fun chose(word: String, old: String?, new: String?) =
+    override fun chose(word: String, old: String?, new: String?, others: List<String>) =
         show(word, "Down next  |  Up ${if (new != null) "undo $old -> $new" else "learn"}", 1500L)
 
-    override fun choseMark(mark: String) {
+    override fun choseMark(mark: String, others: List<String>) {
         if (!isPassword()) show(mark, "Down cycle", 1200L)
     }
 
@@ -111,7 +114,7 @@ internal class PillNotices(
         show(quoting("Deleted", text), hint, 1500L)
     }
 
-    override fun deletedSpeech() = show("Deleted", "Up undo", 1500L, isNeeded = true)
+    override fun deletedSpeech(text: String) = show("Deleted", "Up undo", 1500L, isNeeded = true)
 
     override fun message(text: String, ms: Long, isNeeded: Boolean) = show(text, "", ms, isNeeded = isNeeded)
 

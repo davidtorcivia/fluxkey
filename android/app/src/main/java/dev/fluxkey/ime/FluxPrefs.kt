@@ -352,7 +352,7 @@ private val BACKED_UP: Map<String, Any> = mapOf(
     "ghost_hud" to true, "next_word_ghost" to true, "clipboard_ghost" to true,
     "quick_flick_nums" to true, "double_space_period" to true, "correct_everywhere" to true,
     "haptics" to true, "swipe_dp" to 0, "debug_xray" to true,
-    "recent_emojis" to "", "emoji_choices" to "",
+    "recent_emojis" to "", "emoji_choices" to "", "line_recent" to "", "line_meanings" to "",
     "hold_letter" to 0, "sym_key_code" to 0, "sym_key_scan" to 0, "key_swipe_percent" to 0,
 )
 
@@ -474,6 +474,15 @@ class FluxPrefs(context: Context, private val forKeyboard: Boolean = false) {
     val symKey: Int get() = if (symKeyScan != 0) symKeyScan else -symKeyCode
 
     fun setSymKey(code: Int, scan: Int) = sp.edit().putInt("sym_key_code", code).putInt("sym_key_scan", scan).apply()
+
+    /** What was taken last from the line that finds signs, and what is meant by some letters there. See `LineChoices`. */
+    internal var lineRecent: String
+        get() = sp.getString("line_recent", "") ?: ""
+        set(v) = sp.edit().putString("line_recent", v).apply()
+
+    internal var lineMeanings: String
+        get() = sp.getString("line_meanings", "") ?: ""
+        set(v) = sp.edit().putString("line_meanings", v).apply()
 
     /** How far a thumb goes on the keys until it is a swipe, in percent of the usual way. */
     var keySwipePercent: Int

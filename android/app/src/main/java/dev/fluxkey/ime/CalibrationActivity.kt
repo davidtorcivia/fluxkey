@@ -1,5 +1,6 @@
 package dev.fluxkey.ime
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -134,7 +135,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
         }
 
         setContentView(root)
-        // Predictive Back on Android 13-16 (targetSdk=36) skips deprecated `onBackPressed()`:
+        // Predictive Back from Android 13 on skips deprecated `onBackPressed()`:
         // register `OnBackInvokedCallback` so swiping back always saves completed calibration words!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
@@ -190,6 +191,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
         super.onDestroy()
     }
 
+    @SuppressLint("GestureBackNavigation")
     @Deprecated("Uses framework back handling for zero-dependency APK")
     override fun onBackPressed() {
         if (wordsDone > 0 && !savedOnExit) {

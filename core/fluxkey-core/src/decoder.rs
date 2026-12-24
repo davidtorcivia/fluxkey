@@ -62,7 +62,7 @@ const UNKNOWN_PAIR_LP: f32 = -26.0;
 const UNKNOWN_PAIR_MARGIN: f32 = -3.0;
 const SLOW_PAIR_LP: f32 = -13.0;
 const SLOW_PAIR_MARGIN: f32 = 5.0;
-/// Rarer than this, two capitals and an s are initials (`IDs`) and not a word (`HIs`).
+/// Rarer than this, two capitals and an ending are initials (`IDs`) and not a word (`HIs`).
 const INITIALS_LP: f32 = -11.0;
 /// For `was ill` and `has its`, which only the next word tells from `was I'll` and `has it's`.
 const RETROACTIVE_MARGIN_AFTER_VERB: f32 = 1.3;
@@ -132,8 +132,9 @@ pub struct LatticeSlot {
     pub changed_from: Option<String>,
     /// When the space after it came.
     pub ended_ms: u64,
-    /// The space before it was moved by one letter when it was committed, which changed the word before too.
-    pub moved_space: bool,
+    /// The space before it was moved by one letter when it was committed, which changed the word before too. These
+    /// are the two words as they were, and from then on the new ones count as typed: neither goes back alone.
+    pub apart: Option<Box<[LatticeSlot; 2]>>,
     /// The keyboard took away a second capital that only came from letting go of Shift too late.
     pub late_shift: bool,
 }
@@ -150,9 +151,16 @@ impl LatticeSlot {
             user_locked: true,
             changed_from: None,
             ended_ms: 0,
-            moved_space: false,
+            apart: None,
             late_shift: false,
         }
+    }
+
+    fn count_as_typed(&mut self) {
+        let has_auto_capital = self.by_hand != self.raw_literal;
+        self.raw_literal = self.committed.clone();
+        self.by_hand = if has_auto_capital { self.committed.to_ascii_lowercase() } else { self.committed.clone() };
+        self.late_shift = false;
     }
 
     /// Whether the keyboard, or the user with its help, turned the typed letters into something else.
@@ -411,6 +419,20 @@ impl WordDecoder {
     /// Whether the user made the first letter, and only that, a capital.
     pub(crate) fn has_typed_title_case(&self) -> bool {
         self.word_case() == WordCase::Title && self.letter_case(0) == LetterCase::Shift
+    }
+
+    /// On real keys, Shift always means a capital. In the middle of a sentence that is mostly a name. It says nothing if
+    /// the user writes everything in capitals.
+    fn is_shifted_on_purpose(&self) -> bool {
+        let shouts = |word: &str| word.len() > 1 && !word.contains(|c: char| c.is_ascii_lowercase());
+        all_pressed(&self.taps)
+            && self.letter_case(0) == LetterCase::Shift
+            && !self.sentence_boundary
+            && match self.word_case() {
+                WordCase::Title => !self.sentence_words.is_empty() && !self.after_symbol,
+                WordCase::Upper => self.lattice.last().is_some_and(|s| !shouts(&s.raw_literal)),
+                _ => false,
+            }
     }
 
     fn starts_with_auto_capital(&self) -> bool {
@@ -1049,6 +1071,8 @@ impl WordDecoder {
             }
         }
 
+        let is_shifted = self.is_shifted_on_purpose();
+
         // 6. Score all pooled candidates with Tier-1 LM + Personal Brain.
         let usage_ctx = brain.usage_context(clause_prev1, clause_prev2, app, now_ms);
         let mut candidates: Vec<Candidate> = pool
@@ -1110,7 +1134,13 @@ impl WordDecoder {
                     0.0
                 };
 
-                let total = W_SPATIAL * sp + W_LM * lm_fast + pers + exact_bonus;
+                // `Yair` is no `hair`, but `Dont` is still `don't`.
+                let loses_capital = is_shifted
+                    && !display_word.contains(|c: char| c.is_ascii_uppercase())
+                    && (is_split || !same_alpha_ignoring_apos(&display_word, &raw_alpha));
+                let shifted = if loses_capital { press::SHIFTED } else { 0.0 };
+
+                let total = W_SPATIAL * sp + W_LM * lm_fast + pers + exact_bonus + shifted;
                 Candidate {
                     word: display_word,
                     score: total,
@@ -1184,13 +1214,13 @@ impl WordDecoder {
         scores: Option<&ModelScores>,
     ) -> CommitAction {
         let taps = self.taps.clone();
-        let typed = self.raw_literal(spatial);
+        let mut typed = self.raw_literal(spatial);
         let late_shift = self.late_shift.take();
-        let is_late_shift = late_shift.is_some();
+        let mut is_late_shift = late_shift.is_some();
         let by_hand = late_shift.clone().unwrap_or_else(|| self.typed_by_hand(spatial));
         let as_typed = late_shift.unwrap_or_else(|| typed.clone());
         let raw_literal = typed.to_ascii_lowercase();
-        let word_case = self.word_case();
+        let mut word_case = self.word_case();
         let keeps_case = std::mem::take(&mut self.keeps_case);
 
         if taps.is_empty() {
@@ -1321,6 +1351,13 @@ impl WordDecoder {
             .first()
             .map(|c| c.word.clone())
             .unwrap_or_else(|| raw_literal.clone());
+        // `MSc`: nobody knows the word with one capital either.
+        if is_late_shift && !raw_is_known && winner.eq_ignore_ascii_case(&raw_literal) {
+            is_late_shift = false;
+            self.letter_cases[1] = LetterCase::Shift;
+            word_case = WordCase::Mixed;
+            typed = as_typed.clone();
+        }
         // As the model knows it.
         let plain_winner = if word_case == WordCase::Mixed { String::new() } else { winner.clone() };
         let force_upper = word_case == WordCase::Upper;
@@ -1369,6 +1406,7 @@ impl WordDecoder {
         // 8b. The space of real keys, one letter too early or too late (`th ecat`, `thec at`).
         let mut retroactive = None;
         let mut moved_space = false;
+        let mut was_before = None;
         let reads_now = candidates.first().map_or(0.0, |c| c.spatial_score);
         let moved = (!is_enter).then(|| self.space_elsewhere(&typed, &winner, reads_now, lexicon, lm, brain)).flatten();
         let has_moved = moved.is_some();
@@ -1385,6 +1423,7 @@ impl WordDecoder {
             };
             candidates = vec![candidate(&second)];
             if moved_space {
+                was_before = Some(slot.clone());
                 retroactive =
                     Some(RetroactiveEdit { words_back: 1, old_word: slot.committed.clone(), new_word: first });
             } else {
@@ -1555,7 +1594,10 @@ impl WordDecoder {
             if let Some(edit) = &retroactive {
                 slot.committed = edit.new_word.clone();
             }
-            slot.user_locked |= moved_space;
+            if moved_space {
+                slot.count_as_typed();
+                slot.user_locked = true;
+            }
         }
 
         let late_shift = is_late_shift && winner != as_typed;
@@ -1570,13 +1612,17 @@ impl WordDecoder {
         if merged_prev_word {
             self.lattice.pop();
             self.sentence_words.pop();
+            // The word that had changed this one is gone.
+            if let Some(slot) = self.lattice.last_mut() {
+                slot.changed_from = None;
+            }
         } else if let Some(ref retro) = retroactive {
             // `there I s` for `there is`: what is replaced can be two words.
             let rest = self.sentence_words.len().saturating_sub(retro.old_word.split(' ').count());
             self.sentence_words.truncate(rest);
             self.sentence_words.push(retro.new_word.clone());
         }
-        self.lattice.push(LatticeSlot {
+        let mut slot = LatticeSlot {
             committed: winner.clone(),
             raw_literal: slot_raw,
             by_hand,
@@ -1585,9 +1631,15 @@ impl WordDecoder {
             user_locked: word_case == WordCase::Mixed,
             changed_from: None,
             ended_ms: now_ms,
-            moved_space,
+            apart: None,
             late_shift,
-        });
+        };
+        if let Some(before) = was_before {
+            let typed = LatticeSlot { committed: slot.raw_literal.clone(), candidates: Vec::new(), ..slot.clone() };
+            slot.apart = Some(Box::new([before, typed]));
+            slot.count_as_typed();
+        }
+        self.lattice.push(slot);
         if self.lattice.len() > LATTICE_HISTORY {
             self.lattice.remove(0);
         }
@@ -1626,7 +1678,8 @@ impl WordDecoder {
     }
 
     /// `THe`, `LOndon`: on real keys Shift is easily let go one letter too late. Takes the second capital away
-    /// unless the word is known like that or may be initials with an s (`IDs`, `MPs`).
+    /// unless the word is known like that or may be initials with an ending (`IDs`, `OKed`). If it turns out that
+    /// nobody knows the word, it gets the capital back.
     pub(crate) fn settle_late_shift(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
         self.late_shift = None;
         if self.keeps_case || !self.has_late_shift() {
@@ -1636,7 +1689,7 @@ impl WordDecoder {
         let alpha = alpha_key(&typed);
         let listed = lexicon.lookup_alpha(&alpha);
         let is_known_so = brain.canonical_override(&alpha).into_iter().chain(listed.map(|f| f.1)).any(|w| w == typed);
-        let may_be_initials = alpha.len() == 3 && alpha.ends_with('s') && {
+        let may_be_initials = matches!(&alpha[2..], "s" | "ed" | "ing") && {
             let everyday = listed.is_some_and(|(_, word, lp)| lp > INITIALS_LP && !has_inner_capital(word));
             !everyday || !alpha.bytes().any(is_ascii_vowel)
         };
@@ -1662,7 +1715,7 @@ impl WordDecoder {
         if self.sentence_boundary
             || self.after_symbol
             || slot.user_locked
-            || slot.moved_space
+            || slot.apart.is_some()
             || !all_pressed(&slot.taps)
             || !all_pressed(&self.taps)
             || [before, typed].iter().any(|w| w.is_empty() || !w.bytes().all(|b| b.is_ascii_alphabetic()))

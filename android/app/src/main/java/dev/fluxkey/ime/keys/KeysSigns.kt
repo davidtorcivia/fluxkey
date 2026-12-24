@@ -23,6 +23,9 @@ internal interface BarTaps {
     /** One of the results of the line, by its place. */
     fun result(index: Int)
     fun fault()
+
+    /** The place where nothing is said. */
+    fun empty(isHeld: Boolean) {}
 }
 
 /** Says everything in the bar at the lower edge, one thing at a time. */
@@ -62,8 +65,12 @@ internal class KeysSigns(
             if (!value) forget()
         }
 
-    /** What is typed is secret: nothing of it is shown or spoken. */
+    /** What is typed is secret: none of it is shown or spoken. Only the line has to show its letters. */
     private var isPrivate = false
+        set(value) {
+            field = value
+            bar.isPrivate = value
+        }
 
     /** What speech is written on. */
     var page: View? = null
@@ -93,8 +100,10 @@ internal class KeysSigns(
 
     private fun newBar(context: Context) = KeysBar(context).also {
         it.paint(theme)
+        it.isPrivate = isPrivate
         it.onWord = ::tapWord
         it.onResult = taps::result
+        it.onEmpty = { fromMs, untilMs -> if (fromMs - keyAt >= KEY_MS) taps.empty(isHeld = untilMs - fromMs >= EMPTY_MS) }
     }
 
     // ---- The field ----
@@ -201,8 +210,14 @@ internal class KeysSigns(
         bar.announce(text)
         stopFault()
         fault = Said(BarLine(listOf(BarWord(text)))) { taps.fault() }
-        stopFault = timer.after(stay(FAULT_MS), ::dropFault)
+        timeFault()
         refresh()
+    }
+
+    /** Its time runs only while it can be seen, which is not under the line or the page. */
+    private fun timeFault() {
+        stopFault()
+        if (fault != null && bar.form == BarForm.REST) stopFault = timer.after(stay(FAULT_MS), ::dropFault)
     }
 
     private fun dropFault() {
@@ -224,19 +239,18 @@ internal class KeysSigns(
         // A thumb on the upper row of keys touches the screen as well.
         if (SystemClock.uptimeMillis() - keyAt < KEY_MS) return
         val said = fault ?: act ?: guess ?: return
-        when {
-            said === fault -> dropFault()
-            said === act -> settle()
-            else -> nextWord(null)
-        }
+        if (said === fault) dropFault() else if (said === guess) nextWord(null)
         said.tap(index)
+        // Not before, because the choices that come now are the same ones and stay in their places.
+        if (said === act) settle()
     }
 
     // ---- What waits ----
 
     override fun waiting(mark: KeyMark?, isLocked: Boolean) {
         if (isLocked && mark != null && !(isMarkLocked && mark == this.mark)) {
-            say(if (mark == KeyMark.SHIFT) "Caps lock" else KeySpeech.mode(KeyboardMode.SYMBOLS_1))
+            // No secret, and in a password it matters most.
+            bar.announce(if (mark == KeyMark.SHIFT) "Caps lock" else KeySpeech.mode(KeyboardMode.SYMBOLS_1))
         }
         stopMark()
         this.mark = mark
@@ -259,14 +273,18 @@ internal class KeysSigns(
 
     private fun shape() {
         bar.show(line)
-        bar.form = if (isPageOpen) BarForm.PAGE else if (line != null) BarForm.OPEN else BarForm.REST
+        val form = if (isPageOpen) BarForm.PAGE else if (line != null) BarForm.OPEN else BarForm.REST
+        if (form == bar.form) return
+        bar.form = form
+        timeFault()
     }
 
     private fun sayLine(before: LineState?, state: LineState) {
-        val chosen = state.results.getOrNull(state.chosen)?.let(KeysBarAccessibility::spokenName)
+        val chosen = state.results.getOrNull(state.chosen)?.let { KeysBarAccessibility.spokenName(it, state.typed, isPrivate) }
         when {
             before != null && before.typed == state.typed -> if (chosen != null && before.chosen != state.chosen) bar.announce(chosen)
             state.typed.isEmpty() -> bar.announce("Search")
+            isPrivate -> bar.announce(if (chosen == null) "No results" else "First result: $chosen")
             chosen == null -> bar.announce("${state.typed}, no results")
             else -> bar.announce("${state.typed}, first result: $chosen")
         }
@@ -297,6 +315,7 @@ internal class KeysSigns(
 
         /** For so long after a key a touch is taken for part of typing. */
         const val KEY_MS = 200L
+        private const val EMPTY_MS = 500L
         private const val EXPLORED_MS = 8000L
 
         private fun mainTimer(): KeyTimer {

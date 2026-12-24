@@ -3,6 +3,7 @@ package dev.fluxkey.ime.keys
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -33,6 +34,9 @@ internal class Recorder(about: String, private val start: Long, private val desc
 
     val sentence: String? get() = SENTENCES.getOrNull(step)
 
+    /** Also counts while the phone sleeps, which the times of events do not. */
+    private var usedAt = SystemClock.elapsedRealtime()
+
     /** Nothing is left to type of the present sentence. */
     val isTyped: Boolean get() = sentence.let { it != null && typed >= it.length }
 
@@ -41,6 +45,7 @@ internal class Recorder(about: String, private val start: Long, private val desc
     }
 
     fun key(e: KeyEvent, now: Long) {
+        usedAt = SystemClock.elapsedRealtime()
         val isDown = e.action == KeyEvent.ACTION_DOWN
         tellDevice(e.deviceId)
         if (keys.add(e.keyCode.toLong() shl 32 or e.scanCode.toLong())) {
@@ -73,6 +78,7 @@ internal class Recorder(about: String, private val start: Long, private val desc
     }
 
     fun pad(e: MotionEvent) {
+        usedAt = SystemClock.elapsedRealtime()
         tellDevice(e.deviceId)
         val kind = when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> "b"
@@ -136,6 +142,12 @@ internal class Recorder(about: String, private val start: Long, private val desc
         /** The one that is running. It outlives the activity, which the first key after a pause can restart. */
         var current: Recorder? = null
 
+        /** Nobody who comes back after so long knows that it still runs. What was done was saved when the page went away. */
+        fun endIfLeft() {
+            if (current?.let { SystemClock.elapsedRealtime() - it.usedAt > LEFT_MS } == true) current = null
+        }
+
+        private const val LEFT_MS = 5 * 60_000L
         private const val MOST = 1_500_000
         private const val LEGEND = "\n" +
             "d u: key down, up: time, key code, scan code, repeat, modifiers, delay\n" +

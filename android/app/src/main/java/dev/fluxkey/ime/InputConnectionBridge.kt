@@ -1,7 +1,15 @@
 package dev.fluxkey.ime
 
 import android.os.Build
+import android.os.SystemClock
+import android.text.Annotation
 import android.text.InputType
+import android.text.Spanned
+import android.text.style.CharacterStyle
+import android.text.style.ParagraphStyle
+import android.text.style.SuggestionSpan
+import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -418,7 +426,8 @@ class InputConnectionBridge {
 
     /**
      * Commits [word] in place of the composing word [composing] and changes the word before it from [oldPrevWord] to
-     * [newPrevWord], as one step for the app. Returns whether [oldPrevWord] was there; [word] is committed in any case.
+     * [newPrevWord], as one step for the app. If [oldPrevWord] is not there, [otherwise] is committed alone, and this
+     * returns false.
      */
     fun commitWordAndChangePrev(
         ic: InputConnection?,
@@ -427,13 +436,14 @@ class InputConnectionBridge {
         appendSpace: Boolean,
         oldPrevWord: String,
         newPrevWord: String,
+        otherwise: String = word,
     ): Boolean {
         ic ?: return false
         val before = readBeforeWord(ic, composing, oldPrevWord.length + 4)
         val now = before?.takeLast(oldPrevWord.length + 1)
         // With other capitals the user has edited it since.
         if (now == null || !now.startsWith(oldPrevWord) || !endsWithWord(before, "$oldPrevWord ")) {
-            commitWord(ic, word, appendSpace)
+            commitWord(ic, otherwise, appendSpace)
             return false
         }
         ic.beginBatchEdit()
@@ -477,6 +487,33 @@ class InputConnectionBridge {
         }
         return true
     }
+
+    /**
+     * True if the app has done something with the text before the cursor that would be lost if it was written again, such as
+     * a mention.
+     *
+     * @param length how much text is written anew. The last [later] characters of that are not what is being changed.
+     */
+    fun isMarkedByApp(ic: InputConnection?, length: Int, later: Int): Boolean {
+        val text = ic?.getTextBeforeCursor(length, InputConnection.GET_TEXT_WITH_STYLES) ?: return false
+        val from = (text.length - later).coerceAtLeast(0)
+        // Apps can have marks of their own, which the system does not pass on. An image has a character of its own.
+        if ((from until text.length).any { text[it] == '@' || text[it] == '\uFFFC' }) return true
+        val spans = (text as? Spanned)?.getSpans(from, text.length, Any::class.java) ?: return false
+        return spans.any { span ->
+            val isMark = span is CharacterStyle && span !is SuggestionSpan || span is ParagraphStyle || span is Annotation
+            isMark && text.getSpanFlags(span) and Spanned.SPAN_COMPOSING == 0 && text.getSpanEnd(span) > from &&
+                // All of it is bold or the like.
+                (text.getSpanStart(span) > 0 || text.getSpanEnd(span) < text.length)
+        }
+    }
+
+    /**
+     * Whether [before] ends in the middle of a word or behind one with letters that the engine does not know, such as "schö".
+     * Not where words need no spaces between them.
+     */
+    fun endsWithForeignWord(before: String): Boolean =
+        before.takeLastWhile { it.isLetter() || it == '\'' || it in '\u0300'..'\u036F' }.any { it in '\u00C0'..'\u058F' || it in '\u1E00'..'\u1FFF' }
 
     /**
      * Replaces the word before the last one: `too` in `I want too go `. The last one is [lastWord], followed by
@@ -808,10 +845,15 @@ class InputConnectionBridge {
     }
 
     /** Move cursor left/right by `steps` characters (spacebar or 2-finger cursor scrubbing). */
-    fun moveCursorBy(ic: InputConnection?, steps: Int) {
+    fun moveCursorBy(ic: InputConnection?, steps: Int) =
+        moveCursorBy(ic, steps, if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
+
+    fun moveCursorByLines(ic: InputConnection?, lines: Int) =
+        moveCursorBy(ic, lines, if (lines > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP)
+
+    private fun moveCursorBy(ic: InputConnection?, steps: Int, code: Int) {
         ic ?: return
         if (steps == 0) return
-        val code = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         var count = kotlin.math.abs(steps).coerceAtMost(8)
         if (isEditableText) {
             // An arrow key at the edge of the text moves the focus to another view instead.
@@ -821,6 +863,43 @@ class InputConnectionBridge {
         for (i in 0 until count) {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        }
+    }
+
+    /** The app wants keys and not text, as a terminal does. */
+    val wantsKeys: Boolean get() = facts.isTerminal || facts.inputType == InputType.TYPE_NULL
+
+    /** More than one line fits in. */
+    private val hasLines: Boolean
+        get() = facts.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+            facts.inputType and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0
+
+    /** What Shift and Enter does. The key itself could send the text. */
+    fun startLine(ic: InputConnection): Boolean {
+        if (!hasLines) return performEnterOrAction(ic)
+        ic.finishComposingText()
+        ic.commitText("\n", 1)
+        return false
+    }
+
+    /** The action of the field, also where Enter is not for it. Many apps that have none send with Ctrl and Enter. */
+    fun send(ic: InputConnection): Boolean {
+        ic.finishComposingText()
+        val hasAction = facts.action != EditorInfo.IME_ACTION_NONE && facts.action != EditorInfo.IME_ACTION_UNSPECIFIED
+        if (!hasAction || !ic.performEditorAction(facts.action)) sendKey(ic, KeyEvent.KEYCODE_ENTER, CTRL)
+        return true
+    }
+
+    /** Presses the key [code] in the app, with these `META_*` down. */
+    fun sendKey(ic: InputConnection, code: Int, meta: Int) {
+        val now = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            ic.sendKeyEvent(
+                KeyEvent(
+                    now, now, action, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                    KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE, InputDevice.SOURCE_KEYBOARD,
+                )
+            )
         }
     }
 
@@ -863,10 +942,11 @@ class InputConnectionBridge {
 
     private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit() || c == '\'' || c == '_'
 
-    private companion object {
-        const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+    companion object {
+        const val CTRL = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        private const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
             InputType.TYPE_TEXT_FLAG_CAP_WORDS or
             InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        const val PLACE_CHARS = 64
+        private const val PLACE_CHARS = 64
     }
 }

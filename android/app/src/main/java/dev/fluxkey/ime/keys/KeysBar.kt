@@ -47,6 +47,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     var onWord: (Int) -> Unit = {}
     var onResult: (Int) -> Unit = {}
 
+    /** The bar was touched where it says nothing, from when until when. */
+    var onEmpty: (Long, Long) -> Unit = { _, _ -> }
+
     var mark: KeyMark? = null
         private set
     private var isMarkLocked = false
@@ -81,6 +84,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
             change()
             accessibility.onContentChanged()
         }
+
+    /** What is typed is secret, and a screen reader learns nothing of it. */
+    var isPrivate = false
 
     /** What the page shows. It has all of the bar but what the system needs below it. */
     var page: View? = null
@@ -145,7 +151,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     private fun bodyOf(form: BarForm): Float = when (form) {
         BarForm.REST -> REST * density
-        BarForm.PAGE -> PAGE * density
+        BarForm.PAGE -> min(PAGE * density, resources.displayMetrics.heightPixels * PAGE_SHARE - below).coerceAtLeast(REST * density)
         BarForm.OPEN -> LineGrid.height(wide.toFloat(), side, density, resources.displayMetrics.heightPixels * OPEN_SHARE - below)
     }
 
@@ -354,6 +360,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     private val box = RectF()
     private var pressed = NONE
 
+    /** The touch began on something, wherever it is now. */
+    private var isOnTarget = false
+
     /** The places that can be tapped, also for a screen reader. Results come after [RESULT]. */
     fun targets(): List<Int> = when (form) {
         BarForm.REST -> words.seen.toList()
@@ -392,12 +401,16 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> press(targetAt(event.x, event.y))
+            MotionEvent.ACTION_DOWN -> {
+                press(targetAt(event.x, event.y))
+                isOnTarget = pressed != NONE
+            }
             MotionEvent.ACTION_MOVE -> if (pressed != NONE && targetAt(event.x, event.y) != pressed) press(NONE)
             MotionEvent.ACTION_UP -> {
                 val target = pressed
                 press(NONE)
                 if (target != NONE) take(target)
+                else if (form == BarForm.REST && !isOnTarget && targetAt(event.x, event.y) == NONE) onEmpty(event.downTime, event.eventTime)
             }
             MotionEvent.ACTION_CANCEL -> press(NONE)
         }
@@ -421,6 +434,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
         /** The open line leaves three quarters of the screen to the app. */
         private const val OPEN_SHARE = 0.245f
+
+        /** On a low screen the page gets no more of it than a keyboard on glass does. */
+        private const val PAGE_SHARE = 0.46f
         private const val SIDE = 8f
         private const val MARK_ROOM = 20f
         private const val MARK_ALPHA = 0.75f

@@ -12,6 +12,8 @@
 //!   - made worse: slips that became another wrong word instead of staying what was typed
 //!   - the space one letter too early or too late, and right pairs of words that were taken for that
 //!   - capitals from letting go of Shift too late
+//!   - the same text with the capitals inside its sentences typed by hand, which mostly begin names
+//!   - right text again, with many of the gaps around Space and between two hands as short as those of slips
 //!   - what learning costs somebody who corrects nothing
 //!   - the time each press and each Space takes
 //!
@@ -38,6 +40,8 @@ const SLIPS: [(&str, f32); 5] =
 const SWAP: f32 = 0.11;
 const NO_SPACE: f32 = 0.05;
 const BLIND_RATE: f32 = 0.14;
+/// How many of the gaps between two hands, or next to Space, are as short as those of slips in the quick text.
+const QUICK_GAPS: f32 = 0.3;
 
 struct Opts {
     corpus: String,
@@ -47,6 +51,7 @@ struct Opts {
     seeds: u64,
     gguf: Option<String>,
     show: usize,
+    capitals: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +68,8 @@ struct Tally {
     slips: usize,
     right_typed: usize,
     broken: usize,
+    pairs: usize,
+    moved: usize,
     press_us: Vec<f64>,
     space_us: Vec<f64>,
 }
@@ -79,6 +86,8 @@ impl Tally {
         self.slips += o.slips;
         self.right_typed += o.right_typed;
         self.broken += o.broken;
+        self.pairs += o.pairs;
+        self.moved += o.moved;
         self.press_us.extend(o.press_us);
         self.space_us.extend(o.space_us);
     }
@@ -131,6 +140,9 @@ struct Thumbs {
     /// Neighbours of each key.
     near: Vec<Vec<usize>>,
     is_left: [bool; 26],
+    quick_gaps: f32,
+    /// None after Space.
+    last: Option<usize>,
 }
 
 /// The keys as they come, with the time since the one before.
@@ -152,6 +164,8 @@ impl Thumbs {
             clock: 10_000,
             near: (0..26).map(|a| (0..26).filter(|&b| is_near(a, b)).collect()).collect(),
             is_left: std::array::from_fn(|k| layout[k].x < 0.5),
+            quick_gaps: 0.0,
+            last: None,
         }
     }
 
@@ -162,6 +176,16 @@ impl Thumbs {
     /// Between two keys: 130 ms at the median, which is fast for thumbs.
     fn gap(&mut self) -> u64 {
         30 + (100.0 * (0.35 * self.rng.normal()).exp()) as u64
+    }
+
+    /// The same before `key`, or before Space.
+    fn gap_before(&mut self, key: Option<usize>) -> u64 {
+        let one_hand = self.last.zip(key).is_some_and(|(a, b)| self.is_left[a] == self.is_left[b]);
+        self.last = key;
+        if self.quick_gaps > 0.0 && !one_hand && self.rng.f32() < self.quick_gaps {
+            return 20 + self.below(56) as u64;
+        }
+        self.gap()
     }
 
     fn slip(&mut self, rate: f32) -> Option<&'static str> {
@@ -177,7 +201,7 @@ impl Thumbs {
         let mut i = 0;
         while i < wanted.len() {
             let want = wanted[i];
-            let gap = self.gap();
+            let gap = self.gap_before(Some(want));
             i += 1;
             // About half of all pairs are typed by two hands.
             let next = wanted.get(i).copied().filter(|&n| self.is_left[n] != self.is_left[want]);
@@ -215,12 +239,13 @@ impl Thumbs {
         Typed { keys, slips }
     }
 
-    fn press(&mut self, e: &mut FluxKeyEngine, keys: &[(usize, u64)], us: &mut Vec<f64>) {
-        for &(key, gap) in keys {
+    fn press(&mut self, e: &mut FluxKeyEngine, keys: &[(usize, u64)], capitals: usize, us: &mut Vec<f64>) {
+        for (i, &(key, gap)) in keys.iter().enumerate() {
             self.clock += gap;
             let key = (b'a' + key as u8) as char;
+            let case = if i < capitals { LetterCase::Shift } else { LetterCase::Lower };
             let t = Instant::now();
-            e.push_press(key, self.clock, LetterCase::Lower, false);
+            e.push_press(key, self.clock, case, false);
             us.push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
@@ -263,6 +288,18 @@ struct Slot {
     slips: Vec<&'static str>,
 }
 
+/// How many of the first letters somebody typed as capitals. `I` gets its own from the keyboard.
+fn capitals(word: &str) -> usize {
+    let upper = |c: char| c.is_ascii_uppercase();
+    if !word.starts_with(upper) || word.split('\'').next() == Some("I") {
+        0
+    } else if word.len() > 1 && !word.contains(|c: char| c.is_ascii_lowercase()) {
+        usize::MAX
+    } else {
+        1
+    }
+}
+
 fn is_right(want: &str, got: &str) -> bool {
     match want.contains(' ') {
         true => got.contains(' ') && alpha(want) == alpha(got),
@@ -270,9 +307,9 @@ fn is_right(want: &str, got: &str) -> bool {
     }
 }
 
-fn type_text(o: &Opts, text: &[String], rate: f32, seed: u64, learning: bool) -> Tally {
+fn type_text(o: &Opts, text: &[String], rate: f32, quick_gaps: f32, seed: u64, learning: bool) -> Tally {
     let mut e = engine(&o.gguf, learning);
-    let mut thumbs = Thumbs::new(seed);
+    let mut thumbs = Thumbs { quick_gaps, ..Thumbs::new(seed) };
     let mut tally = Tally::default();
     let mut shown = 0;
     for line in text {
@@ -296,11 +333,14 @@ fn type_text(o: &Opts, text: &[String], rate: f32, seed: u64, learning: bool) ->
             if typed.keys.is_empty() {
                 continue;
             }
-            thumbs.press(&mut e, &typed.keys, &mut tally.press_us);
-            let gap = thumbs.gap();
+            let capitals = if o.capitals && !slots.is_empty() { capitals(&want) } else { 0 };
+            thumbs.press(&mut e, &typed.keys, capitals, &mut tally.press_us);
+            let gap = thumbs.gap_before(None);
             let t = Instant::now();
             let act = thumbs.space(&mut e, gap);
             tally.space_us.push(t.elapsed().as_secs_f64() * 1e6);
+            tally.pairs += usize::from(!slots.is_empty());
+            tally.moved += usize::from(act.moved_space);
             let mut now = act.committed.clone();
             if let Some(prev) = slots.last_mut() {
                 if act.merged_prev_word {
@@ -354,7 +394,7 @@ fn with_seeds<R: Send>(seeds: u64, run: impl Fn(u64) -> R + Sync) -> Vec<R> {
 
 fn typed_by_all(o: &Opts, text: &[String], rate: f32, learning: bool) -> Tally {
     let mut sum = Tally::default();
-    with_seeds(o.seeds, |seed| type_text(o, text, rate, seed, learning)).into_iter().for_each(|t| sum.add(t));
+    with_seeds(o.seeds, |seed| type_text(o, text, rate, 0.0, seed, learning)).into_iter().for_each(|t| sum.add(t));
     sum
 }
 
@@ -469,6 +509,7 @@ pub fn main(args: &[String]) {
         seeds: 4,
         gguf: None,
         show: 0,
+        capitals: false,
     };
     let mut must_pass = false;
     let mut it = args.iter();
@@ -498,14 +539,26 @@ pub fn main(args: &[String]) {
     let mut usual = typed_by_all(&o, text, o.rate, false);
     usual.print("everyday text");
     let quiet = Opts { also: Vec::new(), corpus: String::new(), gguf: o.gguf.clone(), show: 0, ..o };
+    let shifting = Opts { also: Vec::new(), corpus: String::new(), gguf: o.gguf.clone(), show: 0, capitals: true, ..o };
     typed_by_all(&quiet, text, BLIND_RATE, false).print("without looking");
     let learning = typed_by_all(&quiet, text, o.rate, true);
     learning.print("with learning");
-    let others: Vec<(&String, Tally)> =
-        o.also.iter().map(|file| (file, typed_by_all(&o, &load_corpus(file).0, o.rate, false))).collect();
-    for (file, tally) in &others {
-        tally.print(file.rsplit('/').next().unwrap_or(file));
+    let capitals = typed_by_all(&shifting, text, o.rate, false);
+    capitals.print("with capitals");
+    let mut others: Vec<(String, Tally)> = Vec::new();
+    for file in &o.also {
+        let text = load_corpus(file).0;
+        let name = file.rsplit('/').next().unwrap_or(file);
+        others.push((name.to_string(), typed_by_all(&o, &text, o.rate, false)));
+        others.push((format!("{name} with capitals"), typed_by_all(&shifting, &text, o.rate, false)));
     }
+    for (name, tally) in &others {
+        tally.print(name);
+    }
+
+    let mut quick = Tally::default();
+    with_seeds(o.seeds, |seed| type_text(&o, text, 0.0, QUICK_GAPS, seed, false)).into_iter().for_each(|t| quick.add(t));
+    quick.print("quick, no slips");
 
     let mut spaces = [0; 4];
     for n in with_seeds(o.seeds, |seed| misplaced_spaces(&o, text, seed)) {
@@ -522,12 +575,15 @@ pub fn main(args: &[String]) {
     for (kind, least) in [("roll", 94.0), ("bounce", 92.0), ("swap", 90.0), ("neighbour", 80.0), ("missing", 42.0)] {
         gates.check(&format!("{kind} put right, %"), usual.fixed_pct(kind), least, true);
     }
-    for (file, tally) in &others {
-        let name = file.rsplit('/').next().unwrap_or(file);
+    for (name, tally) in &others {
         gates.check(&format!("right words broken in {name}, %"), tally.broken_pct(), 0.2, false);
     }
     gates.check("space off by one put right, %", pct(spaces[1], spaces[0]), 90.0, true);
     gates.check("right pairs taken for that, %", pct(spaces[3], spaces[2]), 0.05, false);
+    gates.check("right words broken with capitals, %", capitals.broken_pct(), 0.05, false);
+    gates.check("wrong words left with capitals, %", capitals.wrong_pct(), 4.5, false);
+    gates.check("right words broken in quick text, %", quick.broken_pct(), 0.05, false);
+    gates.check("right pairs taken for that in quick text, %", pct(quick.moved, quick.pairs), 0.05, false);
     gates.check("THe put right, %", pct(unshifted, shifted), 99.0, true);
     gates.check(&format!("IDs and the like changed {lost:?}"), lost.len() as f64, 0.0, false);
     gates.check("wrong words more through learning, points", learning.wrong_pct() - usual.wrong_pct(), 0.2, false);
