@@ -1,12 +1,15 @@
 package dev.fluxkey.ime
 
 import android.os.Build
+import android.os.SystemClock
 import android.text.Annotation
 import android.text.InputType
 import android.text.Spanned
 import android.text.style.CharacterStyle
 import android.text.style.ParagraphStyle
 import android.text.style.SuggestionSpan
+import android.view.InputDevice
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -842,10 +845,15 @@ class InputConnectionBridge {
     }
 
     /** Move cursor left/right by `steps` characters (spacebar or 2-finger cursor scrubbing). */
-    fun moveCursorBy(ic: InputConnection?, steps: Int) {
+    fun moveCursorBy(ic: InputConnection?, steps: Int) =
+        moveCursorBy(ic, steps, if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
+
+    fun moveCursorByLines(ic: InputConnection?, lines: Int) =
+        moveCursorBy(ic, lines, if (lines > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP)
+
+    private fun moveCursorBy(ic: InputConnection?, steps: Int, code: Int) {
         ic ?: return
         if (steps == 0) return
-        val code = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
         var count = kotlin.math.abs(steps).coerceAtMost(8)
         if (isEditableText) {
             // An arrow key at the edge of the text moves the focus to another view instead.
@@ -855,6 +863,43 @@ class InputConnectionBridge {
         for (i in 0 until count) {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        }
+    }
+
+    /** The app wants keys and not text, as a terminal does. */
+    val wantsKeys: Boolean get() = facts.isTerminal || facts.inputType == InputType.TYPE_NULL
+
+    /** More than one line fits in. */
+    private val hasLines: Boolean
+        get() = facts.inputType and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+            facts.inputType and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0
+
+    /** What Shift and Enter does. The key itself could send the text. */
+    fun startLine(ic: InputConnection): Boolean {
+        if (!hasLines) return performEnterOrAction(ic)
+        ic.finishComposingText()
+        ic.commitText("\n", 1)
+        return false
+    }
+
+    /** The action of the field, also where Enter is not for it. Many apps that have none send with Ctrl and Enter. */
+    fun send(ic: InputConnection): Boolean {
+        ic.finishComposingText()
+        val hasAction = facts.action != EditorInfo.IME_ACTION_NONE && facts.action != EditorInfo.IME_ACTION_UNSPECIFIED
+        if (!hasAction || !ic.performEditorAction(facts.action)) sendKey(ic, KeyEvent.KEYCODE_ENTER, CTRL)
+        return true
+    }
+
+    /** Presses the key [code] in the app, with these `META_*` down. */
+    fun sendKey(ic: InputConnection, code: Int, meta: Int) {
+        val now = SystemClock.uptimeMillis()
+        for (action in intArrayOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            ic.sendKeyEvent(
+                KeyEvent(
+                    now, now, action, code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0,
+                    KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE, InputDevice.SOURCE_KEYBOARD,
+                )
+            )
         }
     }
 
@@ -897,10 +942,11 @@ class InputConnectionBridge {
 
     private fun isWordChar(c: Char): Boolean = c.isLetterOrDigit() || c == '\'' || c == '_'
 
-    private companion object {
-        const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
+    companion object {
+        const val CTRL = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        private const val CAP_FLAGS = InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or
             InputType.TYPE_TEXT_FLAG_CAP_WORDS or
             InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
-        const val PLACE_CHARS = 64
+        private const val PLACE_CHARS = 64
     }
 }

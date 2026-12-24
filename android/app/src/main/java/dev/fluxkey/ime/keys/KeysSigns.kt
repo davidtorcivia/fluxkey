@@ -23,6 +23,9 @@ internal interface BarTaps {
     /** One of the results of the line, by its place. */
     fun result(index: Int)
     fun fault()
+
+    /** The place where nothing is said. */
+    fun empty(isHeld: Boolean) {}
 }
 
 /** Says everything in the bar at the lower edge, one thing at a time. */
@@ -100,6 +103,7 @@ internal class KeysSigns(
         it.isPrivate = isPrivate
         it.onWord = ::tapWord
         it.onResult = taps::result
+        it.onEmpty = { fromMs, untilMs -> if (fromMs - keyAt >= KEY_MS) taps.empty(isHeld = untilMs - fromMs >= EMPTY_MS) }
     }
 
     // ---- The field ----
@@ -311,6 +315,7 @@ internal class KeysSigns(
 
         /** For so long after a key a touch is taken for part of typing. */
         const val KEY_MS = 200L
+        private const val EMPTY_MS = 500L
         private const val EXPLORED_MS = 8000L
 
         private fun mainTimer(): KeyTimer {

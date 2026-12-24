@@ -134,7 +134,7 @@ class CalibrationActivity : Activity(), KeyboardListener {
         }
 
         setContentView(root)
-        // Predictive Back on Android 13-16 (targetSdk=36) skips deprecated `onBackPressed()`:
+        // Predictive Back from Android 13 on skips deprecated `onBackPressed()`:
         // register `OnBackInvokedCallback` so swiping back always saves completed calibration words!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(

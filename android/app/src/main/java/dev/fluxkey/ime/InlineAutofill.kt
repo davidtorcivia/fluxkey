@@ -43,7 +43,7 @@ internal class InlineAutofill(
      * Puts the strip above [keyboard]. The strip outlives the input view, which the system replaces on
      * rotation: a suggestion can only be turned into a view once.
      */
-    fun wrap(keyboard: KeyboardCanvasView): View {
+    fun wrap(keyboard: View): View {
         (keyboard.parent as? ViewGroup)?.removeView(keyboard)
         applyTheme()
         return InlineSuggestionHost(context, strip, keyboard).also { host = it }

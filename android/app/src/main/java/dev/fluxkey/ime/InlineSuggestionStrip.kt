@@ -200,7 +200,7 @@ internal class InlineSuggestionStrip(context: Context, onClose: () -> Unit) : Li
 internal class InlineSuggestionHost(
     context: Context,
     private val strip: InlineSuggestionStrip,
-    private val keyboard: KeyboardCanvasView,
+    private val keyboard: View,
 ) : LinearLayout(context) {
     private var touching = false
     private var wantsStrip = !strip.isEmpty
@@ -265,9 +265,9 @@ internal class InlineSuggestionHost(
         if (strip.visibility == GONE) return
         // Next to the keys in one-handed mode, and clear of cutouts and side bars. Where the keys are is
         // only known once the keyboard has its size.
-        val dock = keyboard.keyLayout
-        val left = max(dock.dockLeft.toInt(), insetLeft)
-        val right = max(width - dock.dockRight.toInt(), insetRight)
+        val dock = (keyboard as? KeyboardCanvasView)?.keyLayout
+        val left = max(dock?.dockLeft?.toInt() ?: 0, insetLeft)
+        val right = max(if (dock == null) 0 else width - dock.dockRight.toInt(), insetRight)
         if (left == strip.paddingLeft && right == strip.paddingRight) return
         strip.setPadding(left, 0, right, 0)
         strip.measure(

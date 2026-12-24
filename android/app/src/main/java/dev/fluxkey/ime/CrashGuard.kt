@@ -42,6 +42,7 @@ internal object CrashGuard {
     private val trials = Unfinished("model_trial")
     private var shown = false
     private var opening = false
+    private var hasKeyFailed = false
     private val main = Handler(Looper.getMainLooper())
 
     // ---- The keyboard ----
@@ -88,6 +89,14 @@ internal object CrashGuard {
     fun onKeyboardUsed(app: Context) = orElse(Unit) {
         openings.end(app)
         store(app).edit().putLong(OPENED, System.currentTimeMillis()).apply()
+    }
+
+    /** What a real key or a swipe on the keys was to do has failed. The app gets the key, so the user can still type. */
+    fun onKeyFailed(app: Context, e: Exception): Unit = orElse(Unit) {
+        // Once is enough to look for it, and writing takes time that the next keys need.
+        if (hasKeyFailed) return
+        hasKeyFailed = true
+        CrashReport.note(app, Thread.currentThread(), e)
     }
 
     fun onKeyboardDestroyed(app: Context) = orElse(Unit) {

@@ -47,6 +47,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     var onWord: (Int) -> Unit = {}
     var onResult: (Int) -> Unit = {}
 
+    /** The bar was touched where it says nothing, from when until when. */
+    var onEmpty: (Long, Long) -> Unit = { _, _ -> }
+
     var mark: KeyMark? = null
         private set
     private var isMarkLocked = false
@@ -357,6 +360,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     private val box = RectF()
     private var pressed = NONE
 
+    /** The touch began on something, wherever it is now. */
+    private var isOnTarget = false
+
     /** The places that can be tapped, also for a screen reader. Results come after [RESULT]. */
     fun targets(): List<Int> = when (form) {
         BarForm.REST -> words.seen.toList()
@@ -395,12 +401,16 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> press(targetAt(event.x, event.y))
+            MotionEvent.ACTION_DOWN -> {
+                press(targetAt(event.x, event.y))
+                isOnTarget = pressed != NONE
+            }
             MotionEvent.ACTION_MOVE -> if (pressed != NONE && targetAt(event.x, event.y) != pressed) press(NONE)
             MotionEvent.ACTION_UP -> {
                 val target = pressed
                 press(NONE)
                 if (target != NONE) take(target)
+                else if (form == BarForm.REST && !isOnTarget && targetAt(event.x, event.y) == NONE) onEmpty(event.downTime, event.eventTime)
             }
             MotionEvent.ACTION_CANCEL -> press(NONE)
         }

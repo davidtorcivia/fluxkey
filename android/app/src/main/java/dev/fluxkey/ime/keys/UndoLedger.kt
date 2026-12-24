@@ -32,12 +32,14 @@ internal class Act(
 
         /** The opposite. */
         SPEECH_GONE,
+        SNIPPET,
     }
 
     val isCaseOnly: Boolean get() = old.equals(new, ignoreCase = true)
 
     /** Something went or came as it was, so what is typed next need not fit to it. */
-    val isWholeText: Boolean get() = kind == Kind.DELETION || kind == Kind.SPEECH || kind == Kind.SPEECH_GONE
+    val isWholeText: Boolean get() =
+        kind == Kind.DELETION || kind == Kind.SPEECH || kind == Kind.SPEECH_GONE || kind == Kind.SNIPPET
 
     override fun toString() = "$kind \"$old\" -> \"$new\""
 }

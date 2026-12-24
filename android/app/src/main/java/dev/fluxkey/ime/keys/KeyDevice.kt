@@ -37,8 +37,12 @@ internal class KeyDevice(
     val isBuiltInThere: Boolean
         get() = isBuiltInProven || hasBuiltIn ?: (builtIn() != null).also { hasBuiltIn = it }
 
+    /** The user wants the glass, until they press a letter again. */
+    var hasGivenWay = false
+        private set
+
     /** Real keys take the place of the glass. Another keyboard counts from its first letter. */
-    val isInUse: Boolean get() = isBuiltInThere || externalInUse != null
+    val isInUse: Boolean get() = !hasGivenWay && (isBuiltInThere || externalInUse != null)
 
     /** The keys can feel a thumb. Whether they tell us is another matter: see [PadSource.isSeen]. */
     fun surface(): InputDevice? = devices().firstOrNull(::isKeySurface)
@@ -51,8 +55,10 @@ internal class KeyDevice(
         if (isLetter && event.action == KeyEvent.ACTION_DOWN) {
             if (letters.isBuiltIn) {
                 isBuiltInProven = true
+                hasGivenWay = false
             } else if (event.deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD) {
                 externalInUse = event.deviceId
+                hasGivenWay = false
             }
         }
         val key = KeyIn(
@@ -106,6 +112,11 @@ internal class KeyDevice(
         known.clear()
         hasBuiltIn = null
         if (externalInUse?.let(find) == null) externalInUse = null
+    }
+
+    fun giveWay() {
+        externalInUse = null
+        hasGivenWay = true
     }
 
     fun fieldClosed() {

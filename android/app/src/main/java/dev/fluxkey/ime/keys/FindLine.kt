@@ -8,6 +8,9 @@ import dev.fluxkey.ime.FluxPrefs
 import dev.fluxkey.ime.quotedShort
 import kotlin.math.max
 
+/** What [FindLine.on] gave last. */
+internal enum class LineGift { LETTERS, SIGN, EMOJI, SNIPPET }
+
 /**
  * The line in which signs, emoji and snippets are found by their names. It knows nothing of the screen or the text field:
  * [on] says what is to be written, and [state] what is to be seen.
@@ -28,6 +31,9 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
 
     /** [state] is another one, though nothing was typed: the emoji have come. */
     var onChange: () -> Unit = {}
+
+    var gift = LineGift.LETTERS
+        private set
 
     val isOpen: Boolean get() = state != null
     val isEmpty: Boolean get() = state?.typed.isNullOrEmpty()
@@ -65,6 +71,7 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
             else -> return null
         }
         val typed = state?.typed.orEmpty()
+        gift = LineGift.LETTERS
         when (event) {
             LineEvent.Open -> open()
             LineEvent.Close -> close()
@@ -129,9 +136,14 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
 
     private fun use(typed: String, choice: Found): String {
         close()
+        gift = when (choice.id[0]) {
+            LineChoices.SNIPPET -> LineGift.SNIPPET
+            LineChoices.EMOJI -> LineGift.EMOJI
+            else -> LineGift.SIGN
+        }
         if (!isPrivate) {
             choices.remember(typed.lowercase(), choice.id)
-            if (choice.id[0] == LineChoices.EMOJI) prefs.recordRecentEmoji(choice.result.insert)
+            if (gift == LineGift.EMOJI) prefs.recordRecentEmoji(choice.result.insert)
         }
         return choice.result.insert
     }
