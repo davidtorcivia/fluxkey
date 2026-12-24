@@ -460,6 +460,22 @@ class KeysBarTest {
         }
     }
 
+    @Test fun `arrows are in the middle of their cells, and other signs stand on one line`() {
+        start()
+        open("arrow", found("a", "→", "←", "↔", "⇒", "↑", "↵", "∞", "≈", "°", "_"))
+        wait(400)
+        val picture = Bitmap.createBitmap(bar.width, bar.height, Bitmap.Config.ARGB_8888).also { bar.draw(Canvas(it)) }
+        val ground = picture.getPixel(bar.width / 2, bar.height - 2)
+        fun away(index: Int): Float {
+            val cell = middleOf(index)
+            val rows = (cell.top.toInt() + 1 until cell.bottom.toInt() - 1).filter { y -> (cell.left.toInt() until cell.right.toInt()).any { picture.getPixel(it, y) != ground } }
+            return (rows.first() + rows.last() + 1) / 2f - cell.centerY()
+        }
+        for (i in 1..8) assertEquals("$i", 0f, away(KeysBar.RESULT + i), 1.5f)
+        assertTrue("a degree is up", away(KeysBar.RESULT + 9) < -2 * density)
+        assertTrue("and an underscore down", away(KeysBar.RESULT + 10) > 2 * density)
+    }
+
     @Test fun `choices keep their places while the mark goes on`() {
         start()
         signs.choices(listOf("our", "out", "over"))

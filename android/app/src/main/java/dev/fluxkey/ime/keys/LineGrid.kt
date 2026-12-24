@@ -2,6 +2,7 @@ package dev.fluxkey.ime.keys
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import dev.fluxkey.ime.centeredBaseline
@@ -19,6 +20,7 @@ internal class LineGrid(private val density: Float, titleFace: Typeface, textFac
     private val caret = Paint()
     private val marker = Marker(density)
     private val box = RectF()
+    private val ink = Rect()
     private var textColor = 0
     private var quietColor = 0
 
@@ -158,9 +160,17 @@ internal class LineGrid(private val density: Float, titleFace: Typeface, textFac
             paint.textAlign = Paint.Align.CENTER
             // Signs are as clear as emoji, which have their own colours.
             paint.color = if (cell.index == state.chosen || cell.isSign) textColor else quietColor
-            canvas.drawText(cell.label, cell.rect.centerX(), paint.centeredBaseline(cell.rect.centerY()), paint)
+            canvas.drawText(cell.label, cell.rect.centerX(), baseline(cell), paint)
         }
         return isMoving
+    }
+
+    /** Arrows and the signs of mathematics have no line to stand on, and fonts put them where they like. */
+    private fun baseline(cell: Cell): Float {
+        val middle = cell.rect.centerY()
+        if (cell.type === picture || !cell.isSign || cell.label[0] !in '\u2190'..'\u22FF') return cell.type.centeredBaseline(middle)
+        cell.type.getTextBounds(cell.label, 0, cell.label.length, ink)
+        return middle - ink.exactCenterY()
     }
 
     companion object {
