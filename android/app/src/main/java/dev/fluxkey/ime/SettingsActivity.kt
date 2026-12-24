@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.Window
@@ -25,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import dev.fluxkey.ime.keys.Recorder
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -49,6 +51,8 @@ class SettingsActivity : Activity() {
         private set
     private lateinit var kit: Kit
     private lateinit var shell: SettingsShell
+    internal lateinit var quay: Quay
+        private set
 
     private class Entry(val route: Route, val arg: String?, var page: Page? = null, var state: Bundle? = null)
 
@@ -111,7 +115,8 @@ class SettingsActivity : Activity() {
             refresh()
         }
         kit.painted { paintWindow(window, it) }
-        setContentView(shell)
+        quay = Quay(shell, stage)
+        setContentView(quay)
 
         val routes = savedInstanceState?.getStringArray(STATE_ROUTES)
         if (routes == null) {
@@ -174,9 +179,14 @@ class SettingsActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        current().onFocus(hasFocus)
         // The system's keyboard picker is a dialog: closing it does not resume this activity.
         if (hasFocus) refresh()
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent) = current().onKey(event) || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent) = current().onPad(event) || super.dispatchGenericMotionEvent(event)
 
     override fun onDestroy() {
         recolor?.cancel()
@@ -206,8 +216,9 @@ class SettingsActivity : Activity() {
         current().onShown()
     }
 
-    /** Leaves the current page; false on the main one. */
+    /** Leaves the current page, or something on it; false on the main one. */
     internal fun back(): Boolean {
+        if (current().onBack()) return true
         if (stack.size < 2) return false
         closeKeyboard()
         val from = stack.removeAt(stack.lastIndex).page!!
@@ -244,9 +255,9 @@ class SettingsActivity : Activity() {
         // Only a keyboard shown whole says anything a screen reader user cannot hear from the settings.
         preview.importantForAccessibility = if (page.pane == Pane.ABOVE) View.IMPORTANT_FOR_ACCESSIBILITY_YES else View.IMPORTANT_FOR_ACCESSIBILITY_NO
         main.removeCallbacks(clearAway)
-        for (parent in listOf(shell.pages, shell.slot)) for (i in parent.childCount - 1 downTo 0) {
+        for (parent in listOf(shell.pages, shell.slot, quay.slot)) for (i in parent.childCount - 1 downTo 0) {
             val v = parent.getChildAt(i)
-            if (v !== page.view && v !== page.slot && (!moves || v !== from?.view && v !== from?.slot)) {
+            if (!page.owns(v) && (!moves || from?.owns(v) != true)) {
                 v.animate().cancel()
                 parent.removeViewAt(i)
             }
@@ -258,6 +269,7 @@ class SettingsActivity : Activity() {
         if (moves) main.postDelayed(takeTouches, SettingsShell.USABLE_AFTER_MS)
         shell.pages.show(page.view)
         page.slot?.let { if (it.parent == null) shell.slot.addView(it) }
+        page.dock?.let { if (it.parent == null) quay.slot.addView(it) }
         page.view.requestFocus()
         page.view.onScrolled()
         for (v in page.fading) {
@@ -283,10 +295,12 @@ class SettingsActivity : Activity() {
     /** Takes away what has left. */
     private val clearAway = Runnable {
         val page = current()
-        for (parent in listOf(shell.pages, shell.slot)) for (i in parent.childCount - 1 downTo 0) {
-            if (parent.getChildAt(i).let { it !== page.view && it !== page.slot }) parent.removeViewAt(i)
+        for (parent in listOf(shell.pages, shell.slot, quay.slot)) for (i in parent.childCount - 1 downTo 0) {
+            if (!page.owns(parent.getChildAt(i))) parent.removeViewAt(i)
         }
     }
+
+    private fun Page.owns(v: View) = v === view || v === slot || v === dock
 
     private fun fadeBack(show: Boolean, animate: Boolean) {
         val back = shell.back
@@ -441,7 +455,7 @@ class SettingsActivity : Activity() {
     )
 
     /** Runs [job] off the main thread and hands its result to [then] if the settings are still open. */
-    private fun <T> background(job: () -> T, then: (T) -> Unit) {
+    internal fun <T> background(job: () -> T, then: (T) -> Unit) {
         io.execute {
             val result = job()
             runOnUiThread { if (!isDestroyed) then(result) }
@@ -491,6 +505,15 @@ class SettingsActivity : Activity() {
         REQ_CRASH_REPORT,
     )
 
+    internal fun pickRecording() = pick(
+        Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "fluxkey-keys.txt")
+        },
+        REQ_RECORDING,
+    )
+
     /** Tells [then] whether there is a crash to report. */
     internal fun lookForCrash(then: (Boolean) -> Unit) = background({ CrashReport.isDue(applicationContext) }, then)
 
@@ -524,6 +547,9 @@ class SettingsActivity : Activity() {
             REQ_IMPORT_BACKUP -> FileWork.import(this, uri, io)
             REQ_IMPORT_MODEL -> FileWork.importModel(this, uri, io)
             REQ_CRASH_REPORT -> FileWork.saveReport(this, uri, io)
+            REQ_RECORDING -> background({ Recorder.export(applicationContext, uri) }) {
+                showMessage(if (it) "Recording saved" else "The file could not be written.")
+            }
             REQ_AUTO_BACKUP -> {
                 if (!AutoBackup.choose(this, uri)) showMessage("FluxKey may not keep a file there. Choose another place.")
                 refresh()
@@ -543,7 +569,7 @@ class SettingsActivity : Activity() {
     internal fun showMessage(text: String, action: String?, onGone: (() -> Unit)? = null, onAction: () -> Unit) {
         hideMessage()
         onMessageGone = onGone
-        val bar = MessageBar(Kit(this, palette), text, action, shell.messageInset) {
+        val bar = MessageBar(Kit(this, palette), text, action, current().dock?.let { if (stage.beside) null else it.height } ?: shell.messageInset) {
             onMessageGone = null
             hideMessage()
             onAction()
@@ -578,6 +604,7 @@ class SettingsActivity : Activity() {
         private const val REQ_IMPORT_MODEL = 103
         private const val REQ_CRASH_REPORT = 104
         private const val REQ_AUTO_BACKUP = 105
+        private const val REQ_RECORDING = 106
         private const val STATE_ROUTES = "routes"
         private const val STATE_ARGS = "args"
         private const val STATE_PAGE = "page"
