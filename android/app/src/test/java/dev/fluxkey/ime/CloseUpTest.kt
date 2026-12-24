@@ -210,6 +210,9 @@ class CloseUpTest {
         val before = camera()
         touch("Typing")
         after(32)
+        // While the clock is held, Robolectric draws no frames for Android 16, and nothing would ever be clean.
+        a.preview.keyboard.run { draw(android.graphics.Canvas(android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888))) }
+        assertFalse(a.preview.keyboard.isDirty)
         val drawn = drawings
         val size = a.preview.width to a.preview.height
         val seen = HashSet<List<Float>>()
@@ -276,6 +279,9 @@ class CloseUpTest {
         layOut()
         assertAt(halfway)
         assertEquals("FluxKey", a.title.toString())
+        // Nor does it fade anything then.
+        ShadowChoreographer.setPaused(false)
+        layOut()
         after(1000)
         layOut()
         assertAt(home)
