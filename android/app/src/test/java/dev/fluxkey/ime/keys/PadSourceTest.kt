@@ -80,11 +80,11 @@ class PadSourceTest {
     fun `samples in between are read`() {
         // Seen without them, the thumb jumps, and that is no swipe.
         send(MotionEvent.ACTION_DOWN, 700f, 300f, 0)
-        val move = motion(MotionEvent.ACTION_MOVE, 680f, 300f, 2)
-        for (t in 4..28L step 2) move.addBatch(1_000_000 + t, 700f - 10 * t, 300f, 1f, 1f, 0)
+        val move = motion(MotionEvent.ACTION_MOVE, 676f, 300f, 2)
+        for (t in 4..28L step 2) move.addBatch(1_000_000 + t, 700f - 12 * t, 300f, 1f, 1f, 0)
         timer.moveTo(1_000_028)
         source.onMotion(move)
-        send(MotionEvent.ACTION_UP, 410f, 300f, 29)
+        send(MotionEvent.ACTION_UP, 360f, 300f, 29)
         timer.moveTo(1_000_200)
         assertEquals(listOf(Swipe.LEFT), done)
     }
@@ -98,14 +98,14 @@ class PadSourceTest {
 
     @Test
     fun `without a field the app scrolls`() {
-        for (field in listOf(KeyFieldKind.NONE, KeyFieldKind.KEYS)) {
+        for ((from, field) in listOf(0L to KeyFieldKind.NONE, 1000L to KeyFieldKind.KEYS)) {
             board.field = field
-            assertFalse(send(MotionEvent.ACTION_DOWN, 700f, 300f, 0))
+            assertFalse(send(MotionEvent.ACTION_DOWN, 700f, 300f, from))
             // A touch belongs to whoever got its beginning.
             board.field = KeyFieldKind.TEXT
-            assertFalse(send(MotionEvent.ACTION_MOVE, 500f, 300f, 50))
-            assertFalse(send(MotionEvent.ACTION_UP, 400f, 300f, 100))
-            timer.moveTo(1_000_300)
+            assertFalse(send(MotionEvent.ACTION_MOVE, 500f, 300f, from + 50))
+            assertFalse(send(MotionEvent.ACTION_UP, 400f, 300f, from + 100))
+            timer.moveTo(1_000_300 + from)
         }
         assertTrue(done.isEmpty())
         assertTrue("but we know that the keys can feel", source.isSeen)

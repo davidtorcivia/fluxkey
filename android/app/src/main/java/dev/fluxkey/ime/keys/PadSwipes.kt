@@ -238,7 +238,8 @@ internal class PadSwipes(
         val ms = maxOf(endMs - startMs, 1)
         var least = (if (isAcross) PadLimits.ACROSS else PadLimits.ALONG) * reach
         if (lastKeyMs > startMs - PadLimits.AFTER_KEY_MS) least *= PadLimits.AFTER_KEY
-        if (main < least || main < PadLimits.STRAIGHT * side || ms > PadLimits.MAX_MS || main < PadLimits.MIN_SPEED * ms) return null
+        if (main < least || main < PadLimits.STRAIGHT * side) return null
+        if (ms > PadLimits.MAX_MS || main < PadLimits.MIN_SPEED * ms) return null
         return if (isAcross) {
             if (dx < 0) Swipe.LEFT else Swipe.RIGHT
         } else {

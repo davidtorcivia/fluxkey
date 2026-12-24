@@ -402,7 +402,11 @@ internal class KeyRouter(
                 waiting += Waiting(key, press, howShift, isAlt)
                 return true
             }
-            writeWaiting()
+            if (waiting.isNotEmpty()) {
+                // A key that goes to the app could overtake what is written first.
+                writeWaiting()
+                return write(key, press = null, howShift, isAlt)
+            }
         }
         return write(key, press, howShift, isAlt)
     }

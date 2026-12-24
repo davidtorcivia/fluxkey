@@ -32,8 +32,8 @@ class KeyRouterRandomTest {
             listOf("left shift", "left", "recent", "back key", "tab", "volume", "fn")
 
         private val meta: Int
-            get() = if (!hasMeta) 0 else down.keys.sumOf {
-                when (it) {
+            get() = if (!hasMeta) 0 else down.keys.fold(0) { bits, name ->
+                bits or when (name) {
                     Keys.SHIFT, "left shift" -> KeyEvent.META_SHIFT_ON
                     Keys.ALT -> KeyEvent.META_ALT_ON
                     Keys.SYM -> KeyEvent.META_SYM_ON
@@ -102,13 +102,14 @@ class KeyRouterRandomTest {
         /** Whatever happened, a moment later the keys write again. */
         fun checkNothingSticks(seed: Int) {
             if (hasMeta) down.clear()
-            timer.moveTo(timer.nowMs + KeyTimes.LOST + 1)
+            timer.moveTo(timer.nowMs + if (hasMeta) 500 else KeyTimes.LOST + 1)
             assertEquals("seed $seed: something still waits", 0, timer.count)
             board.field = KeyFieldKind.TEXT
             if (board.isLineOpen) board.line(LineEvent.Close)
             board.isSpeaking = false
-            // A lock that is on the screen may stay until the word ends.
-            for (name in listOf(Keys.SPACE, "a")) {
+            // The first letter tells what is not down any more. A lock may stay until the word ends.
+            for (name in listOf("b", Keys.SPACE, "a")) {
+                timer.moveTo(timer.nowMs + 60)
                 send(name, true)
                 timer.moveTo(timer.nowMs + 60)
                 send(name, false)

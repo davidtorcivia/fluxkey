@@ -17,8 +17,8 @@ class KeyRouterTest {
     private val held = HashSet<String>()
 
     private val meta: Int
-        get() = if (!hasMeta) 0 else held.sumOf {
-            when (it) {
+        get() = if (!hasMeta) 0 else held.fold(0) { bits, name ->
+            bits or when (name) {
                 Keys.SHIFT, "left shift" -> KeyEvent.META_SHIFT_ON
                 Keys.ALT -> KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
                 Keys.SYM -> KeyEvent.META_SYM_ON
@@ -621,6 +621,9 @@ class KeyRouterTest {
         speak()
         assertTrue(tap("a"))
         expect("talk false, a")
+        // The space is written, so the letter has to go the same way.
+        tap("d"); down(Keys.SYM, 40); down(Keys.SPACE, 40); assertTrue(down("i", 40))
+        expect("space, i")
     }
 
     @Test

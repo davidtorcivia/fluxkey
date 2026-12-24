@@ -28,7 +28,8 @@ internal fun inputDevice(
     set("setSources", sources)
     set("setExternal", isExternal)
     set("setKeyboardType", if (isAlphabetic) InputDevice.KEYBOARD_TYPE_ALPHABETIC else InputDevice.KEYBOARD_TYPE_NONE)
-    if (isVirtual) set("setIsVirtualDevice", true)
+    // Before Android 17 the number alone says so.
+    if (isVirtual && type.methods.any { it.name == "setIsVirtualDevice" }) set("setIsVirtualDevice", true)
     val range = type.methods.first { it.name == "addMotionRange" }
     width?.let { range.invoke(builder, MotionEvent.AXIS_X, sources, 0f, it, 0f, 0f, 0f) }
     height?.let { range.invoke(builder, MotionEvent.AXIS_Y, sources, 0f, it, 0f, 0f, 0f) }
