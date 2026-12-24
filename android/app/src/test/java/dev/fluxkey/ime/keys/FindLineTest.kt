@@ -58,6 +58,8 @@ class FindLineTest {
             yeah 👍 ok 👌 thankyou 🙏 ty 🙏 thx 🙏 np 👍 plusone 👍 +1 👍 paper 📄 shock 😱 storm ⛈️ rainy 🌧️ sofa 🛋️ work 💻 sea 🌊 call 📞 date 📅
             idk 🤷 gn 😴 wine 🍷 water 💧 hungry 😋 win 🏆 scared 😱 hope 🤞 he ❤️ eu 🇪🇺 cop ©
             lock 🔒 time ⏰ time ⏰ music 🎶 flag 🚩 usa 🇺🇸 uk 🇬🇧 shrug 🤷 icecream 🍦 milk 🥛 bag 👜 light 💡 dance 💃 money 💰 note 🎶
+            korea 🇰🇷 chilli 🌶️ chili 🌶️ chips 🍟 tax 🧾 taxi 🚕 grass 🌿 hail 🌨️ price 🏷️ salary 💰 error ❌ wifi 📶 download ⬇️ upload ⬆️
+            busy 📅 motorbike 🏍️ temperature 🌡️ rolleyes 🙄
         """.trim().split(Regex("\\s+")).chunked(2)
         assertTrue("${wanted.size}", wanted.size > 140)
         val wrong = wanted.mapNotNull { (name, sign) -> find(name).firstOrNull().let { if (it == sign) null else "$name: $it, not $sign" } }
