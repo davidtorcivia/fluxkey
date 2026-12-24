@@ -102,17 +102,24 @@ class PressTest {
         assertEquals("McZorb", word("mczorb").committed)
         assertEquals("McZorb" to "mczorb", engine.revertAndLearn())
         assertEquals(setOf("mczorb"), words().map { it.first }.toSet())
-        engine.takeBackLearning()
+        val lesson = engine.newestLesson()
+        engine.takeBackLearning(lesson - 1)
+        assertEquals("another one", setOf("mczorb"), words().map { it.first }.toSet())
+        engine.takeBackLearning(lesson)
         assertEquals(before, words())
-        engine.takeBackLearning()
+        engine.takeBackLearning(lesson)
         assertEquals(before, words())
     }
 
     @Test
     fun `a word that is gone is learned without the capital of the keyboard`() {
-        engine.learnLate("London", isByHand = false)
-        engine.learnLate("Zylka", isByHand = false)
-        engine.learnLate("Mirko", isByHand = true)
+        engine.learnLate("London", "", isByHand = false)
+        engine.learnLate("Zylka", "", isByHand = false)
+        engine.learnLate("Mirko", "", isByHand = true)
         assertEquals(setOf("London", "zylka", "Mirko"), words().map { it.first }.toSet())
+        engine.learnLate("quikc", "quick", isByHand = true)
+        engine.rejectLate("yo ucan", "you can")
+        assertEquals(setOf("quikc" to "quick", "yo ucan" to "you can"), engine.brainInspector().anti.map { it.raw to it.rejected }.toSet())
+        assertEquals(4, words().size)
     }
 }

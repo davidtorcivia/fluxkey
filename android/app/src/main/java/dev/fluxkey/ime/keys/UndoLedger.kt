@@ -12,6 +12,10 @@ internal class Act(
     val timeMs: Long,
     /** What the same key has put behind it. */
     var own: String = "",
+    /** Swipe Down has put it back, so what the engine knows about it is the word as it was typed. */
+    val wasPutBack: Boolean = false,
+    /** The word that was deleted was still being typed. */
+    val wasOpen: Boolean = false,
 ) {
     enum class Kind {
         CORRECTION,
@@ -54,9 +58,6 @@ internal class Act(
  */
 internal data class Found(val later: String, val wordsSince: Int, val isMidWord: Boolean, val isRightBehind: Boolean)
 
-/** What Swipe Up taught the engine about [typed], to forget exactly that again. */
-internal class Lesson(val typed: String, val rejected: String, val isNewWord: Boolean, val isNewRejection: Boolean)
-
 /**
  * What Swipe Up can take back, the newest last. Each act knows the text around it and finds itself there again, so that
  * nobody has to count what is typed after it. What does not look as expected stays as it is.
@@ -67,7 +68,8 @@ internal class UndoLedger {
      * that was being typed.
      */
     class Undone(val act: Act, val was: String, val now: String, val open: String) {
-        var lesson: Lesson? = null
+        /** The number of what Swipe Up taught the engine with it. */
+        var lesson: Long? = null
     }
 
     private val acts = ArrayDeque<Act>()
@@ -87,22 +89,29 @@ internal class UndoLedger {
     }
 
     /**
-     * A key made [new] of [old], and [before] ends with that and [end]. Not kept if it does not. With other capitals it is
-     * the app that changed them.
+     * A key made [new] of [old], and [before] ends with that and [end]. Not kept if it does not, and then this returns
+     * false. With other capitals it is the app that changed them.
      */
-    fun addChange(kind: Act.Kind, before: String, old: String, new: String, end: String, timeMs: Long, own: String = end) {
+    fun addChange(
+        kind: Act.Kind, before: String, old: String, new: String, end: String, timeMs: Long, own: String = end,
+    ): Boolean {
         val from = before.length - end.length - new.length
-        if (from < 0 || !isAt(before, from, new + end, ignoreCase = true)) return
+        if (from < 0 || !isAt(before, from, new + end, ignoreCase = true)) return false
         add(Act(kind, before.take(from).takeLast(PLACE), old, before.substring(from, from + new.length), timeMs, own))
+        return true
     }
 
     /** [text] was deleted, and [before] is left: more than [PLACE] characters, or all there is. */
-    fun addDeletion(text: String, before: String, timeMs: Long) {
+    fun addDeletion(text: String, before: String, timeMs: Long, wasOpen: Boolean = false) {
         // "one [two ]" and "one[ two] " are the same, but the space before it may still go.
         val hasBothSpaces = before.isNotEmpty() && isSpace(before.last()) && isSpace(text.last()) && !text.isBlank()
-        val place = if (hasBothSpaces) before.dropLast(1) else before
+        // "saw[.] today": the space behind the mark stays.
+        val keepsSpace = before.length > 1 && isSpace(before.last()) && isWordChar(before[before.length - 2]) &&
+            text.none { isWordChar(it) || isSpace(it) }
+        val place = if (hasBothSpaces || keepsSpace) before.dropLast(1) else before
         val old = if (hasBothSpaces) before.last() + text.dropLast(1) else text
-        add(Act(Act.Kind.DELETION, place.takeLast(PLACE), old, "", timeMs, own = if (hasBothSpaces) " " else ""))
+        val own = if (hasBothSpaces || keepsSpace) " " else ""
+        add(Act(Act.Kind.DELETION, place.takeLast(PLACE), old, "", timeMs, own, wasOpen = wasOpen))
     }
 
     /** Knows [act] from an earlier visit to this place, unless it is here already. */
@@ -216,7 +225,7 @@ internal class UndoLedger {
     fun putBack(nowMs: Long) {
         val act = undone.removeLast().act
         if (act.kind == Act.Kind.SPEECH || act.kind == Act.Kind.SPEECH_GONE) acts.removeLast()
-        acts += Act(act.kind, act.place, act.old, act.new, nowMs, act.own)
+        acts += Act(act.kind, act.place, act.old, act.new, nowMs, act.own, wasPutBack = true, act.wasOpen)
     }
 
     /** The app may have sent the text and emptied the field. Then nothing may come back that would fit in there. */

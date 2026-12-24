@@ -45,6 +45,16 @@ fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
 
+/// Swipe Up takes back about as many changes.
+const MAX_LESSONS: usize = 16;
+
+/// What was known about a word `before` the user taught it, and how it stands in the text since then.
+struct Lesson {
+    id: u64,
+    before: Taught,
+    word: String,
+}
+
 /// Deferred brain observation: only persisted into PersonalBrain once the word survives
 /// without being deleted, backspaced, or rewritten (prevents saving partial/typo fragments!).
 #[derive(Debug, Clone)]
@@ -133,9 +143,9 @@ pub struct FluxKeyEngine {
     /// The newest word if the user went back to change it. What they type in its place says what was
     /// wrong with it.
     taken_back: Option<TakenBack>,
-    /// What was known about the word that the user taught last, and how it stands in the text. None once anything
-    /// else was learned.
-    before_taught: Option<(Taught, String)>,
+    /// What the user taught, the newest last. Empty once anything else was learned.
+    lessons: Vec<Lesson>,
+    newest_lesson: u64,
     /// What the language model gets to see. Stays empty in private fields.
     before: TextBefore,
     pub model: ModelLink,
@@ -185,7 +195,8 @@ impl FluxKeyEngine {
             edited_stands: false,
             deleted_slots: Vec::with_capacity(10),
             taken_back: None,
-            before_taught: None,
+            lessons: Vec::new(),
+            newest_lesson: 0,
             before: TextBefore::default(),
             model: ModelLink::default(),
             incognito: false,
@@ -208,7 +219,7 @@ impl FluxKeyEngine {
         self.edited_obs = None;
         self.deleted_slots.clear();
         self.taken_back = None;
-        self.before_taught = None;
+        self.lessons.clear();
         self.before.set("");
         self.post(false);
         // Learning may have been interrupted before it flagged the change.
@@ -337,7 +348,7 @@ impl FluxKeyEngine {
     pub fn install_brain(&mut self, snapshot: BrainSnapshot) {
         let from_1_10 = snapshot.from_1_10;
         self.brain.install(snapshot, &mut self.spatial);
-        self.before_taught = None;
+        self.lessons.clear();
         if from_1_10 {
             // Learned from use because that lexicon lacked them. This one knows how they are written.
             let listed = |key: &str, word: &str| {
@@ -407,7 +418,9 @@ impl FluxKeyEngine {
     /// Lock out ALL personal learning (`session_cache`, n-grams, stats, spatial)
     /// when inside password or `IME_FLAG_NO_PERSONALIZED_LEARNING` incognito fields!
     pub fn set_incognito(&mut self, incognito: bool) {
-        self.before_taught = None;
+        if incognito != self.incognito {
+            self.lessons.clear();
+        }
         if incognito && !self.incognito {
             // Set the flag before learning the last public word: if that panicked, the private field
             // must not be left with learning still enabled.
@@ -624,7 +637,7 @@ impl FluxKeyEngine {
     }
 
     pub fn remove_anti_correction(&mut self, raw: &str, rejected: &str) -> bool {
-        self.before_taught = None;
+        self.lessons.clear();
         self.brain.remove_anti_correction(raw, rejected)
     }
 
@@ -848,7 +861,10 @@ impl FluxKeyEngine {
             if obs.counted {
                 return;
             }
-            self.before_taught = None;
+            // The word that was taught belongs to its lesson.
+            if !self.lessons.iter().any(|lesson| lesson.word.eq_ignore_ascii_case(&obs.word)) {
+                self.lessons.clear();
+            }
             let corrected = !obs.raw_literal.eq_ignore_ascii_case(&obs.word);
             let unknown_literal = !self.is_learnable(&obs.raw_literal)
                 && !self.lexicon.misspellings.contains_key(&alpha_key(&obs.raw_literal));
@@ -890,7 +906,7 @@ impl FluxKeyEngine {
     /// corrected like that. Any other word may be right for them next time.
     fn learn_swipe(&mut self, obs: &PendingBrainObs) {
         let Some(from) = &obs.swiped_from else { return };
-        self.before_taught = None;
+        self.lessons.clear();
         if obs.word.eq_ignore_ascii_case(&obs.raw_literal) {
             self.brain.record_anti_correction(&obs.raw_literal, from, obs.prev1.as_deref());
         } else {
@@ -1022,7 +1038,7 @@ impl FluxKeyEngine {
         if raw.strip_suffix("'s").is_some_and(|stem| old.word.eq_ignore_ascii_case(stem)) {
             return false;
         }
-        self.before_taught = None;
+        self.lessons.clear();
         self.brain.doubt_learned(&old.word);
         let same_keys = raw.eq_ignore_ascii_case(&old.raw_literal);
         if same_keys {
@@ -1044,7 +1060,7 @@ impl FluxKeyEngine {
         }
         let alpha = alpha_key(&wanted);
         if picked_up_casing(&alpha, &self.lexicon, &self.brain).is_some() {
-            self.before_taught = None;
+            self.lessons.clear();
             let casing = self.common_spelling(&alpha).unwrap_or(wanted);
             let listed = self.lexicon.lookup_alpha(&alpha).is_some_and(|found| found.1 == casing);
             self.brain.set_casing(&alpha, &casing, listed);
@@ -1370,16 +1386,25 @@ impl FluxKeyEngine {
     /// The user taught something about `typed`, by their own hand, and now `word` stands there. Never in private fields.
     fn teach(&mut self, typed: &str, word: &str, change: impl FnOnce(&mut PersonalBrain)) {
         if !self.incognito {
-            self.before_taught = Some((self.brain.taught(typed), word.to_string()));
+            if self.lessons.len() == MAX_LESSONS {
+                self.lessons.remove(0);
+            }
+            self.newest_lesson += 1;
+            self.lessons.push(Lesson { id: self.newest_lesson, before: self.brain.taught(typed), word: word.to_string() });
             change(&mut self.brain);
         }
     }
 
-    /// The user takes back what they taught last, which is what all calls that say so learn by the user's own hand:
-    /// their words, spellings and rejected corrections are exactly as they were before. Nothing happens if anything
-    /// else was learned since.
-    pub fn take_back_learning(&mut self) {
-        let Some((before, word)) = self.before_taught.take() else { return };
+    /// The number of what the user taught last, which is what all calls that say so learn by the user's own hand.
+    /// The numbers grow. 0 if there is nothing, or if anything else was learned since.
+    pub fn newest_lesson(&self) -> u64 {
+        self.lessons.last().map_or(0, |lesson| lesson.id)
+    }
+
+    /// The user takes back the [`Self::newest_lesson`]: their words, spellings and rejected corrections are exactly
+    /// as they were before. Nothing happens if `id` is another one.
+    pub fn take_back_learning(&mut self, id: u64) {
+        let Some(Lesson { before, word, .. }) = self.lessons.pop_if(|lesson| lesson.id == id) else { return };
         // It does not stand there any more either.
         let is_gone = |obs: &mut PendingBrainObs| obs.word.eq_ignore_ascii_case(&word);
         self.pending_obs.take_if(is_gone);
@@ -1452,17 +1477,17 @@ impl FluxKeyEngine {
             return;
         }
         let by_hand = if is_typed { self.decoder.typed_by_hand(&self.spatial) } else { word.to_string() };
-        self.learn_as_typed(word, &by_hand);
+        self.learn_as_typed(word, &by_hand, None);
     }
 
-    fn learn_as_typed(&mut self, typed: &str, by_hand: &str) {
+    fn learn_as_typed(&mut self, typed: &str, by_hand: &str, rejected: Option<&str>) {
         let word = self.without_auto_capital(typed, by_hand);
-        self.teach(typed, typed, |brain| brain.learn_word(&word, None, None));
+        self.teach(typed, typed, |brain| brain.learn_word(&word, rejected, None));
     }
 
-    /// The user wants `word` as it stands in the text, but the engine no longer has it at hand. Without `is_by_hand`
-    /// the keyboard made its first letter a capital, or all of them.
-    pub fn learn_late(&mut self, word: &str, is_by_hand: bool) {
+    /// The user wants `word` as it stands in the text and not `rejected`, which can be empty, but the engine no longer
+    /// has it at hand. Without `is_by_hand` the keyboard made its first letter a capital, or all of them.
+    pub fn learn_late(&mut self, word: &str, rejected: &str, is_by_hand: bool) {
         let is_upper = |c: &u8| c.is_ascii_uppercase();
         let two_capitals = word.as_bytes().split_at_checked(2).is_some_and(|(front, rest)| {
             front.iter().all(is_upper) && !rest.is_empty() && !rest.iter().any(is_upper)
@@ -1474,11 +1499,16 @@ impl FluxKeyEngine {
         }
         let first = word.chars().next().map_or(0, char::len_utf8);
         let auto = if is_by_hand { 0 } else if has_lower(word) { first } else { word.len() };
-        self.learn_as_typed(word, &format!("{}{}", word[..auto].to_ascii_lowercase(), &word[auto..]));
+        self.learn_as_typed(word, &format!("{}{}", word[..auto].to_ascii_lowercase(), &word[auto..]), Some(rejected));
+    }
+
+    /// `typed`, which can be two words, was not to become `rejected`. For when the engine no longer has it at hand.
+    pub fn reject_late(&mut self, typed: &str, rejected: &str) {
+        self.teach(typed, typed, |brain| brain.record_anti_correction(typed, rejected, None));
     }
 
     pub fn forget_word_explicit(&mut self, word: &str) -> bool {
-        self.before_taught = None;
+        self.lessons.clear();
         self.brain.forget_word(word)
     }
 

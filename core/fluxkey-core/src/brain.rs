@@ -74,6 +74,7 @@ pub struct UnknownWord {
 pub struct Taught {
     pub typed: String,
     learned: Option<LearnedWord>,
+    unknown: Option<UnknownWord>,
     rejected: Vec<((String, String, u64), f32)>,
 }
 
@@ -422,6 +423,7 @@ impl PersonalBrain {
         Taught {
             typed: typed.to_string(),
             learned: self.learned_words.get(&alpha_key(typed)).cloned(),
+            unknown: self.unknown_words.get(&alpha_key(typed)).cloned(),
             rejected: rejected.map(|(rule, &penalty)| (rule.clone(), penalty)).collect(),
         }
     }
@@ -429,6 +431,10 @@ impl PersonalBrain {
     /// Everything about that word is as it was `before`.
     pub fn restore_taught(&mut self, before: Taught) {
         let key = alpha_key(&before.typed);
+        match before.unknown {
+            Some(word) => self.unknown_words.insert(key.clone(), word),
+            None => self.unknown_words.remove(&key),
+        };
         match before.learned {
             Some(word) => self.learned_words.insert(key, word),
             None => self.learned_words.remove(&key),

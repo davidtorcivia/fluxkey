@@ -589,7 +589,7 @@ fn what_the_user_taught_last_can_be_taken_back() {
     let nothing = |_: &mut Typist| {};
     // What is typed, what the user does then, and the word that this is about.
     type Do = fn(&mut Typist);
-    let ways: [(Do, Do, &str); 10] = [
+    let ways: [(Do, Do, &str); 12] = [
         (|t| drop(t.word("quikc")), up, "quikc"),
         (|t| drop(t.word("mczorb")), up, "mczorb"),
         (|t| drop(t.word("THe")), up, "THe"),
@@ -598,8 +598,10 @@ fn what_the_user_taught_last_can_be_taken_back() {
         (|t| drop(t.text("yo ucan sleep")), up_later, "yo ucan"),
         (|t| drop(with_second_look(t)), up_later, ""),
         (nothing, |t| t.e.learn_word_explicit("McZorb"), "mczorb"),
-        (nothing, |t| t.e.learn_late("Quikc", false), "quikc"),
-        (nothing, |t| t.e.learn_late("THe", true), "THe"),
+        (nothing, |t| t.e.learn_late("Quikc", "", false), "quikc"),
+        (nothing, |t| t.e.learn_late("THe", "", true), "THe"),
+        (nothing, |t| t.e.learn_late("quikc", "quick", true), "quikc"),
+        (nothing, |t| t.e.reject_late("yo ucan", "you can"), "yo ucan"),
     ];
     for (i, (typed, teach, word)) in ways.into_iter().enumerate() {
         for taught_before in [false, true] {
@@ -614,13 +616,14 @@ fn what_the_user_taught_last_can_be_taken_back() {
             let before = taught(&t);
             teach(&mut t);
             assert_ne!(taught(&t), before, "{i}");
-            t.e.take_back_learning();
+            let lesson = t.e.newest_lesson();
+            t.e.take_back_learning(lesson);
             assert_eq!(taught(&t), before, "{i}");
             // The way it was typed is not in the text any more, so nothing of it is learned later.
             t.e.flush_pending_observation();
             assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "{i}");
             assert!(t.e.brain.unknown_words.get(word).is_none_or(|u| u.kept == 0), "{i}");
-            t.e.take_back_learning();
+            t.e.take_back_learning(lesson);
             assert!(taught(&t).0.len() == before.0.len() && taught(&t).1 == before.1, "only once: {i}");
         }
     }
@@ -633,7 +636,7 @@ fn a_second_look_that_stands_again_does_not_count_for_the_word_before_it() {
     let uses = |t: &Typist| t.e.brain.session_cache.get(&old).map(|c| format!("{c:?}"));
     let before = uses(&t);
     t.e.take_back_previous().unwrap();
-    t.e.take_back_learning();
+    t.e.take_back_learning(t.e.newest_lesson());
     t.e.flush_pending_observation();
     assert_eq!(uses(&t), before);
 }
@@ -642,11 +645,15 @@ fn a_second_look_that_stands_again_does_not_count_for_the_word_before_it() {
 fn only_the_newest_learning_is_taken_back() {
     let mut t = Typist::new();
     t.e.learn_word_explicit("zorbix");
+    let first = t.e.newest_lesson();
     t.e.learn_word_explicit("mczorb");
-    t.e.take_back_learning();
-    t.e.take_back_learning();
+    let second = t.e.newest_lesson();
+    t.e.take_back_learning(first);
+    assert_eq!(taught(&t).0.len(), 2);
+    t.e.take_back_learning(second);
+    t.e.take_back_learning(second);
     assert_eq!(taught(&t).0.len(), 1);
-    t.e.take_back_learning();
+    t.e.take_back_learning(0);
     assert!(t.e.brain.learned_words.contains_key("zorbix"));
 
     // Something else was learned since: a word that stayed, one that was forgotten, one in a file.
@@ -665,20 +672,71 @@ fn only_the_newest_learning_is_taken_back() {
     for other in others {
         t.e.learn_word_explicit("mczorb");
         let count = t.e.brain.learned_words["mczorb"].count;
+        let lesson = t.e.newest_lesson();
         other(&mut t);
-        t.e.take_back_learning();
+        assert_eq!(t.e.newest_lesson(), 0);
+        t.e.take_back_learning(lesson);
         assert_eq!(t.e.brain.learned_words["mczorb"].count, count);
     }
 
     let mut t = Typist::new();
     t.e.learn_word_explicit("quikc");
+    let lesson = t.e.newest_lesson();
     t.e.set_incognito(true);
-    t.e.learn_late("zylka", true);
-    t.e.take_back_learning();
+    t.e.learn_late("zylka", "", true);
+    assert_eq!(t.e.newest_lesson(), 0);
+    t.e.take_back_learning(lesson);
     t.e.set_incognito(false);
-    t.e.take_back_learning();
+    t.e.take_back_learning(lesson);
     assert!(t.e.brain.learned_words.contains_key("quikc"));
     assert!(!t.e.brain.learned_words.contains_key("zylka"));
+}
+
+#[test]
+fn lessons_are_taken_back_one_after_the_other() {
+    let mut t = Typist::new();
+    t.text("a quikc wrold");
+    let nothing = taught(&t);
+    t.e.revert_and_learn_last().unwrap();
+    let (first, one) = (t.e.newest_lesson(), taught(&t));
+    t.e.take_back_previous().unwrap();
+    let second = t.e.newest_lesson();
+    assert!(second > first && taught(&t) != one);
+    t.e.take_back_learning(second);
+    assert_eq!(taught(&t), one);
+    // The word belongs to its lesson, also once it is finished for good.
+    t.e.flush_pending_observation();
+    assert_eq!(t.e.newest_lesson(), first);
+    t.e.take_back_learning(first);
+    assert_eq!(taught(&t), nothing);
+    assert!(!t.e.brain.unknown_words.contains_key("wrold"));
+    assert_eq!(t.fresh().word("wrold").committed, "world");
+
+    // The first words are kept once there are many.
+    let mut t = Typist::new();
+    for i in 0..40 {
+        t.e.learn_word_explicit(&"zy".repeat(i + 1));
+    }
+    for _ in 0..40 {
+        t.e.take_back_learning(t.e.newest_lesson());
+    }
+    let left = taught(&t).0.len();
+    assert!((1..40).contains(&left), "{left}");
+}
+
+#[test]
+fn a_correction_that_is_gone_is_rejected_like_one_that_is_there() {
+    let mut t = Typist::new();
+    t.word("quikc");
+    t.e.revert_and_learn_last().unwrap();
+    let mut late = Typist::new();
+    late.e.learn_late("quikc", "quick", true);
+    assert_eq!(taught(&t), taught(&late));
+    let mut late = Typist::new();
+    late.e.reject_late("yo ucan", "you can");
+    assert_eq!(taught(&late).0, Vec::<String>::new());
+    late.text("yo ucan");
+    assert_eq!(late.finished().join(" "), "yo ucan");
 }
 
 #[test]
@@ -698,7 +756,7 @@ fn a_word_that_is_gone_is_learned_like_one_that_is_there() {
         ("\u{c9}t\u{e9}", false, "\u{c9}t\u{e9}"),
     ] {
         let mut t = Typist::new();
-        t.e.learn_late(word, is_by_hand);
+        t.e.learn_late(word, "", is_by_hand);
         let learned: Vec<&str> = t.e.brain.learned_words.values().map(|w| w.canonical.as_str()).collect();
         assert_eq!(learned.join(" "), want, "{word}");
         assert!(t.e.brain.learned_words.values().all(|w| w.pinned));
@@ -713,11 +771,11 @@ fn a_word_that_is_gone_is_learned_like_one_that_is_there() {
         }
         t.e.learn_word_explicit(word);
         let mut late = Typist::new();
-        late.e.learn_late(word, false);
+        late.e.learn_late(word, "", false);
         assert_eq!(taught(&t), taught(&late));
     }
     let mut t = Typist::new();
-    t.e.learn_late("THe", true);
+    t.e.learn_late("THe", "", true);
     assert_eq!(t.word("THe").committed, "THe");
     assert_eq!(t.word("the").committed, "the");
 }

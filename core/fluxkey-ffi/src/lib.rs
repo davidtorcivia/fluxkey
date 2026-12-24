@@ -748,11 +748,35 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeLearnLate(
     _cls: jclass,
     handle: jlong,
     word: jstring,
+    rejected: jstring,
     is_by_hand: jboolean,
 ) {
     let w = from_jstring(env, word);
+    let r = from_jstring(env, rejected);
     let is_by_hand = is_by_hand != JNI_FALSE;
-    with_engine(handle, (), |eng| eng.learn_late(&w, is_by_hand));
+    with_engine(handle, (), |eng| eng.learn_late(&w, &r, is_by_hand));
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeRejectLate(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    typed: jstring,
+    rejected: jstring,
+) {
+    let t = from_jstring(env, typed);
+    let r = from_jstring(env, rejected);
+    with_engine(handle, (), |eng| eng.reject_late(&t, &r));
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeNewestLesson(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jlong {
+    with_engine(handle, 0, |eng| eng.newest_lesson() as jlong)
 }
 
 #[no_mangle]
@@ -760,8 +784,9 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeTakeBackLe
     _env: *mut JNIEnv,
     _cls: jclass,
     handle: jlong,
+    id: jlong,
 ) {
-    with_engine(handle, (), |eng| eng.take_back_learning());
+    with_engine(handle, (), |eng| eng.take_back_learning(id as u64));
 }
 
 #[no_mangle]
