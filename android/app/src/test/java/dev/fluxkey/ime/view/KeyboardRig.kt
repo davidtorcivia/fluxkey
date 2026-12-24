@@ -27,6 +27,9 @@ class RecordingListener : KeyboardListener {
     val events = ArrayList<String>()
     var onShift: () -> Unit = {}
 
+    /** What only the finger notices. */
+    val felt = ArrayList<String>()
+
     /** Everything except the per-touch haptic hook, layout pushes and mode notifications. */
     val edits: List<String> get() = events.filterNot { it == "keyDown" || it == "layout" || it.startsWith("mode ") }
 
@@ -55,7 +58,9 @@ class RecordingListener : KeyboardListener {
     override fun onHudPillTap() { events += "hudPill" }
     override fun onModeChanged(newMode: KeyboardMode) { events += "mode $newMode" }
     override fun onLetterLayoutChanged(chars: String, rects: FloatArray) { events += "layout" }
-    override fun onFanTick() {}
+    override fun onFanTick() { felt += "tick" }
+    override fun onSearchDelete() { felt += "delete" }
+    override fun onSearchUndo() { felt += "undo" }
     override fun onKeyTouchDown() { events += "keyDown" }
     override fun onOneHandedModeChanged(mode: Int) { events += "oneHanded $mode" }
     override fun onVoiceKey() { events += "voice" }

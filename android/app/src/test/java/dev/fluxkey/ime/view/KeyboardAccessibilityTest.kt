@@ -77,8 +77,9 @@ class KeyboardAccessibilityTest {
 
     private fun KeyboardRig.ids(): List<Int> = childIds(node(View.NO_ID)!!)
 
+    /** The matches of the emoji search are in a list of their own. */
     private fun KeyboardRig.find(label: String): Int =
-        ids().firstOrNull { node(it)!!.contentDescription == label }
+        ids().flatMap { listOf(it) + childIds(node(it)!!) }.firstOrNull { node(it)!!.contentDescription == label }
             ?: error("no node \"$label\" in ${ids().map { node(it)!!.contentDescription }}")
 
     private fun KeyboardRig.perform(id: Int, action: Int) = view.accessibilityNodeProvider.performAction(id, action, null)
@@ -358,6 +359,75 @@ class KeyboardAccessibilityTest {
         assertEquals("pizza, first result: pizza", announcements().last())
         rig.click("pizza")
         assertEquals(listOf("emoji \uD83C\uDF55"), rig.listener.edits)
+    }
+
+    @Test
+    fun everyMatchOfTheSearchIsReachable() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
+        val rig = rig()
+        rig.view.setMode(KeyboardMode.EMOJI)
+        rig.click("Search emoji")
+        for (c in "face") rig.click(c.toString())
+        val search = rig.view.emojiSearch
+        val list = rig.find("Results")
+        assertFalse(rig.perform(list, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        assertFalse(rig.perform(list, AccessibilityNodeInfo.ACTION_CLICK))
+        val origin = IntArray(2).also(rig.view::getLocationOnScreen)
+        val bounds = Rect()
+        val seen = LinkedHashSet<Int>()
+        do {
+            assertTrue(rig.node(list)!!.isScrollable)
+            for (id in childIds(rig.node(list)!!)) {
+                seen += id
+                // The finger finds what the reader names there.
+                rig.node(id)!!.getBoundsInScreen(bounds)
+                sink.events.clear()
+                rig.hover(MotionEvent.ACTION_HOVER_ENTER, bounds.exactCenterX() - origin[0], bounds.exactCenterY() - origin[1])
+                val entered = sink.events.single { it.eventType == AccessibilityEvent.TYPE_VIEW_HOVER_ENTER }
+                assertEquals(rig.node(id)!!.contentDescription, entered.contentDescription)
+                rig.hover(MotionEvent.ACTION_HOVER_EXIT, 0f, 0f)
+            }
+            sink.events.clear()
+        } while (rig.perform(list, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD).also {
+                assertEquals(it, sink.events.any { e -> e.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED })
+            }
+        )
+        assertEquals(search.results.size, seen.size)
+        assertTrue(rig.perform(list, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD))
+        while (rig.perform(list, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) Unit
+        val last = search.results.last()
+        assertTrue(rig.perform(seen.last(), AccessibilityNodeInfo.ACTION_CLICK))
+        assertEquals(listOf("emoji $last"), rig.listener.edits)
+        assertNull(rig.node(list))
+    }
+
+    @Test
+    fun aSwipeToTheNextCategoryIsSpoken() {
+        EmojiCatalog.load(RuntimeEnvironment.getApplication().assets)
+        val rig = rig()
+        rig.view.setMode(KeyboardMode.EMOJI)
+        rig.click("Smileys")
+        val cell = childIds(rig.node(rig.ids().first { rig.node(it)!!.isScrollable })!!).first()
+        assertTrue(rig.perform(cell, AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS))
+        sink.events.clear()
+        rig.down(rig.x(0.8f), 130f * rig.dp)
+        rig.swipe(0, -80f * rig.dp)
+        rig.up()
+        assertEquals("People", announcements().single())
+        assertEquals("People", rig.node(rig.ids().first { rig.node(it)!!.isSelected })!!.contentDescription)
+        assertNull("the focus left with the page", rig.view.accessibilityNodeProvider.findFocus(AccessibilityNodeInfo.FOCUS_ACCESSIBILITY))
+        assertTrue(sink.events.any { it.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED })
+        val grid = rig.node(rig.ids().first { rig.node(it)!!.isScrollable })!!
+        assertEquals("waving hand", rig.node(childIds(grid).first())!!.contentDescription)
+        // A swipe that turns nothing says nothing.
+        rig.idle(300)
+        sink.events.clear()
+        rig.down(rig.x(0.5f), 130f * rig.dp)
+        rig.swipe(0, -15f * rig.dp)
+        rig.idle(200)
+        rig.swipe(0, 1f, steps = 2)
+        rig.up()
+        assertEquals(emptyList<String>(), announcements())
     }
 
     @Test

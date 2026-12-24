@@ -203,7 +203,7 @@ object EmojiCatalog {
     }.trimEnd()
 
     const val VARIANT_COLUMNS = 6
-    private const val MAX_RESULTS = 24
+    private const val MAX_RESULTS = 100
     private const val UNRANKED = 9999
     private const val ZERO_WIDTH_JOINER = 0x200D
     private const val EMOJI_VARIATION = '\uFE0F'
