@@ -2073,6 +2073,7 @@ open class FluxKeyImeServiceTest {
     }
 
     @Test fun `a letter that comes before the keyboard is shown stays in its word`() {
+        startClean()
         val info = field(TEXT or CAP_SENTENCES).apply { fieldId = 7 }
         ed = FakeEditor(app, "", queued)
         info.initialSelStart = 0
@@ -2081,10 +2082,14 @@ open class FluxKeyImeServiceTest {
         type("t")
         ime.onStartInputView(info, false)
         settle()
+        assertEquals(0 to 1, ed.composingStart to ed.composingEnd)
+        assertEquals(ShiftMode.LOWER, kv.shiftMode)
         type("eh ")
         assertEquals("The |", ed.toString())
         undo()
         assertEquals("Teh |", ed.toString())
+        // The engine still knew that the capital was not the user's.
+        assertEquals(listOf("teh"), learnedWords())
     }
 
     @Test fun `a word is over if the text is another when the keyboard is shown`() {
@@ -2099,6 +2104,19 @@ open class FluxKeyImeServiceTest {
 
     // --- A physical keyboard comes or goes
 
+    @Test fun `the editor takes the keys that the keyboard leaves`() {
+        fun key(code: Int, meta: Int = 0) = ed.key(KeyEvent(0, 0, KeyEvent.ACTION_DOWN, code, 0, meta))
+        open(text = "so| no")
+        assertTrue(key(KeyEvent.KEYCODE_A) && key(KeyEvent.KEYCODE_B, KeyEvent.META_SHIFT_ON))
+        assertEquals("soaB| no", ed.toString())
+        key(KeyEvent.KEYCODE_DEL)
+        key(KeyEvent.KEYCODE_DPAD_LEFT)
+        key(KeyEvent.KEYCODE_ENTER)
+        assertEquals("so\n|a no", ed.toString())
+        assertFalse(key(KeyEvent.KEYCODE_SHIFT_LEFT) || key(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON))
+        assertEquals("so\n|a no", ed.toString())
+    }
+
     private fun Configuration.withKeyboard() = Configuration(this).apply {
         keyboard = Configuration.KEYBOARD_QWERTY
         hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_NO
@@ -2106,9 +2124,10 @@ open class FluxKeyImeServiceTest {
         navigation = Configuration.NAVIGATION_TRACKBALL
     }
 
-    /** The system reads this from method.xml. */
-    private fun handleKeyboardChanges() {
-        val changes = ActivityInfo.CONFIG_KEYBOARD or ActivityInfo.CONFIG_KEYBOARD_HIDDEN or ActivityInfo.CONFIG_NAVIGATION
+    /** The system reads this from method.xml, from Android 12 on. */
+    private fun setHandledChanges(sdk: Int) {
+        val keyboard = ActivityInfo.CONFIG_KEYBOARD or ActivityInfo.CONFIG_KEYBOARD_HIDDEN or ActivityInfo.CONFIG_NAVIGATION
+        val changes = if (sdk < Build.VERSION_CODES.S) 0 else keyboard
         val tracker = ReflectionHelpers.getField<Any>(ime, "mConfigTracker")
         ReflectionHelpers.setField(tracker, "mHandledConfigChanges", changes)
         ReflectionHelpers.callInstanceMethod<Any>(tracker, "onBindInput", ReflectionHelpers.ClassParameter.from(Resources::class.java, ime.resources))
@@ -2126,9 +2145,9 @@ open class FluxKeyImeServiceTest {
     }
 
     @Test fun `a physical keyboard ends no word`() {
-        handleKeyboardChanges()
         // Before Android 12 the system starts all over on every change that it is told of.
         for (sdk in listOf(Build.VERSION.SDK_INT, 30)) {
+            setHandledChanges(sdk)
             val real = Build.VERSION.SDK_INT
             open(text = "so ")
             type("te")

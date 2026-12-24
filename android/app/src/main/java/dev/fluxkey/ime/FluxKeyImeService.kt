@@ -1407,17 +1407,12 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val boundaryIdx = before.length - matchLen
         if (boundaryIdx > 0 && before[boundaryIdx - 1].isLetterOrDigit()) return
         val changedBefore = slot.retroNew != null && icBridge.endsWithWord(before, "${slot.retroNew} ${slot.word}$trailing")
-        lastAction = LastAction.CommittedWord(slot.word, slot.raw, trailing, changedBefore, isAsTyped = !changedBefore && slot.word == slot.raw)
-        // Swipe Up can take it back even if the user has been elsewhere.
-        val old = slot.retroOld
-        val new = slot.retroNew
-        val isBefore = changedBefore && old != null && new != null
-        val place = before.take(boundaryIdx).let { if (isBefore) it.dropLast(new!!.length + 1) else it }
-        if (slot.word != slot.raw) {
-            val placeThen = if (isBefore) "$place$old " else place
-            ledger.addIfUnknown(Act(Act.Kind.CORRECTION, placeThen.takeLast(UndoLedger.PLACE), slot.raw, before.substring(boundaryIdx, boundaryIdx + slot.word.length), 0L))
+        val isAsTyped = !changedBefore && slot.word == slot.raw
+        lastAction = LastAction.CommittedWord(slot.word, slot.raw, trailing, changedBefore, isAsTyped = isAsTyped)
+        if (!isAsTyped) {
+            val word = before.substring(boundaryIdx, boundaryIdx + slot.word.length)
+            noteOldCorrection(slot, before.take(boundaryIdx), word, changedBefore)
         }
-        if (isBefore) ledger.addIfUnknown(Act(Act.Kind.WORD_BEFORE, place.takeLast(UndoLedger.PLACE), old!!, new!!, 0L, wordCount(slot.word)))
         if (showHud && slot.alts.isNotEmpty()) {
             currentHudAction = HudAction.CycleCandidate
             notices.choices(slot.word, slot.alts)
@@ -1430,6 +1425,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val length = slot.word.length + (slot.retroNew?.length ?: 0) + 4
         val before = ic?.getTextBeforeCursor(length, 0)?.toString() ?: return
         syncLastActionFromText(before, showHud)
+    }
+
+    /** The user is back at a corrected word, so Swipe Up can take that back. [word] stands behind [before]. */
+    private fun noteOldCorrection(slot: LastSlotInfo, before: String, word: String, changedBefore: Boolean) {
+        val old = slot.retroOld.takeIf { changedBefore }
+        val new = slot.retroNew
+        val place = if (old != null && new != null) before.dropLast(new.length + 1) else before
+        if (slot.word != slot.raw) {
+            val placeThen = if (old != null) "$place$old " else place
+            ledger.addIfUnknown(Act(Act.Kind.CORRECTION, placeThen.takeLast(UndoLedger.PLACE), slot.raw, word, 0L))
+        }
+        if (old != null && new != null) {
+            ledger.addIfUnknown(Act(Act.Kind.WORD_BEFORE, place.takeLast(UndoLedger.PLACE), old, new, 0L, wordCount(slot.word)))
+        }
     }
 
     override fun onSwipeLeftDeleteWord() {
