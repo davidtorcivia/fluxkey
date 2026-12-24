@@ -489,7 +489,8 @@ private class TypingPage(host: SettingsActivity) : Page(host, "Typing") {
 }
 
 private class GesturesPage(host: SettingsActivity) : Page(host, "Gestures") {
-    private val gestures = Gesture.all(prefs.quickFlickNumbers, prefs.minimal3Row)
+    private val hasKeys = hasBuiltInKeys()
+    private val gestures = Gesture.all(prefs.quickFlickNumbers, prefs.minimal3Row, hasKeys)
 
     /** At first the keys of the first gesture, so that playing it takes the camera nowhere. */
     private var framing: (KeyStage) -> Frame = { stage ->
@@ -509,6 +510,11 @@ private class GesturesPage(host: SettingsActivity) : Page(host, "Gestures") {
     init {
         sample.fitTo(gestures.flatMap { listOf(it.before, it.after) })
         add(kit.gap(6))
+        if (hasKeys) {
+            val list = kit.Rows()
+            for ((keys, effect) in Gesture.WITH_KEYS) list.addView(kit.row(keys, effect, Kit.DENSE_ROW))
+            add(list)
+        }
         add(kit.slider("Swipe distance", 18..52, 30, { prefs.swipeThresholdDp }, say = { if (it < 26) "Short" else if (it <= 36) "Medium" else "Long" }) {
             prefs.swipeThresholdDp = it
             showDistance()

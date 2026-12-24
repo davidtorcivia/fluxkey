@@ -77,7 +77,7 @@ internal class ModelPage(host: SettingsActivity) : Page(host, "Language model") 
     }
 }
 
-/** Holding the emoji key to dictate, and the two files that needs. */
+/** Holding the emoji key to dictate, or two of the phone's own keys, and the two files that needs. */
 internal class VoicePage(host: SettingsActivity) : Page(host, "Voice typing") {
     override val crop = Crops::voice
 
@@ -101,6 +101,7 @@ internal class VoicePage(host: SettingsActivity) : Page(host, "Voice typing") {
         })
         add(links("TinyASR" to VoiceModel.ASR_PAGE, "Silero VAD" to VoiceModel.VAD_PAGE))
 
+        val how = (if (hasBuiltInKeys()) "Hold Sym and Space, and speak." else "Hold the emoji key and speak.") + " The sound stays on this phone."
         kit.synced {
             val state = VoiceDownloader.state
             val installed = VoiceModel.isInstalled(host)
@@ -111,8 +112,8 @@ internal class VoicePage(host: SettingsActivity) : Page(host, "Voice typing") {
                 crashed -> "Turned off because FluxKey crashed."
                 off -> "Off until you use your settings again."
                 VoiceModel.isBroken(host) -> "The installed files did not work. Download them again."
-                installed -> "Hold the emoji key and speak. The sound stays on this phone. Installed, 39 MB."
-                else -> "Hold the emoji key and speak. The sound stays on this phone."
+                installed -> "$how Installed, 39 MB."
+                else -> how
             }
             tryAgain.visibility = visible(crashed)
             button.visibility = visible(state.active || !installed && !off)

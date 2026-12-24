@@ -54,12 +54,14 @@ class SettingsKeysTest {
         needEngine()
         BrainStore::class.java.getDeclaredField("instance").apply { isAccessible = true }.set(null, null)
         installKeyboard(enabled = true, current = true)
+        plugIn(3, "keys", isExternal = false, type = InputDevice.KEYBOARD_TYPE_ALPHABETIC)
         prefs.realKeysUsed = true
         Recorder.current = null
     }
 
     @After fun tearDown() {
         finish()
+        ShadowInputManager.reset()
         Recorder.current = null
         ValueAnimator::class.java.getMethod("setDurationScale", Float::class.java).invoke(null, 1f)
     }
@@ -90,9 +92,11 @@ class SettingsKeysTest {
         return a.dispatchKeyEvent(KeyEvent(now, now, action, code, 0, 0, 0, scan))
     }
 
-    private fun press(code: Int, scan: Int = 0) {
+    private fun press(code: Int, scan: Int = 0, ms: Long = 0) {
+        val down = SystemClock.uptimeMillis()
         key(code, scan)
-        key(code, scan, KeyEvent.ACTION_UP)
+        SystemClock.sleep(ms)
+        a.dispatchKeyEvent(KeyEvent(down, down + ms, KeyEvent.ACTION_UP, code, 0, 0, 0, scan))
         a.settle()
     }
 
@@ -131,9 +135,12 @@ class SettingsKeysTest {
         shadowOf(app.getSystemService(Context.INPUT_SERVICE) as InputManager).addInputDevice(device)
     }
 
+    private fun unplug() = shadowOf(app.getSystemService(Context.INPUT_SERVICE) as InputManager).removeInputDevice(3)
+
     // ---- The way there ----
 
     @Test fun `the page is only offered to who has real keys`() {
+        unplug()
         prefs.realKeysUsed = false
         start()
         assertNull(a.find("Keys"))
@@ -147,13 +154,13 @@ class SettingsKeysTest {
     }
 
     @Test fun `a keyboard with letters is enough, built in or not`() {
+        unplug()
         prefs.realKeysUsed = false
         assertFalse(hasRealKeys(prefs))
         plugIn(4, "gpio-keys", isExternal = false, type = InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC)
         assertFalse("volume keys are no keyboard", hasRealKeys(prefs))
         plugIn(5, "keys", isExternal = false, type = InputDevice.KEYBOARD_TYPE_ALPHABETIC)
         assertTrue(hasRealKeys(prefs))
-        ShadowInputManager.reset()
     }
 
     @Test fun `the picture lies at the lower edge, and nothing is lost under it`() {
@@ -168,6 +175,46 @@ class SettingsKeysTest {
             after(50)
             val last = IntArray(2).also(a.find("Record 20 sentences")!!::getLocationInWindow)[1] + a.find("Record 20 sentences")!!.height
             assertTrue("$window: $last under ${at[1]}", last <= at[1] || at[0] + picture.width <= IntArray(2).also(page::getLocationInWindow)[0] + 1)
+            finish()
+        }
+    }
+
+    @Test fun `a keyboard with a cable is not shown as one it is not, and offers what it can`() {
+        unplug()
+        plugIn(9, "Desk", isExternal = true, type = InputDevice.KEYBOARD_TYPE_ALPHABETIC)
+        prefs.keySurfaceSeen = true
+        start("Keys")
+        assertTrue("a picture of other keys", a.shownViews().none { it is KeysPicture })
+        for (name in listOf("Hold a letter", "Swipe length", "Record 20 sentences")) assertNull(name, a.find(name))
+        assertTrue(a.shownText(), "Right Alt" in a.shownText())
+        press(KeyEvent.KEYCODE_B, 48)
+        a.tap("Sym key")
+        press(403, 251)
+        assertEquals(251, prefs.symKey)
+        assertTrue(a.shownText(), "Fn" in a.shownText() && "Right Alt" !in a.shownText())
+    }
+
+    @Test fun `the ways to speak and to find signs are those of the keys that are there`() {
+        start("Voice typing")
+        assertTrue("Hold Sym and Space, and speak." in a.shownText())
+        finish()
+        start("Gestures")
+        val rows = a.shownText().lines()
+        assertEquals(listOf("Sym", "Find signs and emoji", "Hold Sym and Space", "Speak", "Alt and Backspace", "Delete a word", "Hold the empty bar", "Keyboard on the screen"),
+            rows.dropWhile { it != "Sym" }.take(8))
+        for (name in listOf("Hold 123", "Hold shift", "Hold return")) assertNull(name, a.find(name))
+        assertNotNull(a.find("Swipe up"))
+        a.tap("Swipe down")
+        finish()
+        unplug()
+        for (isPluggedIn in listOf(false, true)) {
+            if (isPluggedIn) plugIn(9, "Desk", isExternal = true, type = InputDevice.KEYBOARD_TYPE_ALPHABETIC)
+            start("Voice typing")
+            assertTrue("Hold the emoji key and speak." in a.shownText())
+            finish()
+            start("Gestures")
+            assertNull(a.find("Sym"))
+            for (name in listOf("Hold 123", "Hold shift", "Hold return")) assertNotNull(name, a.find(name))
             finish()
         }
     }
@@ -255,6 +302,23 @@ class SettingsKeysTest {
         assertTrue(bar.performAccessibilityAction(AccessibilityAction.ACTION_SET_PROGRESS.id, args))
         assertEquals(60, prefs.keySwipePercent)
         assertTrue("Short" in a.shownText())
+    }
+
+    @Test fun `the usual swipe is in the middle, and one that was longer stays until the slider is moved`() {
+        prefs.keySurfaceSeen = true
+        start("Keys")
+        fun bar() = a.find("Swipe length") as SeekBar
+        assertEquals(bar().max, bar().progress * 2)
+        assertTrue("Medium" in a.shownText())
+        finish()
+        prefs.keySwipePercent = 170
+        start("Keys")
+        assertEquals(170, prefs.keySwipePercent)
+        assertEquals(bar().max, bar().progress)
+        assertTrue("Long" in a.shownText())
+        bar().performAccessibilityAction(AccessibilityAction.ACTION_SET_PROGRESS.id, Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, 60f) })
+        assertEquals(120, prefs.keySwipePercent)
+        assertTrue("Long" in a.shownText())
     }
 
     // ---- The picture ----
@@ -459,7 +523,6 @@ class SettingsKeysTest {
         val about = Recorder.about(app)
         assertTrue(about, "device 5 touchPad" in about && "range 5 AXIS_X source 0x100008 from 0.0 to 1079.0" in about)
         assertTrue(about, "device 6 external" in about && "someone" !in about)
-        ShadowInputManager.reset()
     }
 
     @Test fun `the page works in any window and theme, also while recording`() {

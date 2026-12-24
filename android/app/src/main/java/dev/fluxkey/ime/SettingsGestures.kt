@@ -35,8 +35,8 @@ internal class Gesture(
         private fun letter(c: Char): (KeySpec) -> Boolean = { it.action == KeyAction.LETTER && it.label[0] == c }
         private fun action(a: KeyAction): (KeySpec) -> Boolean = { it.action == a }
 
-        /** Those the current layout has the keys for. */
-        fun all(flickNumbers: Boolean, threeRows: Boolean) = listOf(
+        /** Those the current layout has the keys for, and that a phone with keys of its own still needs. */
+        fun all(flickNumbers: Boolean, threeRows: Boolean, hasKeys: Boolean = false) = listOf(
             Gesture("Swipe left", "Delete a word", Motion.SWIPE, "see you soon|", "see you |", dx = -1, at = letter('j')),
             Gesture("Swipe right", "Correct and add a space", Motion.SWIPE, "see you tomorow|", "see you tomorrow |", dx = 1, at = letter('f')),
             Gesture("Swipe down", "Try the next correction", Motion.SWIPE, "it was out |", "it was our |", dy = 1, at = letter('g')),
@@ -51,9 +51,18 @@ internal class Gesture(
             Gesture("Hold 123", "Symbols until you let go", Motion.HOLD, "100|", "100|", at = action(KeyAction.MODE_SYMBOLS_1)),
             Gesture("Hold shift", "Caps lock", Motion.HOLD, "well |", "well DONE|", at = action(KeyAction.SHIFT)),
             Gesture("Hold return", "One hand", Motion.HOLD, "good morning|", "good morning|", at = action(KeyAction.ENTER)),
-        ).filter { gesture -> !threeRows || NOT_IN_THREE_ROWS.none(gesture.at) }
+        ).filter { gesture -> !(threeRows && NOT_IN_THREE_ROWS.any(gesture.at)) && !(hasKeys && ON_REAL_KEYS.any(gesture.at)) }
 
         private val NOT_IN_THREE_ROWS = listOf(KeyAction.SPACE, KeyAction.SHIFT, KeyAction.DOT).map { KeySpec("", "", it, 1f) }
+        private val ON_REAL_KEYS = listOf(KeyAction.MODE_SYMBOLS_1, KeyAction.SHIFT, KeyAction.ENTER).map { KeySpec("", "", it, 1f) }
+
+        /** What the phone's own keys do. Swipes on them mean what they mean on glass. */
+        val WITH_KEYS = listOf(
+            "Sym" to "Find signs and emoji",
+            "Hold Sym and Space" to "Speak",
+            "Alt and Backspace" to "Delete a word",
+            "Hold the empty bar" to "Keyboard on the screen",
+        )
     }
 }
 
