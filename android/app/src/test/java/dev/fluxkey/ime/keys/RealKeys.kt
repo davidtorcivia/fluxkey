@@ -84,6 +84,9 @@ internal class RealKeys(private val ime: () -> FluxKeyImeService, private val ed
 
     // The surface of the keys
 
+    /** Where its touches come in. */
+    var door: (MotionEvent) -> Boolean = { ime().onGenericMotionEvent(it) }
+
     fun swipe(swipe: Swipe) = when (swipe) {
         Swipe.LEFT -> slide(-300f, 0f)
         Swipe.RIGHT -> slide(300f, 0f)
@@ -106,7 +109,7 @@ internal class RealKeys(private val ime: () -> FluxKeyImeService, private val ed
     fun touch(action: Int, x: Float, y: Float, startMs: Long): Boolean {
         val event = MotionEvent.obtain(startMs, SystemClock.uptimeMillis(), action, x, y, 1f, 1f, 0, 1f, 1f, 77, 0)
         event.source = InputDevice.SOURCE_TOUCHPAD
-        return ime().onGenericMotionEvent(event).also { event.recycle() }
+        return door(event).also { event.recycle() }
     }
 }
 

@@ -150,6 +150,7 @@ internal object Keys {
         "fn" to (403 to 251), "fn as ctrl" to (KeyEvent.KEYCODE_CTRL_LEFT to 251),
         "left" to (KeyEvent.KEYCODE_DPAD_LEFT to 105), "esc" to (KeyEvent.KEYCODE_ESCAPE to 1),
         "volume" to (KeyEvent.KEYCODE_VOLUME_UP to 115), "red" to (KeyEvent.KEYCODE_UNKNOWN to 249),
+        "speech" to (KeyEvent.KEYCODE_DICTATE to 319),
         "home" to (KeyEvent.KEYCODE_HOME to 102),
     )
 

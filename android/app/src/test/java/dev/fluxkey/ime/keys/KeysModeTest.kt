@@ -1,5 +1,6 @@
 package dev.fluxkey.ime.keys
 
+import android.content.Context
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -15,6 +16,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import androidx.autofill.inline.Renderer
 import dev.fluxkey.ime.CAP_SENTENCES
+import dev.fluxkey.ime.CrashGuard
 import dev.fluxkey.ime.FakeEditor
 import dev.fluxkey.ime.FluxKeyImeService
 import dev.fluxkey.ime.FluxPrefs
@@ -37,6 +39,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.util.ReflectionHelpers
+import java.lang.reflect.Proxy
+import java.util.concurrent.CompletableFuture
 
 /** Real keys from their events to the bar, in the real service. */
 class KeysModeTest : ServiceRig() {
@@ -133,6 +137,38 @@ class KeysModeTest : ServiceRig() {
         assertEquals("The |", ed.toString())
         keys.swipe(Swipe.UP)
         assertEquals("Teh |", ed.toString())
+    }
+
+    @Test fun `the bar is asked for with the first key, and once`() {
+        val asked = ArrayList<String>()
+        val ops = Class.forName("com.android.internal.inputmethod.IInputMethodPrivilegedOperations")
+        val proxy = Proxy.newProxyInstance(ops.classLoader, arrayOf(ops)) { _, method, args ->
+            asked += method.name
+            args?.filterIsInstance<CompletableFuture<Any?>>()?.forEach { it.complete(null) }
+            null
+        }
+        val privileged = ReflectionHelpers.getField<Any>(ime, "mPrivOps")
+        ReflectionHelpers.callInstanceMethod<Any>(privileged, "set", ReflectionHelpers.ClassParameter(ops, proxy))
+        haveKeys()
+        open()
+        for (c in "hel") {
+            letter(c)
+            keys.idle()
+        }
+        assertEquals(1, asked.count { it.startsWith("showMySoftInput") })
+    }
+
+    @Test fun `some phones tell only the window what a thumb does`() {
+        haveKeys()
+        open(text = "so ")
+        type("teh ")
+        val window = ime.window!!.window!!.decorView
+        assertTrue(window.isFocusableInTouchMode)
+        keys.door = window::dispatchGenericMotionEvent
+        keys.swipe(Swipe.UP)
+        assertEquals("so teh |", ed.toString())
+        ime.keys.empty(isHeld = true)
+        assertFalse(window.isFocusableInTouchMode)
     }
 
     @Test fun `without a field all keys are the app's`() {
@@ -596,17 +632,25 @@ class KeysModeTest : ServiceRig() {
 
     @Test fun `plain letters in safe mode`() {
         val guard = Class.forName("dev.fluxkey.ime.CrashGuard")
-        val basic = guard.getDeclaredField("basic").apply { isAccessible = true }
-        basic.setBoolean(null, true)
+        val guarded = guard.getDeclaredField("INSTANCE").get(null)
+        val level = { to: Int ->
+            guard.getDeclaredMethod("trip", Context::class.java, Int::class.java).apply { isAccessible = true }.invoke(guarded, app, to)
+        }
+        FluxPrefs(app).holdLetter = HoldLetter.SIGN
+        level(CrashGuard.BASIC)
         try {
-            startClean()
-            basic.setBoolean(null, true)
+            stopService()
+            startService()
+            assertTrue(CrashGuard.basic)
             haveKeys()
             open(text = "so ")
-            type("teh McDonald ")
-            assertTrue("$ed", ed.toString().endsWith("McDonald |"))
+            type("McDonald it ")
+            assertEquals("so McDonald it |", ed.toString())
+            sym()
+            tap("back key")
+            assertEquals("so McDonald it |", ed.toString())
         } finally {
-            basic.setBoolean(null, false)
+            level(CrashGuard.NORMAL)
         }
     }
 
@@ -639,7 +683,7 @@ class KeysModeTest : ServiceRig() {
         val router: KeyRouter = part("router")
         val moment = KeyRouter::class.java.getDeclaredField("moment").apply { isAccessible = true }
         val real = moment.get(router)
-        moment.set(router, java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(KeyMoment::class.java)) { _, _, _ -> error("broken") })
+        moment.set(router, Proxy.newProxyInstance(javaClass.classLoader, arrayOf(KeyMoment::class.java)) { _, _, _ -> error("broken") })
         assertFalse(keys.press("h"))
         assertEquals("so teh|", ed.toString())
         assertEquals("the word was finished first", -1, ed.composingStart)
