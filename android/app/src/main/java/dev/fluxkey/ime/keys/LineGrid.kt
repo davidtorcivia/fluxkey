@@ -166,6 +166,7 @@ internal class LineGrid(private val density: Float, titleFace: Typeface, textFac
     companion object {
         /** Two rows of eight, or all in one where the screen is wide. */
         const val MOST = 16
+        const val ROW_OF = 8
         const val TYPED = 30f
         const val START = 12f
         private const val LAST = 4f

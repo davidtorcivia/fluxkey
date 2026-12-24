@@ -1,9 +1,12 @@
 package dev.fluxkey.ime.keys
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import dev.fluxkey.ime.EmojiCatalog
 import dev.fluxkey.ime.FluxPrefs
 import dev.fluxkey.ime.quotedShort
+import kotlin.math.max
 
 /**
  * The line in which signs, emoji and snippets are found by their names. It knows nothing of the screen or the text field:
@@ -11,7 +14,7 @@ import dev.fluxkey.ime.quotedShort
  */
 internal class FindLine(context: Context, private val prefs: FluxPrefs) {
     private val app = context.applicationContext ?: context
-    private val choices by lazy { LineChoices(app) }
+    private val choices = LineChoices(prefs)
 
     /** Null while it is closed. */
     var state: LineState? = null
@@ -19,6 +22,12 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
 
     /** Nothing taken now may be remembered: a password or a private field. */
     var isPrivate = false
+
+    /** A password: no snippets either, and nothing is marked before something was typed. */
+    var isSecret = false
+
+    /** [state] is another one, though nothing was typed: the emoji have come. */
+    var onChange: () -> Unit = {}
 
     val isOpen: Boolean get() = state != null
     val isEmpty: Boolean get() = state?.typed.isNullOrEmpty()
@@ -40,11 +49,11 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
         isPreparing = true
         Thread({
             runCatching {
-                choices.recent()
                 SignNames.named("")
                 EmojiCatalog.load(app.assets)
                 EmojiCatalog.search("smile")
             }
+            Handler(Looper.getMainLooper()).post(::emojiCame)
         }, "line").apply { isDaemon = true }.start()
     }
 
@@ -62,7 +71,7 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
             is LineEvent.Type -> show(typed + event.text)
             LineEvent.Delete -> if (typed.isEmpty()) close() else show(typed.substring(0, typed.offsetByCodePoints(typed.length, -1)))
             LineEvent.Clear -> show("")
-            LineEvent.Next -> state?.let { if (it.results.size > 1) state = it.copy(chosen = (it.chosen + 1) % it.results.size) }
+            LineEvent.Next -> state?.let { if (it.results.isNotEmpty()) state = it.copy(chosen = (it.chosen + 1) % it.results.size) }
             LineEvent.Take -> return take(typed)
             is LineEvent.Pick -> return pick(event.index)
             LineEvent.KeepLetters -> {
@@ -75,8 +84,9 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
 
     private fun open() {
         prepare()
-        snippets = prefs.getSnippets()
+        snippets = if (isSecret) emptyMap() else prefs.getSnippets()
         forms = prefs.getEmojiChoices()
+        choices.read()
         show("")
     }
 
@@ -86,18 +96,33 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
     }
 
     private fun show(typed: String) {
-        isWithoutEmoji = !EmojiCatalog.isLoaded
-        found = if (typed.isEmpty()) recent() else search(typed)
+        isWithoutEmoji = typed.isNotEmpty() && !EmojiCatalog.isLoaded
+        if (typed.isEmpty()) return showEmpty()
+        found = search(typed)
         state = LineState(typed, found.map { it.result }, 0)
     }
 
-    /** Where nothing was found, the letters are what was meant. */
+    /** What was marked before stays marked, because the user may be about to take it. */
+    private fun emojiCame() {
+        val old = state ?: return
+        if (!isWithoutEmoji) return
+        val seen = found
+        show(old.typed)
+        if (seen.isNotEmpty()) {
+            val marked = place(found, seen[old.chosen])
+            if (marked < 0) found = seen
+            state = LineState(old.typed, found.map { it.result }, if (marked < 0) old.chosen else marked)
+        }
+        onChange()
+    }
+
+    /** Where nothing was found, the letters are what was meant, or the space if there are none. */
     private fun take(typed: String): String? {
-        if (isWithoutEmoji && EmojiCatalog.isLoaded && state?.chosen == 0) show(typed)
-        val choice = found.getOrNull(state?.chosen ?: 0)
+        if (found.isEmpty() && isWithoutEmoji && EmojiCatalog.isLoaded) show(typed)
+        val choice = state?.let { found.getOrNull(it.chosen) }
         if (choice != null) return use(typed, choice)
         close()
-        return typed.ifEmpty { null }
+        return typed.ifEmpty { " " }
     }
 
     private fun pick(index: Int): String? = found.getOrNull(index)?.let { use(state?.typed.orEmpty(), it) }
@@ -113,13 +138,30 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
 
     // ---- What there is ----
 
-    private fun recent(): List<Found> {
+    /** The last choices, marked at the newest, and then what most people look for. */
+    private fun showEmpty() {
         val all = Results()
-        for (id in choices.recent()) all.add(known(id))
-        // Those of the other keyboard, but not the ones that nobody has chosen.
-        val emoji = prefs.getRecentEmojis()
-        if (emoji != EmojiCatalog.DEFAULT_RECENTS) for (e in emoji) all.add(emoji(e))
-        return all.list
+        for (id in choices.recent) all.add(known(id))
+        val glass = chosenOnGlass()
+        all.addEmoji(glass)
+        for (s in POPULAR) all.add(sign(s))
+        found = all.list
+        val newest = if (isSecret) null else choices.newest?.let(::known) ?: glass.firstOrNull()?.let(::emoji)
+        state = LineState("", found.map { it.result }, if (newest == null) -1 else place(found, newest))
+    }
+
+    /** The recent emoji of the other keyboard. At its end are those that it had before anybody chose one. */
+    private fun chosenOnGlass(): List<String> {
+        val all = prefs.getRecentEmojis()
+        var end = all.size
+        var next = EmojiCatalog.DEFAULT_RECENTS.size
+        while (end > 0) {
+            val i = EmojiCatalog.DEFAULT_RECENTS.indexOf(all[end - 1])
+            if (i < 0 || i >= next) break
+            next = i
+            end--
+        }
+        return all.subList(0, end)
     }
 
     private fun search(typed: String): List<Found> {
@@ -129,25 +171,41 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
         choices.kept(letters)?.let { all.add(known(it)) }
         for (trigger in snippets.keys) if (trigger.equals(typed, ignoreCase = true)) all.add(snippet(trigger))
 
-        // A short word can be all of a name and the beginning of a trigger. Then there is room for both.
         val longer = snippets.keys.filter { it.length > typed.length && it.startsWith(typed, ignoreCase = true) }.take(2)
 
-        val emoji = (if (letters.all { it.isLetterOrDigit() }) EmojiCatalog.search(letters) else emptyList()).iterator()
+        val emoji = if (letters.all { it.isLetterOrDigit() }) EmojiCatalog.searchWord(letters) else NOTHING
         val exact = SignNames.named(letters)
         if (exact != null) {
-            if (exact.isEmojiFirst) repeat(2) { if (emoji.hasNext()) all.add(emoji(emoji.next())) }
-            for (sign in exact.signs) if (all.list.size < MOST - longer.size) all.add(sign(sign))
+            if (exact.isEmojiFirst) all.addEmoji(emoji.whole.ifEmpty { emoji.begun }.take(2))
+            for (sign in exact.signs) all.add(sign(sign))
         }
         for (trigger in longer) all.add(snippet(trigger))
-        val beginning = SignNames.beginning(letters)
-        val signs = beginning.asSequence().flatMap { it.signs.asSequence() }.iterator()
+        // One letter is the beginning of everything.
+        if (exact != null && letters.length == 1) return all.list
+
+        val begun = SignNames.beginning(letters)
+        val signs = firstOfEach(begun)
         // Two letters begin too many names to say much, and most people have an emoji in mind.
-        var isEmojiNext = exact != null || letters.length < 3 || beginning.firstOrNull()?.isEmojiFirst == true
-        while (all.list.size < MOST && (emoji.hasNext() || signs.hasNext())) {
-            if (isEmojiNext && emoji.hasNext()) all.add(emoji(emoji.next())) else if (signs.hasNext()) all.add(sign(signs.next()))
-            isEmojiNext = !isEmojiNext
-        }
+        val isEmojiFirst = exact != null || letters.length < 3 || begun.firstOrNull()?.isEmojiFirst == true
+        // The other way round the sea would be found behind a search.
+        if (!isEmojiFirst) for (sign in signs.take(GROUP)) if (emoji.whole.isEmpty() || !SignNames.isEmoji(sign)) all.add(sign(sign))
+        // A list made by hand is better than what comes after it.
+        if (exact != null && !exact.isEmojiFirst) all.most = max(all.list.size, LineGrid.ROW_OF)
+        all.addEmoji(emoji.whole)
+        // It is a word already, and longer ones are not needed.
+        if (letters.length > 2 && all.list.size >= ENOUGH && (exact != null || emoji.whole.isNotEmpty())) return all.list
+        all.addEmoji(emoji.begun.take(GROUP))
+        for (sign in signs) all.add(sign(sign))
+        all.addEmoji(emoji.begun)
         return all.list
+    }
+
+    /** Some of the best name, then the best sign of each other name, then the second of each, and so on. */
+    private fun firstOfEach(names: List<SignNames.Signs>): Set<String> {
+        val all = LinkedHashSet<String>()
+        names.firstOrNull()?.signs?.take(ENOUGH)?.let(all::addAll)
+        for (i in 0 until (names.maxOfOrNull { it.signs.size } ?: 0)) for (name in names) name.signs.getOrNull(i)?.let(all::add)
+        return all
     }
 
     private fun known(id: String): Found? = when (id[0]) {
@@ -156,31 +214,49 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
         else -> sign(id)
     }
 
-    private fun sign(sign: String) = if (SignNames.isEmoji(sign)) emoji(sign) else Found(sign, LineResult(SignNames.label(sign), SignNames.text(sign)))
+    /** Null for an emoji that this phone cannot draw. */
+    private fun sign(sign: String): Found? =
+        if (!SignNames.isEmoji(sign)) Found(sign, LineResult(SignNames.label(sign), SignNames.text(sign)))
+        else if (EmojiCatalog.has(sign)) emoji(sign) else null
 
     private fun emoji(emoji: String) = (forms[emoji] ?: emoji).let { Found(LineChoices.EMOJI + emoji, LineResult(it, it)) }
 
     private fun snippet(trigger: String): Found? =
         snippets[trigger]?.let { Found(LineChoices.SNIPPET + trigger, LineResult(it.trim().quotedShort(), it)) }
 
-    /** Nothing twice, and not more than [MOST]. */
-    private class Results {
+    /** Nothing twice, and not more than [most]. */
+    private inner class Results {
         val list = ArrayList<Found>(MOST)
+        var most = MOST
 
         fun add(found: Found?) {
-            if (found == null || list.size == MOST) return
-            // A copyright sign is one, coloured or not.
-            val text = plain(found.result.insert)
-            if (list.none { plain(it.result.insert) == text }) list += found
+            if (found != null && list.size < most && place(list, found) < 0) list += found
         }
 
-        private fun plain(text: String) = text.removeSuffix("\uFE0F")
+        fun addEmoji(all: List<String>) {
+            for (e in all) add(emoji(e))
+        }
     }
 
     private companion object {
-        const val MOST = 5
+        const val MOST = LineGrid.MOST
+
+        /** So many signs or emoji come together. */
+        const val GROUP = 6
+
+        /** With so many good results nobody misses the rest. */
+        const val ENOUGH = 3
+        val NOTHING = EmojiCatalog.Matches(emptyList(), emptyList())
 
         /** Nobody looks for a name that long. */
         const val LONGEST = 24
+
+        /** Signs that the keys do not have, and emoji. */
+        val POPULAR = "& = % $ € ° → ✓ 😂 ❤️ 👍 🙏 😊 🔥 😭 🎉".split(' ')
+
+        /** Where [all] has what [one] writes. A copyright sign is one, coloured or not. */
+        fun place(all: List<Found>, one: Found): Int = all.indexOfFirst { plain(it) == plain(one) }
+
+        private fun plain(found: Found) = found.result.insert.removeSuffix("\uFE0F")
     }
 }
