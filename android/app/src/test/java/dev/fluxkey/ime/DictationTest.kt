@@ -773,6 +773,8 @@ open class DictationTest {
                 mic.speak(700)
                 mic.silence(300)
             }
+            // Or the new words could come at the start of that sound, too long before the next ones.
+            await("the sound") { !isListening || mic.isWaiting }
             goOn("hello $i")
             await("the new words") { !isListening || kv.voicePanel.text.equals("hello $i", ignoreCase = true) }
         }
