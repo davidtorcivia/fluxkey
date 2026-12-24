@@ -28,6 +28,9 @@ pub(crate) const SWAP_MS: u64 = 75;
 /// For a known word on top of what exact taps get: the keys leave no doubt about it.
 pub(crate) const EXACT: f32 = 0.8;
 
+/// For a word without a capital if the user shifted in the middle of a sentence.
+pub(crate) const SHIFTED: f32 = -2.0;
+
 /// Letters that one can hit instead of Space.
 const ABOVE_SPACE: &[u8] = b"xcvbnm";
 

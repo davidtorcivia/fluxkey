@@ -421,6 +421,20 @@ impl WordDecoder {
         self.word_case() == WordCase::Title && self.letter_case(0) == LetterCase::Shift
     }
 
+    /// On real keys, Shift always means a capital. In the middle of a sentence that is mostly a name. It says nothing if
+    /// the user writes everything in capitals.
+    fn is_shifted_on_purpose(&self) -> bool {
+        let shouts = |word: &str| word.len() > 1 && !word.contains(|c: char| c.is_ascii_lowercase());
+        all_pressed(&self.taps)
+            && self.letter_case(0) == LetterCase::Shift
+            && !self.sentence_boundary
+            && match self.word_case() {
+                WordCase::Title => !self.sentence_words.is_empty() && !self.after_symbol,
+                WordCase::Upper => self.lattice.last().is_some_and(|s| !shouts(&s.raw_literal)),
+                _ => false,
+            }
+    }
+
     fn starts_with_auto_capital(&self) -> bool {
         self.letter_case(0) == LetterCase::Auto
     }
@@ -1057,6 +1071,8 @@ impl WordDecoder {
             }
         }
 
+        let is_shifted = self.is_shifted_on_purpose();
+
         // 6. Score all pooled candidates with Tier-1 LM + Personal Brain.
         let usage_ctx = brain.usage_context(clause_prev1, clause_prev2, app, now_ms);
         let mut candidates: Vec<Candidate> = pool
@@ -1118,7 +1134,13 @@ impl WordDecoder {
                     0.0
                 };
 
-                let total = W_SPATIAL * sp + W_LM * lm_fast + pers + exact_bonus;
+                // `Yair` is no `hair`, but `Dont` is still `don't`.
+                let loses_capital = is_shifted
+                    && !display_word.contains(|c: char| c.is_ascii_uppercase())
+                    && (is_split || !same_alpha_ignoring_apos(&display_word, &raw_alpha));
+                let shifted = if loses_capital { press::SHIFTED } else { 0.0 };
+
+                let total = W_SPATIAL * sp + W_LM * lm_fast + pers + exact_bonus + shifted;
                 Candidate {
                     word: display_word,
                     score: total,

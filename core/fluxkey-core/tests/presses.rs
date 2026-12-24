@@ -226,6 +226,43 @@ fn a_space_in_the_middle_of_a_word_goes_away() {
 }
 
 #[test]
+fn a_capital_inside_a_sentence_is_mostly_a_name() {
+    for (before, typed, want) in [
+        ("we saw", "yair", "hair"),
+        ("we saw", "Yair", "Yair"),
+        ("we saw", "stormblood", "storm blood"),
+        ("we saw", "Stormblood", "Stormblood"),
+        ("we saw", "STORMBLOOD", "STORMBLOOD"),
+        // Names that somebody knows, contractions and clear slips are still put right.
+        ("we went to", "Lonfon", "London"),
+        ("i think they", "Dont", "Don't"),
+        ("we saw", "Peolpe", "People"),
+        // Anything can have a capital here.
+        ("", "Stormblood", "Storm blood"),
+        ("WE SAW", "STORMBLOOD", "STORM BLOOD"),
+    ] {
+        let mut t = Typist::new();
+        if !before.is_empty() {
+            t.text(before);
+        }
+        assert_eq!(t.word(typed).committed, want, "{before} {typed}");
+    }
+    // Glass knows no more than before.
+    let on_glass = |first: LetterCase| {
+        let mut t = Typist::new();
+        t.text("we saw");
+        for (i, c) in "yair".chars().enumerate() {
+            t.now += GAP;
+            let g = t.e.spatial.layout[letter_idx(c).unwrap()];
+            t.e.push_letter(TapPoint::simple(g.x, g.y, t.now), if i == 0 { first } else { LetterCase::Lower });
+        }
+        t.space();
+        t.e.decoder.lattice.last().unwrap().candidates.iter().map(|c| c.score).collect::<Vec<_>>()
+    };
+    assert_eq!(on_glass(LetterCase::Shift), on_glass(LetterCase::Lower));
+}
+
+#[test]
 fn a_late_shift_leaves_one_capital() {
     let mut t = Typist::new();
     for (typed, want) in [("THe", "The"), ("LOndon", "London"), ("WHat", "What"), ("HIs", "His"), ("WAs", "Was")] {
