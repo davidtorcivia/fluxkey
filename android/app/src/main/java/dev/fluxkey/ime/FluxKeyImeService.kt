@@ -803,10 +803,20 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
      * @param char in lower case.
      * @param ownCase the case it was typed in, if the source knows. Otherwise the shift key decides, which may have turned
      * itself on.
+     * @param isByHand a scanner that calls itself a keyboard cannot have sent it.
      * @param push gives the letter to the engine and returns the word so far. Not every letter gets there.
      */
-    internal fun typeLetter(char: Char, timeMs: Long, ownCase: LetterCase? = null, push: (LetterCase) -> String) {
+    internal fun typeLetter(
+        char: Char, timeMs: Long, ownCase: LetterCase? = null, isByHand: Boolean = true, push: (LetterCase) -> String,
+    ) {
         val ic = currentInputConnection ?: return
+        scannedLetters = when {
+            isByHand -> 0
+            activeRawWord.isEmpty() -> 1
+            scannedLetters > 0 && timeMs - scannedMs < SCANNER_MS -> scannedLetters + 1
+            else -> 0
+        }
+        scannedMs = timeMs
         if (dictation != null) endDictationNow()
         val letter = LastLetter(char, push, lastAction, currentMark(), shift.takeIf { shiftIsAuto })
         letter.case = writeLetter(ic, char, timeMs, ownCase, push)
@@ -2598,16 +2608,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     internal fun endSpeech() = endDictationNow()
 
     /** @param isOwnKey it is one of the phone. */
-    internal fun typeKey(char: Char, downMs: Long, ownCase: LetterCase?, isShiftHeld: Boolean, isOwnKey: Boolean) {
-        scannedLetters = when {
-            isOwnKey -> 0
-            activeRawWord.isEmpty() -> 1
-            scannedLetters > 0 && downMs - scannedMs < SCANNER_MS -> scannedLetters + 1
-            else -> 0
-        }
-        scannedMs = downMs
-        typeLetter(char, downMs, ownCase) { engine.pushPress(char, downMs, it, isShiftHeld).first }
-    }
+    internal fun typeKey(char: Char, downMs: Long, ownCase: LetterCase?, isShiftHeld: Boolean, isOwnKey: Boolean) =
+        typeLetter(char, downMs, ownCase, isByHand = isOwnKey) { engine.pushPress(char, downMs, it, isShiftHeld).first }
 
     /** The app is about to change the text or to move the cursor, and what it reports then is news. */
     internal fun endWordForApp() {

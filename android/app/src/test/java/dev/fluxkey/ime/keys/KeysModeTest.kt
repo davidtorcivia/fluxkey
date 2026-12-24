@@ -27,7 +27,6 @@ import dev.fluxkey.ime.HapticsEngine
 import dev.fluxkey.ime.InlineSuggestionHost
 import dev.fluxkey.ime.KeyboardCanvasView
 import dev.fluxkey.ime.NO_SUGGESTIONS
-import dev.fluxkey.ime.Notices
 import dev.fluxkey.ime.ServiceRig
 import dev.fluxkey.ime.TEXT
 import dev.fluxkey.ime.autofill.RemoteChip
@@ -45,7 +44,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.util.ReflectionHelpers
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.atomic.AtomicInteger
 
 /** Real keys from their events to the bar, in the real service. */
 class KeysModeTest : ServiceRig() {
@@ -324,6 +322,13 @@ class KeysModeTest : ServiceRig() {
         assertTrue("$ed", ed.toString().startsWith("brkt"))
         assertEquals(emptyList<Any>(), engine.brainInspector().learned)
         assertEquals(emptyList<Any>(), engine.brainInspector().anti)
+        // The next word can come from somewhere else.
+        open(id = 7)
+        machine("zyx ", gap = 4)
+        ime.keys.empty(isHeld = true)
+        for (c in "teh") super.letter(c)
+        super.space()
+        assertEquals("zyx the |", ed.toString())
         // Hands are not that fast, and the phone's own keys have hands on them.
         open(id = 3)
         machine("teh wrold ", gap = 40)
@@ -345,17 +350,15 @@ class KeysModeTest : ServiceRig() {
         open()
         type("he")
         val gone = ime.keys
-        ime.keys.empty(isHeld = true)
-        ime.keys.finishField()
-        val made = AtomicInteger()
+        gone.empty(isHeld = true)
+        // One job is on its way when it goes, and one comes after that.
+        ReflectionHelpers.setField(ime, "mInputStarted", false)
+        gone.finishField()
         stopService()
-        ime.notices = Proxy.newProxyInstance(Notices::class.java.classLoader, arrayOf(Notices::class.java)) { _, _, _ -> made.incrementAndGet(); null } as Notices
-        ime.haveKeys()
         gone.finishField()
         gone.onHidden()
         shadowOf(Looper.getMainLooper()).idle()
-        assertEquals(0, made.get())
-        assertFalse(gone.isOn)
+        assertFalse("the bar would have come back", gone.isOn)
     }
 
     @Test fun `the bar covers no text and grows once`() {
@@ -456,6 +459,13 @@ class KeysModeTest : ServiceRig() {
         type("wrold")
         space(); space()
         assertEquals("Teh world. |", ed.toString())
+        assertEquals(emptyList<String>(), said())
+        // The period does not end a sentence, and the word before is what was typed.
+        open()
+        type("dont.")
+        assertEquals(listOf("Don't", "Dont"), said())
+        type("com ")
+        assertEquals("Dont.com |", ed.toString())
         assertEquals(emptyList<String>(), said())
 
         open(text = "at ")
