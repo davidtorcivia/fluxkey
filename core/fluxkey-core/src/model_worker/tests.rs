@@ -242,9 +242,13 @@ fn scores_always_belong_to_the_present_word() {
                 }
                 0..=11 => _ = e.pop_tap(),
                 12 => _ = e.commit_word(80 * round),
-                // Now the word before is open too.
+                // Now the word before is open too. That takes the right context, and a user whose words and way to
+                // hit the keys are not known yet.
                 13 if which % 2 == 0 => {
                     e.clear_current_word();
+                    e.brain = Default::default();
+                    e.spatial = Default::default();
+                    e.set_context_text(["hello ", "need the "][which / 2 % 2]);
                     type_off(e, "if", 0.45);
                     e.commit_word(80 * round);
                     type_off(e, "the", 0.0);

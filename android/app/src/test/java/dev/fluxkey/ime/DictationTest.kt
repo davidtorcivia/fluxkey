@@ -761,6 +761,7 @@ open class DictationTest {
                 mic.silence(300)
             }
             goOn("hello $i")
+            await("the new words") { !isListening || kv.voicePanel.text.equals("hello $i", ignoreCase = true) }
         }
         await("the end", 60) { !isListening }
         assertEquals("Hello.|", ed.toString())

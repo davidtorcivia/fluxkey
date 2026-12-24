@@ -171,6 +171,8 @@ internal class ThemeBands(private val host: SettingsActivity, private val kit: K
 
     /** Keeps the letter where the camera has it. */
     private fun follow() {
+        // Before the first layout there is no letter yet, and what has no size has no scale.
+        if (letterBounds.isEmpty) return
         val s = stage
         val scale: Float
         val x: Float

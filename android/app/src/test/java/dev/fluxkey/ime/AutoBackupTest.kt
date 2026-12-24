@@ -37,12 +37,16 @@ internal class FakeFiles : ContentProvider() {
     /** Takes what is written and keeps only this much of it. */
     var keeps = Int.MAX_VALUE
     var hangs: CountDownLatch? = null
+    @Volatile var isHanging = false
     var onWrite = {}
 
     fun file(uri: Uri) = File(dir, uri.lastPathSegment!!)
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
-        hangs?.await(20, TimeUnit.SECONDS)
+        hangs?.let {
+            isHanging = true
+            it.await(20, TimeUnit.SECONDS)
+        }
         refuses?.let { throw it }
         val f = file(uri)
         if (!f.exists()) throw FileNotFoundException(uri.toString())
@@ -263,6 +267,12 @@ class AutoBackupTest {
         try {
             assertTrue(AutoBackup.choose(app, uri))
             assertTrue(status.saving)
+            // Given up on before it gets there, it would never ask the app.
+            val until = System.currentTimeMillis() + 15_000
+            while (!files.isHanging) {
+                assertTrue("the app is not asked", System.currentTimeMillis() < until)
+                Thread.sleep(5)
+            }
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(61))
             ShadowSystemClock.advanceBy(Duration.ofSeconds(61))
             assertEquals(AutoBackup.Problem.FAILED, status.problem)
