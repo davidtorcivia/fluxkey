@@ -381,7 +381,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     /** Some apps start the input anew after each change, in the same field. There the user can still undo it. */
     private fun forgetLastAction(restarting: Boolean, before: String) {
-        if (!restarting || icBridge.isPasswordField || !ledger.isNear(before, isWhole = before.length < CONTEXT)) forgetActs()
+        if (!restarting || icBridge.isPasswordField) forgetActs() else forgetActsUnlessNear(before)
         if (!restarting || lastAction !is LastAction.Dictation || !isEchoOfLastAction(before)) lastAction = LastAction.None
     }
 
@@ -536,7 +536,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             activeRawWord.clear()
             midWordRawEdit = false
             isInFrontOfWord = false
-            forgetActs()
+            forgetActsUnlessNear(before)
             engine.clearWord()
             engine.discardPendingObs()
             lastAction = LastAction.None
@@ -552,6 +552,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             setAutoShiftFromText(before)
         }
         lastTrackedCursor = newSelStart
+    }
+
+    /** After a move that may only be the late report of what was typed. The change is still there in [before]. */
+    private fun forgetActsUnlessNear(before: String) {
+        if (!ledger.isNear(before, isWhole = before.length < CONTEXT)) forgetActs()
     }
 
     private fun forgetActs() {

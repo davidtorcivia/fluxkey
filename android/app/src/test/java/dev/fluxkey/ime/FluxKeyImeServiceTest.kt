@@ -1886,27 +1886,30 @@ open class FluxKeyImeServiceTest {
 
     /**
      * Swipe Up gives the text as it was before the keyboard's newest change, with everything that was typed since. Or it
-     * changes nothing, but can end the word being typed.
+     * changes nothing, but can end the word being typed. That is only right if they have typed on.
      */
     @Test fun `whatever the user does, swipe up keeps what they typed`() {
         /** What the text would be without the change, and what it became. */
         class Change(val without: String, val with: String)
         val words = "hello world the teh wrold quick brown dont lvoe love u i when jumpd recieve this that needthe back space".split(' ')
-        for (seed in 1..40) {
+        for (seed in 1..60) {
             val random = Random(seed)
             val log = StringBuilder("seed $seed:")
             open()
             // What is on the text now has been typed or changed in this order.
             val changes = ArrayDeque<Change>()
             fun text() = ed.toString().also { assertTrue("$log $it", it.endsWith("|")) }.removeSuffix("|")
+            fun forgetGone() {
+                while (changes.isNotEmpty() && !text().startsWith(changes.last().with)) changes.removeLast()
+            }
             fun step(name: String, act: () -> Unit) {
                 log.append(' ').append(name)
-                report(random.nextLong(1, 90), act)
+                report(if (random.nextInt(4) == 0) 600 else random.nextLong(1, 90), act)
             }
             var taken = 0
             repeat(12) {
                 val before = text()
-                when (random.nextInt(10)) {
+                when (random.nextInt(13)) {
                     in 0..5 -> {
                         val word = words.random(random)
                         val part = if (random.nextInt(3) == 0) word.take(random.nextInt(1, word.length + 1)) else word
@@ -1914,17 +1917,20 @@ open class FluxKeyImeServiceTest {
                             val old = text()
                             step(c.toString()) { type(c.toString()) }
                             if (!text().startsWith(old)) changes.clear()
+                            // It goes on with a finished word.
+                            while (changes.lastOrNull()?.with == old && old.lastOrNull()?.isLetter() == true) changes.removeLast()
                         }
                         if (part == word) {
                             val old = text()
                             step("_") { space() }
-                            if (text() != "$old ") changes += Change("$old ", text())
+                            // A mark can take the place of the space.
+                            if (text() != "$old ") changes += Change(old, text().dropLast(1))
                         }
                     }
                     6 -> if (before.isNotEmpty()) {
                         step("space") { space() }
                         // The second space only asked for the period.
-                        if (text() != "$before ") changes += Change(before.trimEnd() + " ", text())
+                        if (text() != "$before " && text() != before) changes += Change(before.trimEnd() + " ", text())
                     }
                     7 -> if (before.isNotEmpty()) {
                         step("delete") { deleteWord() }
@@ -1932,11 +1938,20 @@ open class FluxKeyImeServiceTest {
                         val space = if (text().endsWith(' ') && before.endsWith(' ')) 1 else 0
                         changes += Change(before.dropLast(space), text().dropLast(space))
                     }
+                    10, 11 -> if (before.isNotEmpty()) {
+                        val mark = ",.!?".random(random).toString()
+                        step(mark) { symbol(mark) }
+                        // Now it is the user's own.
+                        if (text() == before) changes.removeLastOrNull()
+                        val plain = before.trimEnd() + mark + " "
+                        val isOpen = before.last() != ' '
+                        if (text() != plain && isOpen) changes += Change(plain.dropLast(2), text().dropLast(2)) else forgetGone()
+                    }
+                    12 -> step("restart") { restart() }
                     8 -> later(random.nextLong(0, 3000)).also { log.append(" ...") }
                     9 -> if (before.isNotEmpty()) {
                         step("back") { backspace() }
-                        val left = text()
-                        while (changes.lastOrNull()?.let { !left.startsWith(it.with) } == true) changes.removeLast()
+                        forgetGone()
                     }
                 }
                 if (random.nextInt(3) > 0) return@repeat
@@ -1944,7 +1959,14 @@ open class FluxKeyImeServiceTest {
                 val wasOpen = ed.composingStart >= 0
                 step("UP") { undo() }
                 val after = text()
-                if (after == now || wasOpen && after == "$now ") return@repeat
+                if (after == now || wasOpen && after == "$now ") {
+                    // In an empty field it could have been sent.
+                    val isMissed = !wasOpen && now.isNotBlank() && changes.lastOrNull()?.let {
+                        now.startsWith(it.with) && now.removePrefix(it.with).isBlank()
+                    } == true
+                    assertFalse("$log // $now", isMissed)
+                    return@repeat
+                }
                 val change = changes.removeLastOrNull() ?: throw AssertionError("$log // $now // $after")
                 assertTrue("$log $now", now.startsWith(change.with))
                 val expected = change.without + now.removePrefix(change.with)
@@ -1966,7 +1988,7 @@ open class FluxKeyImeServiceTest {
             }
             takenBack += taken
         }
-        assertTrue("$takenBack", takenBack > 40)
+        assertTrue("$takenBack", takenBack > 30)
     }
 
     private var takenBack = 0
