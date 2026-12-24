@@ -4,6 +4,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
+import java.text.BreakIterator
 import kotlin.math.max
 import kotlin.math.min
 
@@ -22,7 +23,10 @@ internal class GhostHud(private val kb: KeyboardCanvasView) {
     val isVisible: Boolean get() = primary.isNotEmpty() && SystemClock.uptimeMillis() <= visibleUntilMs
 
     val spokenText: String get() = KeySpeech.hud(primary, alt)
-    private val label: String get() = if (alt.isNotEmpty()) "$primary  |  $alt" else primary
+
+    /** What fits into [labelRoom], kept because the pill is placed for every frame. */
+    private var label = ""
+    private var labelRoom = -1f
 
     private val fadeRunnable = Runnable {
         reset()
@@ -34,6 +38,7 @@ internal class GhostHud(private val kb: KeyboardCanvasView) {
         primary = primaryText
         alt = altText
         emoji = emojiHint
+        labelRoom = -1f
         visibleUntilMs = SystemClock.uptimeMillis() + durationMs
         kb.mainHandler.removeCallbacks(fadeRunnable)
         kb.mainHandler.postDelayed(fadeRunnable, durationMs)
@@ -81,13 +86,31 @@ internal class GhostHud(private val kb: KeyboardCanvasView) {
         val pillH = 21f * density
         val top = 2f * density
         paint.textSize = 11.5f * density
-        val textW = paint.measureText(label)
         val emojiExtra = if (emoji != null) 34f * density else 0f
-        val pillW = min(layout.dockWidth - 20f * density, textW + 28f * density + emojiExtra)
+        val widest = layout.dockWidth - 20f * density
+        val room = widest - 28f * density - emojiExtra
+        if (room != labelRoom) {
+            labelRoom = room
+            label = fit(paint, room)
+        }
+        val pillW = min(widest, paint.measureText(label) + 28f * density + emojiExtra)
         val cx = (layout.dockLeft + layout.dockRight) * 0.5f
         rect.set(cx - pillW * 0.5f, top, cx + pillW * 0.5f, top + pillH)
         if (emoji != null) emojiRect.set(rect.right - 34f * density, rect.top, rect.right, rect.bottom)
     }
+
+    /** Shortens the text and not the hint behind it, which says what a swipe does now. */
+    private fun fit(paint: Paint, room: Float): String {
+        val hint = if (alt.isNotEmpty()) "  |  $alt" else ""
+        if (paint.measureText(primary + hint) <= room) return primary + hint
+        val left = room - paint.measureText("…$hint")
+        // A hint that takes all of the pill itself.
+        if (left <= 0f) return cut(paint, primary + hint, room - paint.measureText("…"))
+        return cut(paint, primary, left) + hint
+    }
+
+    private fun cut(paint: Paint, text: String, room: Float) =
+        text.cutAt(paint.breakText(text, true, room.coerceAtLeast(0f), null)) + "…"
 
     fun draw(canvas: Canvas) {
         place()
@@ -106,6 +129,26 @@ internal class GhostHud(private val kb: KeyboardCanvasView) {
         }
     }
 }
+
+/** One short line of a text of any length, for a message that quotes it. */
+internal fun String.quotedShort(max: Int = 24): String {
+    // A bit more than is shown is enough to look at: this can be a whole page.
+    val line = take(max * 4).trim().replace(WHITESPACE, " ")
+    if (line.length <= max && length <= max * 4) return line
+    val cut = line.cutAt(max)
+    val word = if (line.getOrNull(cut.length) == ' ') cut else cut.substringBeforeLast(' ', "")
+    // Whole words, unless the last one is most of it, like a link.
+    return (if (word.length >= max / 2) word else cut).trimEnd { !it.isLetterOrDigit() && it.code < 0x80 }.ifEmpty { cut } + "…"
+}
+
+/** The first [index] characters or a few less: never half an emoji. */
+private fun String.cutAt(index: Int): String {
+    if (index >= length) return this
+    val breaks = BreakIterator.getCharacterInstance().also { it.setText(this) }
+    return substring(0, if (breaks.isBoundary(index)) index else breaks.preceding(index).coerceAtLeast(0)).trimEnd()
+}
+
+private val WHITESPACE = Regex("\\s+")
 
 /** Popup opened by holding `.`: slide to pick a mark, lift to insert it. `,` sits right above `.`. */
 internal class PunctuationFan(private val kb: KeyboardCanvasView) {

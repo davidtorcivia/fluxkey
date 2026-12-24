@@ -1376,6 +1376,30 @@ open class FluxKeyImeServiceTest {
         assertTrue(hud(), hud().startsWith("Deleted \"Hunter\""))
     }
 
+    @Test fun `a large deleted text is one short line above the keys and comes back whole`() {
+        val text = "The first line of a letter\nand then ${"so many words that ".repeat(200)}end"
+        open()
+        report { ed.set("|$text|") }
+        ime.onSwipeLeftDeleteWord()
+        assertEquals("|", ed.toString())
+        assertEquals("Deleted \"The first line of a…\" | Up undo", hud())
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("$text|", ed.toString())
+        assertEquals("Restored \"The first line of a…\" | ", hud())
+    }
+
+    @Test fun `quotes in messages are short and whole`() {
+        assertEquals("short", "short".quotedShort())
+        assertEquals("two lines", " two\n\n lines ".quotedShort())
+        assertEquals("exactly twenty four chars", "exactly twenty four chars".quotedShort(25))
+        assertEquals("one, two, three, four…", "one, two, three, four, five, six".quotedShort())
+        assertEquals("https://example.com/a/ve…", "https://example.com/a/very/long/link".quotedShort())
+        // A family is eleven characters, and half of one is somebody else.
+        val family = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67\u200D\uD83D\uDC66"
+        assertEquals("$family$family…", family.repeat(9).quotedShort())
+        assertEquals("…", "\n".repeat(3000).plus("x").quotedShort())
+    }
+
     @Test fun `only masked fields hide the key names`() {
         open(TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         assertTrue(kv.isPasswordField)

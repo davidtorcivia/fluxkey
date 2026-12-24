@@ -53,9 +53,9 @@ Each build puts what a crash report is read with into `symbols/<version>/` (giti
 
 ```bash
 # Names the function and line of an exception
-$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.12.0/mapping.txt fluxkey-crash.txt
+$ANDROID_HOME/cmdline-tools/latest/bin/retrace symbols/1.12.1/mapping.txt fluxkey-crash.txt
 # The same for the "pc" of a native frame that has the BuildId of our library
-$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.12.0/arm64-v8a/libfluxkey.so 0x4fe2a
+$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/*/bin/llvm-symbolizer -e symbols/1.12.1/arm64-v8a/libfluxkey.so 0x4fe2a
 ```
 
 ## Tests & Benchmarks

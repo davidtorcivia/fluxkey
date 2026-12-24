@@ -902,7 +902,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 contextEpoch++
                 rereadContext()
                 setAutoShiftKnown(false)
-                keyboardView?.showGhostHud("${snippetHit.first} -> ${snippetHit.second}", "", null, 1400L)
+                keyboardView?.showGhostHud("${snippetHit.first} -> ${snippetHit.second.quotedShort()}", "", null, 1400L)
                 returnToQwertyIfInSymbols()
                 return
             }
@@ -1335,7 +1335,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     /** For HUD messages that quote the field's text. Passwords must not become readable on the keyboard. */
-    private fun hudText(verb: String, text: String) = if (icBridge.isPasswordField) verb else "$verb \"$text\""
+    private fun hudText(verb: String, text: String) = if (icBridge.isPasswordField) verb else "$verb \"${text.quotedShort()}\""
 
     private fun pushUndoWord(text: String) = pushUndo(Deleted(text))
 
