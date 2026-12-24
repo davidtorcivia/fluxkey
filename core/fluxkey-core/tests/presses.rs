@@ -438,6 +438,15 @@ fn a_moved_space_goes_back_as_a_whole() {
         t.fresh().text("yo");
         assert!(!t.word("ucan").moved_space, "it was turned down");
     }
+    // At once.
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.keys("sle");
+    assert_eq!(t.e.take_back_previous(), pair("you can", "yo ucan"));
+    t.word("ep");
+    t.e.flush_pending_observation();
+    assert!(!is_fragment(&t));
+
     let mut t = Typist::new();
     t.text("yo ucan sleep now");
     assert_eq!(t.e.take_back_previous(), None, "too long ago");
