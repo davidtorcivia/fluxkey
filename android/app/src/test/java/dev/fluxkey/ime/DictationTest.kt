@@ -485,6 +485,19 @@ open class DictationTest {
         assertEquals("one two|", ed.toString())
     }
 
+    @Test fun `letters typed since stay when it goes and comes`() {
+        open("one two ")
+        dictate("Three four.")
+        val said = ed.toString().removeSuffix("|")
+        letter('i')
+        val both = ed.toString()
+        assertTrue(both, both.startsWith(said) && both.length > said.length + 1)
+        ime.onSwipeUpUndoOrLearn(null)
+        assertEquals("one two " + both.removePrefix(said), ed.toString())
+        ime.onSwipeDownCycle()
+        assertEquals(both, ed.toString())
+    }
+
     @Test fun `later it is ordinary text`() {
         open("")
         dictate("Three four.")
