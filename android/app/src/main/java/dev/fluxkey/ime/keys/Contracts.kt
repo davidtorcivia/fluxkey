@@ -11,7 +11,7 @@ internal data class KeyIn(
     val repeat: Int,
     /** When it happened, never when it arrived. */
     val timeMs: Long,
-    /** The character without any modifier, 0 if there is none. */
+    /** The character without Alt, 0 if there is none. Letters are never capitals here, but other keys give their sign for Shift. */
     val plain: Int,
     /** The character printed for Alt, 0 if there is none. */
     val alt: Int,
@@ -60,6 +60,7 @@ internal interface KeyMoment {
 
 /** What keys and swipes do. Everything happens at once and in this order. */
 internal interface KeyDeeds {
+    /** [char] is never a capital, [shift] says whether it is to be one. */
     fun letter(char: Char, downMs: Long, shift: KeyShift)
 
     /** The letter that was just written becomes a capital, or [sign] instead of it. */
@@ -74,8 +75,11 @@ internal interface KeyDeeds {
     /** The next correction, or the sibling of a sign. */
     fun next()
 
-    /** Takes back the newest thing the keyboard or a swipe did, else keeps the word as typed. */
-    fun takeBack()
+    /**
+     * Takes back the newest thing the keyboard or a swipe did, else keeps the word as typed. With [undoKey] the keys for Undo
+     * were pressed: if there is nothing of ours to take back, the app gets that key with Ctrl.
+     */
+    fun takeBack(undoKey: KeyIn? = null)
 
     /** Ctrl and this key, for text or for the app. */
     fun ctrl(key: KeyIn)
@@ -104,6 +108,9 @@ internal sealed interface LineEvent {
     data object Next : LineEvent
     data object Take : LineEvent
 
+    /** A finger took the result at [index]. */
+    data class Pick(val index: Int) : LineEvent
+
     /** Closes it. What was typed there goes into the text. */
     data object KeepLetters : LineEvent
 }
@@ -116,12 +123,16 @@ internal data class LineResult(val label: String, val insert: String)
 
 /** What the keyboard says on the screen while real keys are in use. Never more than one thing. */
 internal interface Signs {
-    /** The keyboard changed a word to [word]. */
-    fun changed(word: String)
+    /** The keyboard changed [typed] to [word]. */
+    fun changed(word: String, typed: String)
     fun tookBack(word: String)
+    fun deleted(text: String)
 
     /** The present word first. */
     fun choices(words: List<String>)
+
+    /** The word that probably comes next, or null. */
+    fun nextWord(word: String?)
     fun waiting(mark: KeyMark?, isLocked: Boolean)
     fun line(state: LineState?)
 

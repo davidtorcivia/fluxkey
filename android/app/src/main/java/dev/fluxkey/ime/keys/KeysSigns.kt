@@ -136,10 +136,7 @@ internal class KeysSigns(
 
     // ---- What was done ----
 
-    override fun changed(word: String) = changed(word, "")
-
-    /** [typed] is what was there before. */
-    fun changed(word: String, typed: String) {
+    override fun changed(word: String, typed: String) {
         val isKnown = typed.isNotBlank() && typed != word
         say(if (isKnown) "Autocorrected $typed to $word" else "Autocorrected to $word")
         val words = listOfNotNull(BarWord(word), if (isKnown) BarWord(typed, isQuiet = true, spoken = "Back to $typed") else null)
@@ -152,7 +149,7 @@ internal class KeysSigns(
     }
 
     /** A swipe up brings [text] back. */
-    fun deleted(text: String) {
+    override fun deleted(text: String) {
         say("Deleted $text")
         did(BarLine(listOf(BarWord(text.trim(), isQuiet = true, isGone = true, spoken = "Bring back $text"))), DELETED_MS, isShort = true) { taps.takeBack() }
     }
@@ -188,7 +185,7 @@ internal class KeysSigns(
     }
 
     /** The word that is likely to come next, or null. It waits for a pause, so that it does not flicker in the eye of a fast typist. */
-    fun nextWord(word: String?) {
+    override fun nextWord(word: String?) {
         stopGuess()
         guess = null
         if (!word.isNullOrBlank() && isOn && !isPrivate) {

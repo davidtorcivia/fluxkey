@@ -88,7 +88,7 @@ internal class FakeKeyboard : KeyDeeds, KeyMoment {
     }
 
     override fun next() = write("next")
-    override fun takeBack() = write("take back")
+    override fun takeBack(undoKey: KeyIn?) = write("take back")
     override fun ctrl(key: KeyIn) = write("ctrl ${key.plain.toChar()}")
 
     override fun talk(isOn: Boolean) {
@@ -110,7 +110,7 @@ internal class FakeKeyboard : KeyDeeds, KeyMoment {
                 isLineOpen = true
                 typed.setLength(0)
             }
-            LineEvent.Close, LineEvent.KeepLetters, LineEvent.Take -> isLineOpen = false
+            LineEvent.Close, LineEvent.KeepLetters, is LineEvent.Pick, LineEvent.Take -> isLineOpen = false
             is LineEvent.Type -> typed.append(event.text)
             LineEvent.Delete -> typed.setLength(typed.length - 1)
             LineEvent.Clear -> typed.setLength(0)

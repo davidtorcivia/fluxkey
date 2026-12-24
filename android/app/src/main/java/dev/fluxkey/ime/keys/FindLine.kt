@@ -64,6 +64,7 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
             LineEvent.Clear -> show("")
             LineEvent.Next -> state?.let { if (it.results.size > 1) state = it.copy(chosen = (it.chosen + 1) % it.results.size) }
             LineEvent.Take -> return take(typed)
+            is LineEvent.Pick -> return pick(event.index)
             LineEvent.KeepLetters -> {
                 close()
                 return typed.ifEmpty { null }
@@ -94,8 +95,15 @@ internal class FindLine(context: Context, private val prefs: FluxPrefs) {
     private fun take(typed: String): String? {
         if (isWithoutEmoji && EmojiCatalog.isLoaded && state?.chosen == 0) show(typed)
         val choice = found.getOrNull(state?.chosen ?: 0)
+        if (choice != null) return use(typed, choice)
         close()
-        if (choice == null) return typed.ifEmpty { null }
+        return typed.ifEmpty { null }
+    }
+
+    private fun pick(index: Int): String? = found.getOrNull(index)?.let { use(state?.typed.orEmpty(), it) }
+
+    private fun use(typed: String, choice: Found): String {
+        close()
         if (!isPrivate) {
             choices.remember(typed.lowercase(), choice.id)
             if (choice.id[0] == LineChoices.EMOJI) prefs.recordRecentEmoji(choice.result.insert)

@@ -589,7 +589,7 @@ internal class KeyRouter(
             isEnter(key.code) -> deeds.enter(EnterKind.SEND)
             isRaw -> deeds.ctrl(key)
             key.code == KeyEvent.KEYCODE_DEL -> deeds.deleteWord()
-            key.code == KeyEvent.KEYCODE_Z -> deeds.takeBack()
+            key.code == KeyEvent.KEYCODE_Z -> deeds.takeBack(undoKey = key)
             key.code == KeyEvent.KEYCODE_N -> deeds.next()
             else -> deeds.ctrl(key)
         }
