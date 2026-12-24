@@ -389,6 +389,7 @@ class FindLineTest {
     fun aPasswordFindsNoSnippetsAndMarksNothingByItself() {
         prefs.putSnippet("adr", "12 Long Street")
         prefs.putSnippet("star", "Starting now")
+        prefs.recordRecentEmoji("🦊")
         take("adr")
         assertTrue("12 Long Street" in find("") && "Starting now" in find("star"))
         line.on(LineEvent.Close)
