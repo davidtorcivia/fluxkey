@@ -82,6 +82,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
             accessibility.onContentChanged()
         }
 
+    /** What is typed is secret, and a screen reader learns nothing of it. */
+    var isPrivate = false
+
     /** What the page shows. It has all of the bar but what the system needs below it. */
     var page: View? = null
         set(value) {
@@ -145,7 +148,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     private fun bodyOf(form: BarForm): Float = when (form) {
         BarForm.REST -> REST * density
-        BarForm.PAGE -> PAGE * density
+        BarForm.PAGE -> min(PAGE * density, resources.displayMetrics.heightPixels * PAGE_SHARE - below).coerceAtLeast(REST * density)
         BarForm.OPEN -> LineGrid.height(wide.toFloat(), side, density, resources.displayMetrics.heightPixels * OPEN_SHARE - below)
     }
 
@@ -421,6 +424,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
         /** The open line leaves three quarters of the screen to the app. */
         private const val OPEN_SHARE = 0.245f
+
+        /** On a low screen the page gets no more of it than a keyboard on glass does. */
+        private const val PAGE_SHARE = 0.46f
         private const val SIDE = 8f
         private const val MARK_ROOM = 20f
         private const val MARK_ALPHA = 0.75f
