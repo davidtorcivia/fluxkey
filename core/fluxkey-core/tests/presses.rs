@@ -237,6 +237,17 @@ fn a_late_shift_leaves_one_capital() {
     for typed in ["IDs", "PCs", "TVs", "MPs", "DJs", "CDs", "THE", "iPhone", "McDonald", "PhD", "OK"] {
         assert_eq!(t.fresh().word(typed).committed, typed);
     }
+    // Nobody knows them with one capital, or they are initials with an ending.
+    for typed in ["MSc", "BSc", "DMed", "DMing", "IDed", "OKed", "KOed", "ODed", "IMed", "IDing", "OSs", "KVm", "ZOrbix"] {
+        assert_eq!(t.fresh().word(typed).committed, typed);
+        t.fresh().text("i got my");
+        assert_eq!(t.word(typed).committed, typed);
+    }
+    t.e.flush_pending_observation();
+    assert_eq!(t.e.brain.learned_words["msc"].canonical, "MSc");
+    for (typed, want) in [("USed", "Used"), ("BEing", "Being"), ("NEed", "Need"), ("OKay", "Okay"), ("THw", "The")] {
+        assert_eq!(t.fresh().word(typed).committed, want);
+    }
     // Two single taps on Shift are no accident.
     t.fresh();
     for (c, case) in [('t', LetterCase::Shift), ('h', LetterCase::Shift), ('e', LetterCase::Lower)] {

@@ -62,7 +62,7 @@ const UNKNOWN_PAIR_LP: f32 = -26.0;
 const UNKNOWN_PAIR_MARGIN: f32 = -3.0;
 const SLOW_PAIR_LP: f32 = -13.0;
 const SLOW_PAIR_MARGIN: f32 = 5.0;
-/// Rarer than this, two capitals and an s are initials (`IDs`) and not a word (`HIs`).
+/// Rarer than this, two capitals and an ending are initials (`IDs`) and not a word (`HIs`).
 const INITIALS_LP: f32 = -11.0;
 /// For `was ill` and `has its`, which only the next word tells from `was I'll` and `has it's`.
 const RETROACTIVE_MARGIN_AFTER_VERB: f32 = 1.3;
@@ -1192,13 +1192,13 @@ impl WordDecoder {
         scores: Option<&ModelScores>,
     ) -> CommitAction {
         let taps = self.taps.clone();
-        let typed = self.raw_literal(spatial);
+        let mut typed = self.raw_literal(spatial);
         let late_shift = self.late_shift.take();
-        let is_late_shift = late_shift.is_some();
+        let mut is_late_shift = late_shift.is_some();
         let by_hand = late_shift.clone().unwrap_or_else(|| self.typed_by_hand(spatial));
         let as_typed = late_shift.unwrap_or_else(|| typed.clone());
         let raw_literal = typed.to_ascii_lowercase();
-        let word_case = self.word_case();
+        let mut word_case = self.word_case();
         let keeps_case = std::mem::take(&mut self.keeps_case);
 
         if taps.is_empty() {
@@ -1329,6 +1329,13 @@ impl WordDecoder {
             .first()
             .map(|c| c.word.clone())
             .unwrap_or_else(|| raw_literal.clone());
+        // `MSc`: nobody knows the word with one capital either.
+        if is_late_shift && !raw_is_known && winner.eq_ignore_ascii_case(&raw_literal) {
+            is_late_shift = false;
+            self.letter_cases[1] = LetterCase::Shift;
+            word_case = WordCase::Mixed;
+            typed = as_typed.clone();
+        }
         // As the model knows it.
         let plain_winner = if word_case == WordCase::Mixed { String::new() } else { winner.clone() };
         let force_upper = word_case == WordCase::Upper;
@@ -1649,7 +1656,8 @@ impl WordDecoder {
     }
 
     /// `THe`, `LOndon`: on real keys Shift is easily let go one letter too late. Takes the second capital away
-    /// unless the word is known like that or may be initials with an s (`IDs`, `MPs`).
+    /// unless the word is known like that or may be initials with an ending (`IDs`, `OKed`). If it turns out that
+    /// nobody knows the word, it gets the capital back.
     pub(crate) fn settle_late_shift(&mut self, spatial: &SpatialModel, lexicon: &Lexicon, brain: &PersonalBrain) {
         self.late_shift = None;
         if self.keeps_case || !self.has_late_shift() {
@@ -1659,7 +1667,7 @@ impl WordDecoder {
         let alpha = alpha_key(&typed);
         let listed = lexicon.lookup_alpha(&alpha);
         let is_known_so = brain.canonical_override(&alpha).into_iter().chain(listed.map(|f| f.1)).any(|w| w == typed);
-        let may_be_initials = alpha.len() == 3 && alpha.ends_with('s') && {
+        let may_be_initials = matches!(&alpha[2..], "s" | "ed" | "ing") && {
             let everyday = listed.is_some_and(|(_, word, lp)| lp > INITIALS_LP && !has_inner_capital(word));
             !everyday || !alpha.bytes().any(is_ascii_vowel)
         };

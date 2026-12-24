@@ -1054,9 +1054,9 @@ impl FluxKeyEngine {
         self.learn_edited_word();
         let insisted = self.note_retyped_word();
         self.decoder.insisted = insisted;
+        let has_inner_capital = self.decoder.has_typed_inner_capital();
         self.decoder.settle_late_shift(&self.spatial, &self.lexicon, &self.brain);
-        let typed_inner_capital = self.decoder.has_typed_inner_capital();
-        let typed_title_case = self.decoder.has_typed_title_case();
+        let has_title_case = self.decoder.has_typed_title_case();
         let auto_capital = self.decoder.has_auto_capital();
         let after_symbol = self.decoder.after_symbol;
         if self.model.in_place().is_some_and(|m| m.when == When::AtCommit) {
@@ -1091,6 +1091,8 @@ impl FluxKeyEngine {
         if action.merged_prev_word {
             self.pending_obs = None;
         }
+        let typed_inner_capital = has_inner_capital && !self.decoder.lattice.last().is_some_and(|s| s.late_shift);
+        let typed_title_case = has_title_case && !typed_inner_capital;
         // `Happy Birthday Everyone`: such capitals belong to the title. The first word of a sentence has one
         // anyway, and `I` always.
         let is_i = |word: &str| word.split('\'').next() == Some("I");
