@@ -34,7 +34,7 @@ internal class WordsPage(host: SettingsActivity) : Page(host, "Your words") {
 
     init {
         addPicture()
-        add(kit.title(title))
+        addTitle()
         add(lists)
         add(totals)
         kit.painted { for (s in shown) s.kit.repaint(it) }

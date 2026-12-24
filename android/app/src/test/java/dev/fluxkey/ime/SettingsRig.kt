@@ -3,14 +3,17 @@ package dev.fluxkey.ime
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Looper
 import android.provider.Settings
+import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
+import dev.fluxkey.ime.keys.inputDevice
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import java.util.concurrent.ExecutorService
@@ -66,4 +69,11 @@ internal fun installKeyboard(enabled: Boolean, current: Boolean) {
         app.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD,
         if (current) id.flattenToShortString() else "com.example.other/.Keyboard",
     )
+}
+
+/** Makes this a phone with keys of its own, on which somebody has typed. */
+internal fun haveKeys() {
+    val app = RuntimeEnvironment.getApplication()
+    FluxPrefs(app).realKeysUsed = true
+    shadowOf(app.getSystemService(InputManager::class.java)).addInputDevice(inputDevice(5, "keys", InputDevice.SOURCE_KEYBOARD, isAlphabetic = true))
 }

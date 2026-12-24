@@ -580,7 +580,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
         s.frame(keyboard.scale, keyboard.x, s.preview.measuredHeight.toFloat(), s.paneWidth / 2f, top, sky = top)
     }
 
-    private val name = kit.titleBesideBack(title)
+    override val slot = kit.titleBesideBack(title)
     private val settings = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
 
     /** The three keys show what becomes of this one. It is the letter pressed last. */
@@ -628,7 +628,6 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
 
     init {
         Recorder.endIfLeft()
-        addWide(name)
         add(settings)
         add(recording)
         add(room)
@@ -794,13 +793,13 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
         settings.visibility = visible(recorder == null)
         recording.visibility = visible(recorder != null)
         if (recorder == null) {
-            name.text = title
+            slot.text = title
             shownStep = -1
             return
         }
         val isLast = recorder.sentence == null
         done.visibility = visible(isLast)
-        name.text = if (isLast) title else "${recorder.step + 1} of ${Recorder.SENTENCES.size}"
+        slot.text = if (isLast) title else "${recorder.step + 1} of ${Recorder.SENTENCES.size}"
         val typed = if (recorder.isTyped) Int.MAX_VALUE else recorder.typed
         if (recorder.step == shownStep && typed == shownTyped && !isLast) return
         shownStep = recorder.step

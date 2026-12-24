@@ -91,7 +91,7 @@ internal class ThemeBands(private val host: SettingsActivity, private val kit: K
         }
         val middle = bands[chosen].top0 + heightOf(chosen) / 2
         // The page colour below the picture is on its way too.
-        val ground = s.ground - s.insetTop - top + scrolled
+        val ground = s.ground - s.insetTop - kit.dp(TOP) - top + scrolled
         window.set(0, (middle * (1f - shown)).toInt(), width, minOf(middle + (height - middle) * shown, ground).toInt())
         if (window.bottom < window.top) window.bottom = window.top
         clipBounds = window
@@ -184,7 +184,7 @@ internal class ThemeBands(private val host: SettingsActivity, private val kit: K
         } else {
             scale = s.preview.scaleX
             x = s.preview.translationX + letterBounds.left * scale
-            y = s.preview.translationY + letterBounds.top * scale + scrolled - s.insetTop - top
+            y = s.preview.translationY + letterBounds.top * scale + scrolled - s.insetTop - kit.dp(TOP) - top
         }
         for (i in bands.indices) bands[i].letterAt(scale, x, y)
         reveal()

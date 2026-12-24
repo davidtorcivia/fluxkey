@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.os.Build
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -31,7 +32,7 @@ internal enum class Pane {
 internal class SettingsShell(private val kit: Kit, val stage: KeyStage) : ViewGroup(kit.context) {
     val pages = Pages(kit.context)
 
-    /** The title next to the way back, above a page that is [Pane.BELOW]. */
+    /** The title next to the way back, above the page. */
     val slot = FrameLayout(kit.context)
     val message = FrameLayout(kit.context)
     val back = kit.backKey()
@@ -43,13 +44,9 @@ internal class SettingsShell(private val kit: Kit, val stage: KeyStage) : ViewGr
     /** The real keyboard was put away. */
     var onKeyboardClosed: () -> Unit = {}
 
-    /**
-     * The page has been scrolled this far. The picture goes with a page that lies on it, and the way back
-     * with every page that would otherwise pass under it.
-     */
+    /** The page has been scrolled this far. The picture goes with a page that lies on it. */
     fun scrolled(y: Int) {
         stage.scroll = if (pane == Pane.OVER && !beside) y.toFloat() else 0f
-        back.translationY = if (pane == Pane.BELOW) 0f else -y.toFloat()
     }
 
     private val bars = Rect()
@@ -86,7 +83,7 @@ internal class SettingsShell(private val kit: Kit, val stage: KeyStage) : ViewGr
     }
 
     /** Room a page of kind [Pane.OVER] leaves for the crop above its first line. */
-    val headroom: Int get() = if (beside) kit.dp(if (back.visibility == VISIBLE) Kit.HEADER else 24) else (stage.horizon - bars.top).toInt()
+    val headroom: Int get() = if (!beside) (stage.horizon.toInt() - pagesTop()).coerceAtLeast(0) else if (back.visibility == VISIBLE) 0 else kit.dp(24)
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
@@ -95,6 +92,7 @@ internal class SettingsShell(private val kit: Kit, val stage: KeyStage) : ViewGr
         stage.paneWidth = if (beside) bars.left + min(kit.dp(412), ((w - bars.left - bars.right) * 0.46f).toInt()) else w
         stage.insetTop = bars.top
         stage.horizon = if (beside) h.toFloat() else h * horizon
+        stage.headerBottom = pagesTop()
         stage.measure(exactly(w), exactly(h))
 
         val pageWidth = if (beside) w - stage.paneWidth else w
@@ -112,10 +110,27 @@ internal class SettingsShell(private val kit: Kit, val stage: KeyStage) : ViewGr
         setMeasuredDimension(w, h)
     }
 
+    /** Below the way back, so that nothing that is scrolled comes under it or under the clock. */
     private fun pagesTop() = when {
-        pane != Pane.BELOW -> bars.top
-        beside -> bars.top + kit.dp(Kit.HEADER)
-        else -> stage.horizon.toInt()
+        pane == Pane.BELOW && !beside -> stage.horizon.toInt()
+        back.visibility == VISIBLE -> bars.top + kit.dp(Kit.HEADER)
+        else -> bars.top
+    }
+
+    /** Next to the way back a thumb can still scroll the page, or try a key of the picture. */
+    private fun isForPage(event: MotionEvent): Boolean {
+        val page = pages.current as? PageScroll ?: return false
+        return page.takesTouches && pane != Pane.BELOW && event.y < page.top && event.x > back.right
+    }
+
+    override fun onInterceptTouchEvent(event: MotionEvent) = event.actionMasked == MotionEvent.ACTION_DOWN && isForPage(event)
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !isForPage(event)) return false
+        val page = pages.current ?: return false
+        event.offsetLocation(-page.left.toFloat(), -page.top.toFloat())
+        return page.onTouchEvent(event)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {

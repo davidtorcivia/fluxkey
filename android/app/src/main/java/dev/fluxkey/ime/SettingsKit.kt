@@ -80,7 +80,7 @@ internal class Kit(val context: Context, palette: Palette) {
         for (i in syncs.indices) syncs[i]()
     }
 
-    /** The name of a screen, on one line with the way back. */
+    /** The name of a screen, next to the way back. */
     fun titleBesideBack(title: String) = text(TITLE, medium = true).apply {
         text = title
         isAccessibilityHeading = true
@@ -88,8 +88,6 @@ internal class Kit(val context: Context, palette: Palette) {
         gravity = Gravity.CENTER_VERTICAL
         maxLines = 1
         setAutoSizeTextTypeUniformWithConfiguration(14, (TITLE * resources.configuration.fontScale).toInt(), 1, TypedValue.COMPLEX_UNIT_DIP)
-        setPadding(dp(SettingsShell.BACK_END), 0, dp(INSET), 0)
-        layoutParams = LinearLayout.LayoutParams(MATCH, dp(HEADER))
     }
 
     fun text(size: Float, medium: Boolean = false, color: (Palette) -> Int = Palette::text) = TextView(context).apply {
@@ -561,7 +559,7 @@ internal class PageScroll(kit: Kit, column: View) : ScrollView(kit.context) {
     /** The page moved, or was touched where only the picture behind it is. */
     var onScrolled: () -> Unit = {}
     var onPicture: (x: Float, y: Float) -> Unit = { _, _ -> }
-    var pictureHeight: () -> Int = { 0 }
+    var pictureHeight: () -> Int = { Int.MIN_VALUE }
 
     /** Off while the page is not there to be seen, so that the second half of a double tap changes nothing. */
     var takesTouches = true
