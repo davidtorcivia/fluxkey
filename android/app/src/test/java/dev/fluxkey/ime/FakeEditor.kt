@@ -5,6 +5,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.Selection
 import android.text.SpannableStringBuilder
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
@@ -77,6 +78,35 @@ class FakeEditor(context: Context, text: String = "", private val queued: Boolea
         buffer.replace(0, buffer.length, marked.replace("|", ""))
         BaseInputConnection.removeComposingSpans(buffer)
         Selection.setSelection(buffer, a, b)
+    }
+
+    /** What an app does with a key that the keyboard left to it. Returns false if it is none for a text. */
+    fun key(event: KeyEvent): Boolean {
+        val char = event.unicodeChar
+        val isText = !event.isCtrlPressed && char != 0 && char and KeyCharacterMap.COMBINING_ACCENT == 0
+        val step: (() -> Unit) = when (event.keyCode) {
+            KeyEvent.KEYCODE_DEL -> {
+                { write("", from = if (selStart == selEnd) maxOf(0, selStart - 1) else selStart) }
+            }
+            KeyEvent.KEYCODE_ENTER -> {
+                { write("\n") }
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> {
+                { Selection.setSelection(buffer, maxOf(0, selStart - 1)) }
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                { Selection.setSelection(buffer, minOf(buffer.length, selEnd + 1)) }
+            }
+            else -> if (isText) ({ write(char.toChar().toString()) }) else return false
+        }
+        if (event.action == KeyEvent.ACTION_DOWN) step()
+        return true
+    }
+
+    private fun write(text: String, from: Int = selStart) {
+        val end = selEnd
+        buffer.replace(from, end, text)
+        Selection.setSelection(buffer, from + text.length)
     }
 
     val selStart get() = Selection.getSelectionStart(buffer)

@@ -824,16 +824,18 @@ class InputConnectionBridge {
         }
     }
 
-    fun performEnterOrAction(ic: InputConnection?) {
-        ic ?: return
+    /** Returns true if it was the action of the field, and false for a new line, or whatever the app makes of the key. */
+    fun performEnterOrAction(ic: InputConnection?): Boolean {
+        ic ?: return false
         ic.finishComposingText()
         if (imeActionId != EditorInfo.IME_ACTION_NONE &&
             imeActionId != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
-            if (ic.performEditorAction(imeActionId)) return
+            if (ic.performEditorAction(imeActionId)) return true
         }
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
         ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        return false
     }
 
     /** Zero-IPC in-memory auto-capitalization check from an already-read `before` string. */
