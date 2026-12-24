@@ -10,6 +10,8 @@ import android.graphics.RectF
 import android.os.Bundle
 import android.text.InputFilter
 import android.text.InputType
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -18,7 +20,7 @@ import android.widget.RadioButton
 import android.widget.Switch
 import kotlin.math.abs
 
-internal enum class Route { MAIN, THEME, SIZE, TYPING, GESTURES, SHORTCUTS, SHORTCUT, WORDS, MODEL, VOICE, BACKUP }
+internal enum class Route { MAIN, THEME, SIZE, KEYS, TYPING, GESTURES, SHORTCUTS, SHORTCUT, WORDS, MODEL, VOICE, BACKUP }
 
 /** One screen of the settings. */
 internal abstract class Page(val host: SettingsActivity, val title: String) {
@@ -40,6 +42,9 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
     /** Stays put above a page that scrolls under the crop. */
     open val slot: View? = null
 
+    /** Lies at the lower edge of the picture, over the page if that goes so far. */
+    open val dock: View? = null
+
     /** The screen came to the front, by navigation or from another app. */
     open fun onShown() = refresh()
 
@@ -50,6 +55,16 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
 
     /** The app is being left, perhaps for good. */
     open fun onPaused() {}
+
+    /** A real key, or a thumb on a surface that is not the screen. True if that was all it was for. */
+    open fun onKey(event: KeyEvent) = false
+    open fun onPad(event: MotionEvent) = false
+
+    /** The window got the focus or lost it. */
+    open fun onFocus(isHere: Boolean) {}
+
+    /** True if there was something to leave before the screen itself. */
+    open fun onBack() = false
 
     /** What fades when this screen comes or goes, and how long it takes to be gone. */
     open val fading: List<View> get() = listOfNotNull(view, slot)
@@ -97,6 +112,7 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
             Route.MAIN -> MainPage(host)
             Route.THEME -> ThemePage(host)
             Route.SIZE -> SizePage(host)
+            Route.KEYS -> KeysPage(host)
             Route.TYPING -> TypingPage(host)
             Route.GESTURES -> GesturesPage(host)
             Route.SHORTCUTS -> ShortcutsPage(host)
@@ -121,6 +137,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
     private val firstSteps = slot(20, turnOn, switchTo)
     private val tryOut: EditText = kit.field("Type here to try it", lines = 3)
     private val tryOutSlot = slot(14, tryOut)
+    private val keys = kit.largeRow("Keys") { open(Route.KEYS) }
     private val model = kit.largeRow("Language model") { open(Route.MODEL) }
     private val voice = kit.largeRow("Voice typing") { open(Route.VOICE) }
     private val ownSettings = kit.largeRow("Use my settings again", "Off after a crash") { tryAgain() }.apply { stacked = true }
@@ -135,6 +152,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             ownSettings,
             kit.largeRow("Theme") { open(Route.THEME) },
             kit.largeRow("Size and layout") { open(Route.SIZE) },
+            keys,
             kit.largeRow("Typing") { open(Route.TYPING) },
             kit.largeRow("Gestures") { open(Route.GESTURES) },
             kit.largeRow("Shortcuts") { open(Route.SHORTCUTS) },
@@ -151,6 +169,7 @@ private class MainPage(host: SettingsActivity) : Page(host, "FluxKey") {
             val off = CrashGuard.level(host)
             model.value(ModelDownloader.progress().ifEmpty { if (off != CrashGuard.NORMAL && host.modelFile() != null) "Off" else "" })
             voice.value(VoiceDownloader.progress().ifEmpty { if (CrashGuard.speechAllowed(host) && off != CrashGuard.BASIC) "" else "Off" })
+            keys.visibility = visible(hasRealKeys(prefs))
             ownSettings.visibility = visible(off == CrashGuard.BASIC)
             backup.value(if (AutoBackup.status(host).problem != null) "Not saved" else "")
             setup = host.setupState()
