@@ -1099,7 +1099,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeStatsJson(
         let (lex_n, learned_n, anti_n, neural, posture) = eng.stats_summary();
         let call_ms = safe_f32(eng.model.call_ms());
         format!(
-            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelCallMs\":{call_ms:.1},\"posture\":{posture},\"panics\":{panics},\"panicAt\":\"{}\"}}",
+            "{{\"lexiconWords\":{lex_n},\"learnedWords\":{learned_n},\"antiCorrections\":{anti_n},\"neuralLoaded\":{neural},\"modelCallMs\":{call_ms:.3},\"posture\":{posture},\"panics\":{panics},\"panicAt\":\"{}\"}}",
             escape_json(&panic_at)
         )
     });
