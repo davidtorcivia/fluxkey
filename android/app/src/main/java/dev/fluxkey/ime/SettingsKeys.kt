@@ -808,20 +808,21 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
         val isLast = recorder.sentence == null
         done.visibility = visible(isLast)
         slot.text = if (isLast) title else "${recorder.step + 1} of ${Recorder.SENTENCES.size}"
-        val typed = if (recorder.isTyped) Int.MAX_VALUE else recorder.typed
-        if (recorder.step == shownStep && typed == shownTyped && !isLast) return
+        if (isLast) picture.asked = { k -> k.code !in SYSTEM && !recorder.wasHeld(k.code, k.scan) }
+        val typed = if (recorder.isTyped || isLast && picture.keys.none(picture.asked)) Int.MAX_VALUE else recorder.typed
+        if (recorder.step == shownStep && typed == shownTyped) return
         shownStep = recorder.step
         shownTyped = typed
         showSentence()
-        picture.asked = if (isLast) { k -> k.code !in SYSTEM && !recorder.hasSeen(k.code, k.scan) }
-        else if (recorder.isTyped) { k -> k.code == KeyEvent.KEYCODE_ENTER } else { _ -> false }
+        if (!isLast) picture.asked = if (recorder.isTyped) { k -> k.code == KeyEvent.KEYCODE_ENTER } else { _ -> false }
     }
 
     /** What has been typed is as bright as it gets. */
     private fun showSentence() {
         val recorder = Recorder.current ?: return
         val text = recorder.sentence
-        sentence.text = SpannableString(text ?: "Now the keys with a frame, once short and once long.").apply {
+        val rest = if (picture.keys.any(picture.asked)) "Hold each outlined key for a second." else "That is all."
+        sentence.text = SpannableString(text ?: rest).apply {
             setSpan(ForegroundColorSpan(kit.palette.text), 0, if (text == null) length else min(recorder.typed, length), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
