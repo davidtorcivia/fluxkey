@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What was learned goes along to a new phone, but never to a server. A crash of the old phone says nothing about the new one. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="crash_guard.xml" />
+        <exclude domain="file" path="crash_stack.txt" />
+    </device-transfer>
+</data-extraction-rules>
