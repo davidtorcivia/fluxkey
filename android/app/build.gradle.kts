@@ -1,4 +1,6 @@
 import java.util.Properties
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 plugins {
     id("com.android.application")
@@ -83,6 +85,10 @@ android {
         unitTests.all {
             it.systemProperty("java.library.path", rootProject.file("../core/target/release").path)
             it.systemProperty("fluxkey.assets", file("src/main/assets").path)
+            it.testLogging {
+                events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+                exceptionFormat = TestExceptionFormat.FULL
+            }
         }
     }
 
