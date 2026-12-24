@@ -147,6 +147,25 @@ class PageOnlyTest {
     }
 
     @Test
+    fun thePageCanTakeOverFromTheKeysInTheMiddle() {
+        rig = KeyboardRig(WITH_REAL_KEYS)
+        var gone = 0
+        rig.view.onPageGone = { gone++ }
+        rig.view.openVoice()
+        rig.draw()
+        panel.text = "See you"
+        rig.view.isPageOnly = true
+        rig.layout()
+        bitmap = Bitmap.createBitmap(rig.view.width, rig.view.height, Bitmap.Config.ARGB_8888)
+        frames(1500)
+        assertEquals("See you", panel.page.lines().joinToString(" "))
+        rig.view.closeVoice()
+        frames(1500)
+        assertTrue(isEmpty())
+        assertEquals(1, gone)
+    }
+
+    @Test
     fun withoutAnimationsItIsThereAndGoneAtOnce() {
         animate(0f)
         var gone = 0

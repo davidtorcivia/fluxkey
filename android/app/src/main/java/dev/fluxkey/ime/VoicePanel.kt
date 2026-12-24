@@ -146,8 +146,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var rows = 1
     private var hair = 1f
 
-    /** Nobody was told yet that the page is gone. */
-    private var isToldLater = false
+    /** Somebody waits to hear that the page is gone. */
+    private var isAwaited = false
 
     private var softInk = 0
     private val plate = RectF()
@@ -203,7 +203,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         grown.go(1f, 240, 30, SETTLE)
         if (kb.isPageOnly) {
             sheet.go(1f, 90)
-            isToldLater = true
+            isAwaited = true
         }
         // Turned to its side in the middle of a sentence, the phone has no keys to begin with.
         if (kb.width == 0) settle()
@@ -271,6 +271,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     fun onFormChanged() {
         if (!isOpen) settle()
         sheet.set(if (isOpen && kb.isPageOnly) 1f else 0f)
+        isAwaited = isOpen && kb.isPageOnly
         for (g in gone) g.set(if (isOpen) 1f else 0f)
     }
 
@@ -416,8 +417,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     }
 
     private fun tellGone() {
-        if (!isToldLater) return
-        isToldLater = false
+        if (!isAwaited) return
+        isAwaited = false
         kb.mainHandler.post { if (!isOpen && kb.isPageOnly) kb.onPageGone() }
     }
 
