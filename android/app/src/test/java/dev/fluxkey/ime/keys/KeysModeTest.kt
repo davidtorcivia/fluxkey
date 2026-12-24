@@ -346,11 +346,12 @@ class KeysModeTest : ServiceRig() {
     }
 
     @Test fun `nothing is built once the keyboard is gone`() {
-        haveKeys()
+        attach(5)
         open()
         type("he")
+        settle()
         val gone = ime.keys
-        gone.empty(isHeld = true)
+        assertTrue(gone.isOn)
         // One job is on its way when it goes, and one comes after that.
         ReflectionHelpers.setField(ime, "mInputStarted", false)
         gone.finishField()
@@ -358,7 +359,7 @@ class KeysModeTest : ServiceRig() {
         gone.finishField()
         gone.onHidden()
         shadowOf(Looper.getMainLooper()).idle()
-        assertFalse("the bar would have come back", gone.isOn)
+        assertTrue("the glass would have been built", gone.isOn)
     }
 
     @Test fun `the bar covers no text and grows once`() {
