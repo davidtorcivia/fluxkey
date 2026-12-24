@@ -293,8 +293,20 @@ class KeyRouterTest {
         for (i in 1..20) assertTrue(repeat(Keys.BACK, i))
         up(Keys.BACK); up(Keys.ALT)
         expect("delete word")
-        tap(Keys.ALT); tap(Keys.BACK); tap(Keys.BACK)
-        expect("delete word, back")
+        type("w")
+        expect("w")
+    }
+
+    @Test
+    fun `an Alt that nobody holds deletes no word`() {
+        type("hi"); tap(Keys.ALT); tap(Keys.BACK)
+        assertNull(board.mark)
+        type("w")
+        expect("h, i, back, w")
+        tap(Keys.ALT); tap(Keys.ALT); type("we"); tap(Keys.BACK)
+        assertEquals("ALT locked", board.mark)
+        type("r")
+        expect("sign 1, sign 2, back, sign 3")
     }
 
     @Test
@@ -343,7 +355,8 @@ class KeyRouterTest {
     fun `Sym does the swipes`() {
         down(Keys.SYM); tap("z", 80); tap("n"); tap(Keys.BACK); up(Keys.SYM, 50)
         expect("take back, next, delete word")
-        down(Keys.SYM); tap(Keys.ENTER, 80); up(Keys.SYM, 50)
+        pause(100)
+        down(Keys.SYM); tap(Keys.ENTER, 100); up(Keys.SYM, 50)
         expect("enter SEND")
         type("a")
         expect("a")
@@ -373,10 +386,81 @@ class KeyRouterTest {
 
     @Test
     fun `Sym and Enter or Backspace let go in the wrong order`() {
-        down(Keys.SYM); down(Keys.ENTER, 50); up(Keys.SYM, 50); up(Keys.ENTER, 20)
+        down(Keys.SYM); down(Keys.ENTER, 120); up(Keys.SYM, 50); up(Keys.ENTER, 20)
         expect("enter SEND")
         down(Keys.SYM, 300); down(Keys.BACK, 50); up(Keys.SYM, 50); up(Keys.BACK, 20)
         expect("delete word")
+    }
+
+    @Test
+    fun `Sym and Enter send only if nobody can have meant less`() {
+        down(Keys.SYM); down(Keys.ENTER, 15); up(Keys.ENTER, 45); up(Keys.SYM, 20)
+        expect("enter USUAL")
+        down(Keys.SYM, 1000); down(Keys.ENTER, 99); up(Keys.SYM, 30); up(Keys.ENTER, 20)
+        expect("enter USUAL")
+        down(Keys.ENTER, 1000); down(Keys.SYM, 10); up(Keys.ENTER, 50); up(Keys.SYM, 20)
+        expect("enter USUAL")
+        down("k", 1000); down(Keys.SYM, 120); up("k"); down(Keys.ENTER, 129); up(Keys.ENTER, 50); up(Keys.SYM, 20)
+        expect("k, enter USUAL")
+        down(Keys.SYM, 1000); tap("v", 100); down(Keys.ENTER, 100); up(Keys.ENTER, 50); up(Keys.SYM, 20)
+        expect("ctrl v, enter USUAL")
+        type("k"); down(Keys.SYM, 100); down(Keys.ENTER, 100); up(Keys.ENTER, 50); up(Keys.SYM, 20)
+        expect("k, enter SEND")
+    }
+
+    @Test
+    fun `Sym hit together with another key means nothing`() {
+        for (key in listOf("m", Keys.SPACE, Keys.BACK, Keys.ENTER)) {
+            val what = mapOf(Keys.SPACE to "space", Keys.ENTER to "enter USUAL")[key] ?: key
+            // First Sym or the other key, and either of them up first.
+            down(Keys.SYM, 1000); down(key, 49); up(key, 50); up(Keys.SYM, 10); type("a")
+            down(Keys.SYM, 1000); down(key, 49); up(Keys.SYM, 50); up(key, 10); type("a")
+            down(key, 1000); down(Keys.SYM, 49); up(key, 50); up(Keys.SYM, 10); type("a")
+            down(key, 1000); down(Keys.SYM, 49); up(Keys.SYM, 50); up(key, 10); type("a")
+            expect(List(4) { "$what, a" }.joinToString(", "))
+        }
+    }
+
+    @Test
+    fun `Sym in a word that comes slowly`() {
+        // "to make", with Sym just before and just after the m.
+        for (ms in listOf(120L, 180L, 250L)) {
+            tap("o", ms); tap(Keys.SPACE, ms - 60)
+            down(Keys.SYM, ms - 70); down("m", 10); up("m", 60); up(Keys.SYM, 10); tap("a", ms - 70)
+            tap(Keys.SPACE, ms - 60)
+            down("m", ms - 60); down(Keys.SYM, 10); up(Keys.SYM, 50); up("m", 10); tap("a", ms - 70)
+            expect("o, space, m, a, space, m, a")
+        }
+        // Space is typing too.
+        tap(Keys.SPACE, 500); down(Keys.SYM, 60); up(Keys.SYM, 50); down("a", 60); up("a", 60)
+        expect("space, a")
+    }
+
+    @Test
+    fun `Alt hit together with a letter means nothing`() {
+        down("z"); down(Keys.ALT, 20); up("z", 60); up(Keys.ALT, 10); type("a")
+        down(Keys.ALT, 500); down("z", 20); up("z", 60); up(Keys.ALT, 10); type("a")
+        expect("z, a, z, a")
+        down(Keys.ALT, 500); down("z", 30); up("z", 60); up(Keys.ALT, 10)
+        expect("sign 7")
+        // Two thumbs.
+        down("z", 500); down(Keys.SHIFT, 20); up("z", 60); down("t", 20); up("t", 20); up(Keys.SHIFT, 20)
+        expect("z, t HELD")
+        down(Keys.SPACE, 500); down(Keys.SHIFT, 20); down("t", 20); up(Keys.SPACE, 20); up("t", 20); up(Keys.SHIFT, 20)
+        expect("space, t HELD")
+        down(Keys.SPACE, 500); down(Keys.ALT, 20); up(Keys.SPACE, 20); down("t", 40); up("t", 40); up(Keys.ALT, 20)
+        expect("space, sign (")
+    }
+
+    @Test
+    fun `a full keyboard has its keys apart`() {
+        fun key(code: Int, isDown: Boolean, after: Long, plain: Char = '\u0000'): Boolean {
+            pause(after)
+            return router.onKey(KeyIn(code, code, isDown, 0, timer.nowMs, plain.code, 0, KeyEvent.META_ALT_RIGHT_ON, isBuiltIn = false))
+        }
+        key(KeyEvent.KEYCODE_ALT_RIGHT, true, 0); key(KeyEvent.KEYCODE_C, true, 30, 'c')
+        key(KeyEvent.KEYCODE_C, false, 40, 'c'); key(KeyEvent.KEYCODE_ALT_RIGHT, false, 10)
+        expect("ctrl c")
     }
 
     // --- Speaking
@@ -410,7 +494,7 @@ class KeyRouterTest {
         fun check(what: String, vararg names: String) {
             speak()
             down(names[0], 300)
-            names.drop(1).forEach { down(it, 80) }
+            names.drop(1).forEach { down(it, 100) }
             names.reversed().forEach { up(it, 60) }
             expect(what)
             assertNull(board.mark)
@@ -483,7 +567,7 @@ class KeyRouterTest {
         }
         openLine()
         for (key in listOf("c", "v", "q", Keys.ENTER)) {
-            down(Keys.SYM, 200); tap(key, 60); up(Keys.SYM, 50)
+            down(Keys.SYM, 200); tap(key, 100); up(Keys.SYM, 50)
         }
         down(Keys.SHIFT, 100); tap(Keys.ENTER, 50); up(Keys.SHIFT)
         expect("")
@@ -622,7 +706,7 @@ class KeyRouterTest {
         assertTrue(tap("a"))
         expect("talk false, a")
         // The space is written, so the letter has to go the same way.
-        tap("d"); down(Keys.SYM, 40); down(Keys.SPACE, 40); assertTrue(down("i", 40))
+        tap("d"); down(Keys.SYM, 40); down(Keys.SPACE, 60); assertTrue(down("i", 40))
         expect("space, i")
     }
 
@@ -703,6 +787,34 @@ class KeyRouterTest {
         assertTrue(key(KeyEvent.KEYCODE_C, true, altGr, 'c'))
         assertTrue(key(KeyEvent.KEYCODE_C, false, altGr, 'c'))
         assertTrue(key(KeyEvent.KEYCODE_ALT_RIGHT, false))
+        expect("ctrl c")
+    }
+
+    @Test
+    fun `right Alt writes what another keyboard has there`() {
+        fun tap(code: Int, plain: Char, altGr: Char = '\u0000', isShift: Boolean = false, after: Long = 20): Boolean {
+            pause(after)
+            val meta = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON or if (isShift) KeyEvent.META_SHIFT_ON else 0
+            val key = KeyIn(code, code, true, 0, timer.nowMs, plain.code, altGr.code, meta, isBuiltIn = false)
+            val isOurs = router.onKey(key)
+            pause(50)
+            assertEquals(isOurs, router.onKey(key.copy(isDown = false, timeMs = timer.nowMs)))
+            return isOurs
+        }
+        val alt = KeyIn(KeyEvent.KEYCODE_ALT_RIGHT, 100, true, 0, timer.nowMs, 0, 0, KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON, isBuiltIn = false)
+        router.onKey(alt)
+        assertTrue(tap(KeyEvent.KEYCODE_Q, 'q', '@'))
+        assertTrue(tap(KeyEvent.KEYCODE_A, 'a', 'ą'))
+        assertTrue(tap(KeyEvent.KEYCODE_A, 'a', 'Ą', isShift = true))
+        assertTrue(tap(KeyEvent.KEYCODE_7, '7', '{'))
+        // It is up late.
+        assertTrue(tap(KeyEvent.KEYCODE_C, 'c'))
+        router.onKey(alt.copy(isDown = false, timeMs = timer.nowMs, meta = 0))
+        expect("sign @, ą, ą HELD, sign {, c")
+        pause(500)
+        router.onKey(alt.copy(timeMs = timer.nowMs))
+        assertTrue(tap(KeyEvent.KEYCODE_C, 'c'))
+        router.onKey(alt.copy(isDown = false, timeMs = timer.nowMs, meta = 0))
         expect("ctrl c")
     }
 

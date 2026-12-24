@@ -30,6 +30,9 @@ internal class KeyDevice(
     /** [KeyIn.id] of the key that the user made Sym, 0 if none. */
     var symKey = 0
 
+    /** While that key is down: what the phone calls it. 0 otherwise. */
+    private var symCode = 0
+
     /** The keyboard of the phone itself, without a key pressed. */
     val isBuiltInThere: Boolean
         get() = isBuiltInProven || hasBuiltIn ?: (builtIn() != null).also { hasBuiltIn = it }
@@ -44,6 +47,7 @@ internal class KeyDevice(
         val letters = lettersOf(event)
         val index = event.keyCode - KeyEvent.KEYCODE_A
         val isLetter = index in 0..25
+        val meta = metaOf(event)
         if (isLetter && event.action == KeyEvent.ACTION_DOWN) {
             if (letters.isBuiltIn) {
                 isBuiltInProven = true
@@ -58,13 +62,43 @@ internal class KeyDevice(
             repeat = event.repeatCount,
             timeMs = event.eventTime,
             // Nothing else can say what Shift makes of a digit.
-            plain = if (isLetter) letters.plain[index] else charOf(event, event.metaState and SHIFTS),
-            alt = if (isLetter) letters.alt[index] else charOf(event, KeyEvent.META_ALT_ON),
-            meta = event.metaState,
+            plain = if (isLetter) letters.plain[index] else charOf(event, meta and SHIFTS),
+            alt = when {
+                !letters.isBuiltIn && meta and KeyEvent.META_ALT_RIGHT_ON != 0 -> altGrOf(event, meta and SHIFTS)
+                isLetter -> letters.alt[index]
+                else -> charOf(event, KeyEvent.META_ALT_ON)
+            },
+            meta = meta,
             isCancelled = event.isCanceled,
             isBuiltIn = letters.isBuiltIn,
         )
-        return if (symKey != 0 && key.id == symKey) key.copy(code = KeyEvent.KEYCODE_SYM, plain = 0, alt = 0) else key
+        return if (isSymKey(event)) key.copy(code = KeyEvent.KEYCODE_SYM, plain = 0, alt = 0) else key
+    }
+
+    private fun isSymKey(event: KeyEvent) =
+        symKey != 0 && symKey == if (event.scanCode != 0) event.scanCode else -event.keyCode
+
+    /** The key that the user made Sym can be Ctrl or Alt for the phone. The other keys must not take it for that. */
+    private fun metaOf(event: KeyEvent): Int {
+        if (isSymKey(event)) symCode = if (event.action == KeyEvent.ACTION_DOWN) event.keyCode else 0
+        val bits = when (symCode) {
+            KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> KeyEvent.META_CTRL_MASK
+            KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> KeyEvent.META_ALT_MASK
+            KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> KeyEvent.META_SHIFT_MASK
+            KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> KeyEvent.META_META_MASK
+            else -> 0
+        }
+        val meta = event.metaState
+        if (meta and bits != 0) return meta and bits.inv() or KeyEvent.META_SYM_ON
+        // Its up got lost. Space sits on the fingerprint sensor, which knows nothing of the other keys.
+        if (!isSymKey(event) && event.keyCode != KeyEvent.KEYCODE_SPACE) symCode = 0
+        return meta
+    }
+
+    /** What only the right Alt writes. A sign that comes with either Alt is one for the left. */
+    private fun altGrOf(event: KeyEvent, shift: Int): Int {
+        val char = charOf(event, shift or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON)
+        return if (char == charOf(event, shift or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON)) 0 else char
     }
 
     /** A keyboard came, went or got another layout. */

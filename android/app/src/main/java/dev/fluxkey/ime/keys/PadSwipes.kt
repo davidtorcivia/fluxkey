@@ -31,9 +31,8 @@ internal object PadLimits {
     /** How much the main direction exceeds the other. */
     const val STRAIGHT = 2.5f
 
-    /** Farther and faster than this no thumb moves. The surface knows only one touch and took two for it. */
+    /** No thumb gets this far from one sample to the next. The surface knows only one touch and took two for it. */
     const val JUMP = 150f
-    const val JUMP_SPEED = 10f
 
     /** A thumb that stays this close for this long rests. A swipe can begin after that. */
     const val REST = 20f
@@ -210,8 +209,8 @@ internal class PadSwipes(
     }
 
     private fun move(x: Float, y: Float, timeMs: Long) {
-        val jump = hypot(x - lastX, y - lastY)
-        if (jump > PadLimits.JUMP && jump > PadLimits.JUMP_SPEED * (timeMs - lastMs)) isSpent = true
+        // However long ago the last sample was: a still thumb sends none.
+        if (hypot(x - lastX, y - lastY) > PadLimits.JUMP) isSpent = true
         lastX = x
         lastY = y
         lastMs = timeMs
