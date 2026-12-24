@@ -1,7 +1,12 @@
 package dev.fluxkey.ime
 
 import android.os.Build
+import android.text.Annotation
 import android.text.InputType
+import android.text.Spanned
+import android.text.style.CharacterStyle
+import android.text.style.ParagraphStyle
+import android.text.style.SuggestionSpan
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -418,7 +423,8 @@ class InputConnectionBridge {
 
     /**
      * Commits [word] in place of the composing word [composing] and changes the word before it from [oldPrevWord] to
-     * [newPrevWord], as one step for the app. Returns whether [oldPrevWord] was there; [word] is committed in any case.
+     * [newPrevWord], as one step for the app. If [oldPrevWord] is not there, [otherwise] is committed alone, and this
+     * returns false.
      */
     fun commitWordAndChangePrev(
         ic: InputConnection?,
@@ -427,13 +433,14 @@ class InputConnectionBridge {
         appendSpace: Boolean,
         oldPrevWord: String,
         newPrevWord: String,
+        otherwise: String = word,
     ): Boolean {
         ic ?: return false
         val before = readBeforeWord(ic, composing, oldPrevWord.length + 4)
         val now = before?.takeLast(oldPrevWord.length + 1)
         // With other capitals the user has edited it since.
         if (now == null || !now.startsWith(oldPrevWord) || !endsWithWord(before, "$oldPrevWord ")) {
-            commitWord(ic, word, appendSpace)
+            commitWord(ic, otherwise, appendSpace)
             return false
         }
         ic.beginBatchEdit()
@@ -477,6 +484,33 @@ class InputConnectionBridge {
         }
         return true
     }
+
+    /**
+     * True if the app has done something with the text before the cursor that would be lost if it was written again, such as
+     * a mention.
+     *
+     * @param length how much text is written anew. The last [later] characters of that are not what is being changed.
+     */
+    fun isMarkedByApp(ic: InputConnection?, length: Int, later: Int): Boolean {
+        val text = ic?.getTextBeforeCursor(length, InputConnection.GET_TEXT_WITH_STYLES) ?: return false
+        val from = (text.length - later).coerceAtLeast(0)
+        // Apps can have marks of their own, which the system does not pass on. An image has a character of its own.
+        if ((from until text.length).any { text[it] == '@' || text[it] == '\uFFFC' }) return true
+        val spans = (text as? Spanned)?.getSpans(from, text.length, Any::class.java) ?: return false
+        return spans.any { span ->
+            val isMark = span is CharacterStyle && span !is SuggestionSpan || span is ParagraphStyle || span is Annotation
+            isMark && text.getSpanFlags(span) and Spanned.SPAN_COMPOSING == 0 && text.getSpanEnd(span) > from &&
+                // All of it is bold or the like.
+                (text.getSpanStart(span) > 0 || text.getSpanEnd(span) < text.length)
+        }
+    }
+
+    /**
+     * Whether [before] ends in the middle of a word or behind one with letters that the engine does not know, such as "schö".
+     * Not where words need no spaces between them.
+     */
+    fun endsWithForeignWord(before: String): Boolean =
+        before.takeLastWhile { it.isLetter() || it == '\'' || it in '\u0300'..'\u036F' }.any { it in '\u00C0'..'\u058F' || it in '\u1E00'..'\u1FFF' }
 
     /**
      * Replaces the word before the last one: `too` in `I want too go `. The last one is [lastWord], followed by

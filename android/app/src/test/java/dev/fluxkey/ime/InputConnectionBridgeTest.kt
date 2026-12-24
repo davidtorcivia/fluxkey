@@ -1,6 +1,11 @@
 package dev.fluxkey.ime
 
+import android.text.Annotation
 import android.text.InputType
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.SuggestionSpan
+import android.text.style.UnderlineSpan
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import org.junit.Assert.assertEquals
@@ -429,6 +434,30 @@ open class InputConnectionBridgeTest {
             assertEquals(want, ed.toString())
             assertEquals(listOf(want), ed.batches)
         }
+    }
+
+    @Test fun `without the word before, the other one can be written instead`() {
+        ed.set("I want 2 |")
+        ic.setComposingText("ecat", 1)
+        assertFalse(bridge.commitWordAndChangePrev(ic, "ecat", "cat", appendSpace = true, "th", "the", otherwise = "ecat"))
+        assertEquals("I want 2 ecat |", ed.toString())
+    }
+
+    @Test fun `marks of the app are seen, those of the keyboard are not`() {
+        fun marked(text: String, later: Int, from: Int = 0, to: Int = 0, span: Any? = null, flags: Int = 0): Boolean {
+            ed.set(text)
+            if (span != null) ed.buffer.setSpan(span, from, to, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE or flags)
+            return bridge.isMarkedByApp(ic, ed.selStart, later)
+        }
+        assertFalse(marked("the so |", 3))
+        assertTrue(marked("the @so |", 4))
+        assertTrue(marked("the \uFFFC |", 2))
+        assertTrue(marked("the so |", 3, 4, 6, ForegroundColorSpan(1)))
+        assertTrue(marked("the so |", 3, 4, 6, Annotation("mention", "1")))
+        assertFalse("the changed word", marked("the so |", 3, 0, 3, ForegroundColorSpan(1)))
+        assertFalse("all of it", marked("the so |", 3, 0, 7, ForegroundColorSpan(1)))
+        assertFalse("spelling", marked("the so |", 3, 4, 6, SuggestionSpan(RuntimeEnvironment.getApplication(), arrayOf("sew"), 0)))
+        assertFalse(marked("the so|", 2, 4, 6, UnderlineSpan(), Spanned.SPAN_COMPOSING))
     }
 
     @Test fun `merge replaces both words`() {
