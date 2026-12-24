@@ -93,7 +93,7 @@ internal class Palette private constructor(
         }
 
         /** [color], moved towards [target] only as far as needed to reach [ratio] on [on]. */
-        private fun readable(color: Int, on: Int, target: Int, ratio: Float): Int {
+        fun readable(color: Int, on: Int, target: Int, ratio: Float): Int {
             for (step in 0..20) {
                 val c = blend(color, target, step / 20f)
                 if (contrast(c, on) >= ratio) return c

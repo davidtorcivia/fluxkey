@@ -80,7 +80,7 @@ class SettingsTest {
     // ---- Navigation ----
 
     @Test fun `every screen opens from the main one and goes back to it`() {
-        prefs.realKeysUsed = true
+        haveKeys()
         start()
         for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
             a.tap(name)
@@ -99,7 +99,7 @@ class SettingsTest {
         for (window in windows) for (scale in listOf(1f, 0f)) {
             RuntimeEnvironment.setQualifiers(window)
             setAnimatorScale(scale)
-            prefs.realKeysUsed = true
+            haveKeys()
             start()
             for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup", "FluxKey")) {
                 if (name != "FluxKey") a.tap(name) else @Suppress("DEPRECATION") a.onBackPressed()
@@ -532,7 +532,7 @@ class SettingsTest {
     }
 
     @Test fun `controls are large enough to hit`() {
-        prefs.realKeysUsed = true
+        haveKeys()
         prefs.keySurfaceSeen = true
         start()
         val dp = app.resources.displayMetrics.density

@@ -39,8 +39,9 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
     /** Where the page starts, as a share of the height. */
     open val horizon = 0.36f
 
-    /** Stays put above a page that scrolls under the crop. */
-    open val slot: View? = null
+    /** Stays put above the page, next to the way back. */
+    open val slot: View? get() = away
+    private var away: View? = null
 
     /** Lies at the lower edge of the picture, over the page if that goes so far. */
     open val dock: View? = null
@@ -105,6 +106,26 @@ internal abstract class Page(val host: SettingsActivity, val title: String) {
         }
         view.pictureHeight = { room.height }
         add(room)
+    }
+
+    /** The name of this screen under its picture, and at most one action. Once it is scrolled away it stands next to the way back. */
+    protected fun addTitle(action: View? = null) {
+        val line = kit.title(title, action)
+        add(line)
+        val name = kit.titleBesideBack(title).apply {
+            alpha = 0f
+            visibility = View.INVISIBLE
+            // The one on the page has said it.
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        away = FrameLayout(host).apply { addView(name) }
+        var isAway = false
+        view.setOnScrollChangeListener { _, _, y, _, _ ->
+            if (isAway == y > line.bottom - kit.dp(8)) return@setOnScrollChangeListener
+            isAway = !isAway
+            if (isAway) name.visibility = View.VISIBLE
+            name.animate().alpha(if (isAway) 1f else 0f).setDuration(SettingsShell.FADE_OUT_MS).withEndAction { if (!isAway) name.visibility = View.INVISIBLE }
+        }
     }
 
     companion object {
@@ -211,7 +232,8 @@ private class ThemePage(host: SettingsActivity) : Page(host, "Theme") {
         prefs.themeId = id
         host.applyTheme(animate = true)
     }.apply { page = view }
-    private val around = ArrayList<View>()
+    override val slot = kit.titleBesideBack(title)
+    private val around = arrayListOf<View>(slot)
 
     /** The bands are never faded, which would mix their colours: they open like a blind. */
     override val fading: List<View> get() = if (host.stage.beside) super.fading else around
@@ -228,7 +250,6 @@ private class ThemePage(host: SettingsActivity) : Page(host, "Theme") {
     override val crop: (KeyStage) -> Frame = { if (it.beside) it.whole() else Crops.themes(it, bands.room(it.paneWidth)) }
 
     init {
-        addWide(kit.titleBesideBack(title).also(around::add))
         addWide(bands)
         val colorName = kit.row("Tap color")
         around += colorName
@@ -403,6 +424,7 @@ private class UpTo(context: Context, private val least: Int, private val most: I
 private class SizePage(host: SettingsActivity) : Page(host, "Size and layout") {
     override val crop = KeyStage::whole
     override val pane = Pane.ABOVE
+    override val slot = kit.titleBesideBack(title)
 
     init {
         val hands = kit.choice(HANDS, { prefs.oneHandedMode }, { TinyPhone(it, host.preview, { prefs.minimal3Row }, kit.palette) }) {
@@ -417,7 +439,6 @@ private class SizePage(host: SettingsActivity) : Page(host, "Size and layout") {
         }
         // What there is to set lies right above the keyboard it changes.
         view.isFillViewport = true
-        addWide(kit.titleBesideBack(title))
         add(UpTo(host, least = kit.dp(66), most = kit.dp(190)).apply {
             setPadding(kit.dp(Kit.INSET), kit.dp(10), kit.dp(Kit.INSET), kit.dp(6))
             addView(hands)
@@ -435,7 +456,7 @@ private class TypingPage(host: SettingsActivity) : Page(host, "Typing") {
 
     init {
         addPicture()
-        add(kit.title(title))
+        addTitle()
         val aboveKeys = ArrayList<Switch>()
         add(kit.switch("Show corrections above the keys", read = { prefs.showGhostHud }) {
             prefs.showGhostHud = it
@@ -468,7 +489,8 @@ private class TypingPage(host: SettingsActivity) : Page(host, "Typing") {
 }
 
 private class GesturesPage(host: SettingsActivity) : Page(host, "Gestures") {
-    private val gestures = Gesture.all(prefs.quickFlickNumbers, prefs.minimal3Row)
+    private val hasKeys = hasBuiltInKeys()
+    private val gestures = Gesture.all(prefs.quickFlickNumbers, prefs.minimal3Row, hasKeys)
 
     /** At first the keys of the first gesture, so that playing it takes the camera nowhere. */
     private var framing: (KeyStage) -> Frame = { stage ->
@@ -488,6 +510,11 @@ private class GesturesPage(host: SettingsActivity) : Page(host, "Gestures") {
     init {
         sample.fitTo(gestures.flatMap { listOf(it.before, it.after) })
         add(kit.gap(6))
+        if (hasKeys) {
+            val list = kit.Rows()
+            for ((keys, effect) in Gesture.WITH_KEYS) list.addView(kit.row(keys, effect, Kit.DENSE_ROW))
+            add(list)
+        }
         add(kit.slider("Swipe distance", 18..52, 30, { prefs.swipeThresholdDp }, say = { if (it < 26) "Short" else if (it <= 36) "Medium" else "Long" }) {
             prefs.swipeThresholdDp = it
             showDistance()
@@ -659,7 +686,7 @@ private class ShortcutsPage(host: SettingsActivity) : Page(host, "Shortcuts") {
 
     init {
         addPicture()
-        add(kit.title(title, kit.textButton("Add") { open(Route.SHORTCUT) }))
+        addTitle(kit.textButton("Add") { open(Route.SHORTCUT) })
         add(list)
         kit.painted { if (rows !== kit) rows.repaint(it) }
         kit.synced { render(prefs.getSnippets()) }
@@ -698,7 +725,7 @@ private class ShortcutPage(host: SettingsActivity, private val original: String?
 
     init {
         addPicture()
-        add(kit.title(title, original?.let { kit.textButton("Delete") { delete(it) } }))
+        addTitle(original?.let { kit.textButton("Delete") { delete(it) } })
         if (original != null) {
             trigger.setText(original)
             expansion.setText(prefs.getSnippets()[original])

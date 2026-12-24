@@ -33,6 +33,9 @@ internal fun hasRealKeys(prefs: FluxPrefs): Boolean = prefs.realKeysUsed || Inpu
     InputDevice.getDevice(id)?.isRealKeyboard == true
 }
 
+/** This phone has keys of its own. Another keyboard has no swipes, and none of its letters can be held. */
+internal fun hasBuiltInKeys(): Boolean = KeyDevice().isBuiltInThere
+
 private val InputDevice.isRealKeyboard: Boolean
     get() = !isVirtual && keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC && supportsSource(InputDevice.SOURCE_KEYBOARD)
 
@@ -568,19 +571,20 @@ internal fun keyName(constant: String): String {
     return if (words.first().toIntOrNull() != null) "Key $constant" else words.reversed().joinToString(" ").replaceFirstChar(Char::uppercase)
 }
 
-/** What real keys do, above a picture of them. */
+/** What real keys do, above a picture of them if they belong to the phone. */
 internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
+    private val isBuiltIn = hasBuiltInKeys()
     private val picture = KeysPicture(kit, prefs)
-    override val dock: View get() = picture
+    override val dock: View? get() = picture.takeIf { isBuiltIn }
 
     /** The camera goes on down to where the keyboard on glass ends. It has left the picture when the real one is there. */
     override val crop: (KeyStage) -> Frame = { s ->
         val keyboard = s.whole()
-        val top = s.height - host.quay.heightOf(picture).toFloat()
+        val top = s.height - (if (isBuiltIn) host.quay.heightOf(picture) else 0).toFloat()
         s.frame(keyboard.scale, keyboard.x, s.preview.measuredHeight.toFloat(), s.paneWidth / 2f, top, sky = top)
     }
 
-    private val name = kit.titleBesideBack(title)
+    override val slot = kit.titleBesideBack(title)
     private val settings = LinearLayout(host).apply { orientation = LinearLayout.VERTICAL }
 
     /** The three keys show what becomes of this one. It is the letter pressed last. */
@@ -594,7 +598,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     private val sym = kit.row("Sym key") { waitForSym(!waitsForSym) }
 
     private val hideSwipe = Runnable { picture.showSwipe(0) }
-    private val swipe = kit.slider("Swipe length", 60..180, 100, { prefs.keySwipePercent }, say = { if (it < 85) "Short" else if (it <= 125) "Medium" else "Long" }) {
+    private val swipe = kit.slider("Swipe length", 60..140, 100, { prefs.keySwipePercent }, say = { if (it < 85) "Short" else if (it <= 115) "Medium" else "Long" }) {
         prefs.keySwipePercent = it
         picture.showSwipe(it)
         picture.removeCallbacks(hideSwipe)
@@ -620,7 +624,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     /** What the picture covers can be scrolled out from under it. */
     private val room = object : View(host) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) =
-            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), host.quay.covers(picture))
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), if (isBuiltIn) host.quay.covers(picture) else 0)
     }
 
     /** The picture does not fade: it has to be out of sight first. */
@@ -628,15 +632,16 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
 
     init {
         Recorder.endIfLeft()
-        addWide(name)
         add(settings)
         add(recording)
         add(room)
 
         val holds = kit.row("Hold a letter")
-        settings.addView(holds)
-        settings.addView(held, LinearLayout.LayoutParams(Kit.MATCH, kit.dp(56)).apply { setMargins(kit.dp(Kit.INSET), 0, kit.dp(Kit.INSET), kit.dp(10)) })
-        for (v in listOf(sym, swipe, record, saveRecord, deleteRecord)) settings.addView(v)
+        if (isBuiltIn) {
+            settings.addView(holds)
+            settings.addView(held, LinearLayout.LayoutParams(Kit.MATCH, kit.dp(56)).apply { setMargins(kit.dp(Kit.INSET), 0, kit.dp(Kit.INSET), kit.dp(10)) })
+        }
+        for (v in if (isBuiltIn) listOf(sym, swipe, record, saveRecord, deleteRecord) else listOf(sym)) settings.addView(v)
         kit.synced {
             holds.value(nameOf(prefs.holdLetter))
             sym.value(if (waitsForSym) "Press it" else symName())
@@ -672,7 +677,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
         val code = event.keyCode
         val isDown = event.action == KeyEvent.ACTION_DOWN
         val first = isDown && event.repeatCount == 0
-        picture.key(event)
+        if (isBuiltIn) picture.key(event)
         if (first) picture.find(code, event.scanCode)?.let(::show)
         val recorder = Recorder.current
         if (recorder != null) {
@@ -735,7 +740,9 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
             FN_SCAN -> "Fn"
             SYM_SCAN -> "Sym"
             else -> when (code) {
-                0, KeyEvent.KEYCODE_SYM -> "Sym"
+                0 -> if (isBuiltIn) "Sym" else "Right Alt"
+                KeyEvent.KEYCODE_ALT_RIGHT -> "Right Alt"
+                KeyEvent.KEYCODE_SYM -> "Sym"
                 HardKey.FN, KeyEvent.KEYCODE_FUNCTION -> "Fn"
                 else -> keyName(KeyEvent.keyCodeToString(code))
             }
@@ -794,27 +801,28 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
         settings.visibility = visible(recorder == null)
         recording.visibility = visible(recorder != null)
         if (recorder == null) {
-            name.text = title
+            slot.text = title
             shownStep = -1
             return
         }
         val isLast = recorder.sentence == null
         done.visibility = visible(isLast)
-        name.text = if (isLast) title else "${recorder.step + 1} of ${Recorder.SENTENCES.size}"
-        val typed = if (recorder.isTyped) Int.MAX_VALUE else recorder.typed
-        if (recorder.step == shownStep && typed == shownTyped && !isLast) return
+        slot.text = if (isLast) title else "${recorder.step + 1} of ${Recorder.SENTENCES.size}"
+        if (isLast) picture.asked = { k -> k.code !in SYSTEM && !recorder.wasHeld(k.code, k.scan) }
+        val typed = if (recorder.isTyped || isLast && picture.keys.none(picture.asked)) Int.MAX_VALUE else recorder.typed
+        if (recorder.step == shownStep && typed == shownTyped) return
         shownStep = recorder.step
         shownTyped = typed
         showSentence()
-        picture.asked = if (isLast) { k -> k.code !in SYSTEM && !recorder.hasSeen(k.code, k.scan) }
-        else if (recorder.isTyped) { k -> k.code == KeyEvent.KEYCODE_ENTER } else { _ -> false }
+        if (!isLast) picture.asked = if (recorder.isTyped) { k -> k.code == KeyEvent.KEYCODE_ENTER } else { _ -> false }
     }
 
     /** What has been typed is as bright as it gets. */
     private fun showSentence() {
         val recorder = Recorder.current ?: return
         val text = recorder.sentence
-        sentence.text = SpannableString(text ?: "Now the keys with a frame, once short and once long.").apply {
+        val rest = if (picture.keys.any(picture.asked)) "Hold each outlined key for a second." else "That is all."
+        sentence.text = SpannableString(text ?: rest).apply {
             setSpan(ForegroundColorSpan(kit.palette.text), 0, if (text == null) length else min(recorder.typed, length), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }

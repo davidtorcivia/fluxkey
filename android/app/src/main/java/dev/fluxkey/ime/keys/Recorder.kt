@@ -22,9 +22,10 @@ internal class Recorder(about: String, private val start: Long, private val desc
     private val out = StringBuilder(about).append(LEGEND)
     private val devices = HashSet<Int>()
     private val keys = HashSet<Long>()
+    private val held = HashSet<Long>()
     private val pads = HashSet<Long>()
 
-    /** Which sentence is being typed. After the last one come the keys that no sentence needs. */
+    /** Which sentence is being typed. After the last one every key is held once. */
     var step = 0
         private set
 
@@ -48,7 +49,9 @@ internal class Recorder(about: String, private val start: Long, private val desc
         usedAt = SystemClock.elapsedRealtime()
         val isDown = e.action == KeyEvent.ACTION_DOWN
         tellDevice(e.deviceId)
-        if (keys.add(e.keyCode.toLong() shl 32 or e.scanCode.toLong())) {
+        val key = e.keyCode.toLong() shl 32 or e.scanCode.toLong()
+        if (e.repeatCount > 0 || !isDown && e.eventTime - e.downTime >= HELD_MS) held.add(key)
+        if (keys.add(key)) {
             line("first", e.eventTime).append(' ').append(KeyEvent.keyCodeToString(e.keyCode)).append(' ').append(e.keyCode)
                 .append(" scan ").append(e.scanCode).append(" device ").append(e.deviceId)
                 .append(" source ").append(hex(e.source)).append(" flags ").append(hex(e.flags))
@@ -115,8 +118,8 @@ internal class Recorder(about: String, private val start: Long, private val desc
 
     fun text(): String = out.toString() + "\n"
 
-    /** Whether [e] or one like it was pressed so far. */
-    fun hasSeen(code: Int, scan: Int) = keys.any { (it.toInt() == scan && scan != 0) || (it shr 32).toInt() == code }
+    /** Whether this key was down long enough to tell what the phone makes of that. */
+    fun wasHeld(code: Int, scan: Int) = held.any { (it.toInt() == scan && scan != 0) || (it shr 32).toInt() == code }
 
     private fun tellStep(at: Long) {
         line("sentence", at).append(' ').append(step + 1).append(' ').append(sentence ?: "The other keys")
@@ -148,6 +151,7 @@ internal class Recorder(about: String, private val start: Long, private val desc
         }
 
         private const val LEFT_MS = 5 * 60_000L
+        private const val HELD_MS = 500L
         private const val MOST = 1_500_000
         private const val LEGEND = "\n" +
             "d u: key down, up: time, key code, scan code, repeat, modifiers, delay\n" +

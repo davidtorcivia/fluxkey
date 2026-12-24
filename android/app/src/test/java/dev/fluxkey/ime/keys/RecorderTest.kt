@@ -42,8 +42,21 @@ class RecorderTest {
         assertEquals(2, first.size)
         assertTrue(first[0], "403 scan 251 device 3 source 0x101" in first[0])
         assertTrue(first[1], " 63 scan 253" in first[1])
-        assertTrue(recorder.hasSeen(0, 251) && recorder.hasSeen(KeyEvent.KEYCODE_SYM, 0))
-        assertFalse(recorder.hasSeen(KeyEvent.KEYCODE_Q, 16))
+    }
+
+    @Test fun `a key was held once it was down for long or repeated, whatever it is called`() {
+        fun up(code: Int, scan: Int, down: Long, at: Long) = recorder.key(KeyEvent(down, at, KeyEvent.ACTION_UP, code, 0, 0, 3, scan, 0, InputDevice.SOURCE_KEYBOARD), at)
+        key(403, 1100, 251)
+        up(403, 251, 1100, 1190)
+        assertFalse("a short press", recorder.wasHeld(403, 251))
+        key(403, 1200, 251)
+        up(403, 251, 1200, 1700)
+        assertTrue(recorder.wasHeld(403, 251) && recorder.wasHeld(0, 251) && recorder.wasHeld(403, 0))
+        key(KeyEvent.KEYCODE_Q, 2000, 16)
+        assertFalse(recorder.wasHeld(KeyEvent.KEYCODE_Q, 16))
+        key(KeyEvent.KEYCODE_Q, 2400, 16, repeat = 1)
+        assertTrue(recorder.wasHeld(KeyEvent.KEYCODE_Q, 16))
+        assertFalse(recorder.wasHeld(KeyEvent.KEYCODE_W, 17))
     }
 
     @Test fun `a held key tells when it repeats, but does not fill the file`() {

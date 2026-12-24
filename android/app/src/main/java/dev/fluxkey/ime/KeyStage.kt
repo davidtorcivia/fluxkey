@@ -37,6 +37,8 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
     /** Where the page starts on screens with a crop above it. */
     var horizon = 0f
     var insetTop = 0
+    /** Down to here the clock and the way back stay on clear ground when a picture scrolls away under them. */
+    var headerBottom = 0
 
     /** How far the page on top has been scrolled: the picture goes with it. */
     var scroll = 0f
@@ -149,8 +151,11 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
 
     val isMoving: Boolean get() = animator != null
 
+    /** Closes faster than the picture moves, so that nothing is seen next to the way back that only half fits. */
+    private val covered: Float get() = maxOf(camera.sky, (scroll * 4).coerceIn(0f, headerBottom.toFloat()))
+
     /** The current picture as a frame of its own, scrolling included. */
-    private fun visible() = camera.run { Frame(scale, x, y + scroll / scale, ground - scroll, sky, target?.steady == true) }
+    private fun visible() = camera.run { Frame(scale, x, y + scroll / scale, ground - scroll, covered, target?.steady == true) }
 
     /** The frame the camera shows, or is on its way to. */
     fun destination(): Frame = target ?: framing(this)
@@ -176,8 +181,7 @@ internal class KeyStage(private val kit: Kit, val preview: KeyboardPreview) : Vi
         preview.translationX = paneWidth / 2f - camera.x * camera.scale
         preview.translationY = height / 2f - camera.y * camera.scale - scroll
         groundView.translationY = (camera.ground - scroll).coerceIn(0f, height.toFloat())
-        // The clock and the battery stay readable when a picture scrolls away under them.
-        skyView.translationY = maxOf(camera.sky, scroll.coerceIn(0f, insetTop.toFloat())) - height
+        skyView.translationY = covered - height
         onMoved?.invoke()
     }
 

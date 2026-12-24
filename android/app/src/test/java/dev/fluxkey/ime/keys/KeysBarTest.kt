@@ -497,13 +497,47 @@ class KeysBarTest {
     }
 
     @Test fun `bar and page have one ground, and everything on it can be read`() {
-        for (theme in FluxThemes.ALL) {
+        for (theme in listOf("+night", "+notnight").flatMap { light ->
+            RuntimeEnvironment.setQualifiers(light)
+            FluxThemes.ALL.indices.map { FluxThemes.resolve(RuntimeEnvironment.getApplication(), it) }
+        }) {
             val colors = BarColors.of(theme)
             assertEquals(theme.name, theme.bgColor, colors.ground)
             for (ground in listOf(colors.ground, colors.chosen)) assertTrue(theme.name, Palette.contrast(colors.text, ground) >= 4.5)
-            assertTrue(theme.name, Palette.contrast(colors.quiet, colors.ground) >= 3)
+            assertTrue(theme.name, Palette.contrast(colors.quiet, colors.ground) >= 4.5)
             assertTrue(theme.name, colors.chosen != colors.ground)
         }
+    }
+
+    @Test fun `the new word can be told from the typed one in every theme`() {
+        start()
+        for (theme in FluxThemes.ALL) for (isShowing in listOf(false, true)) {
+            // The words may also be there when the theme changes.
+            signs.startField(FluxThemes.ALL.first { BarColors.of(it).isEven != BarColors.of(theme).isEven }, isPrivate = false, isSameVisit = false)
+            if (isShowing) signs.changed("form", "from")
+            signs.startField(theme, isPrivate = false, isSameVisit = isShowing)
+            if (!isShowing) signs.changed("form", "from")
+            wait(400)
+            val colors = BarColors.of(theme)
+            val wider = middleOf(0).width() > middleOf(1).width() + 0.5f * density
+            assertEquals("${theme.name}: bolder", Palette.contrast(colors.text, colors.quiet) < 1.2f, wider)
+        }
+    }
+
+    @Test fun `arrows are in the middle of their cells, and other signs stand on one line`() {
+        start()
+        open("arrow", found("a", "→", "←", "↔", "⇒", "↑", "↵", "∞", "≈", "°", "_"))
+        wait(400)
+        val picture = Bitmap.createBitmap(bar.width, bar.height, Bitmap.Config.ARGB_8888).also { bar.draw(Canvas(it)) }
+        val ground = picture.getPixel(bar.width / 2, bar.height - 2)
+        fun away(index: Int): Float {
+            val cell = middleOf(index)
+            val rows = (cell.top.toInt() + 1 until cell.bottom.toInt() - 1).filter { y -> (cell.left.toInt() until cell.right.toInt()).any { picture.getPixel(it, y) != ground } }
+            return (rows.first() + rows.last() + 1) / 2f - cell.centerY()
+        }
+        for (i in 1..8) assertEquals("$i", 0f, away(KeysBar.RESULT + i), 1.5f)
+        assertTrue("a degree is up", away(KeysBar.RESULT + 9) < -2 * density)
+        assertTrue("and an underscore down", away(KeysBar.RESULT + 10) > 2 * density)
     }
 
     @Test fun `choices keep their places while the mark goes on`() {

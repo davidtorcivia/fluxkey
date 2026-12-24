@@ -1,6 +1,8 @@
 package dev.fluxkey.ime
 
 import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Insets
 import android.graphics.Paint
 import android.graphics.Path
@@ -14,6 +16,7 @@ import android.view.View
 import android.view.View.MeasureSpec
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.widget.TextView
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -144,8 +147,78 @@ class CloseUpTest {
         }
     }
 
+    @Test fun `nothing slides under the clock or the way back, however far a page is scrolled`() {
+        haveKeys()
+        var covered = 0
+        for (screen in listOf(PHONE, ELITE, LAND)) {
+            start(screen)
+            for (name in SCREENS + "Voice typing") {
+                shows(name)
+                val back = a.find("Back")!!
+                val at = IntArray(2).also(back::getLocationInWindow)[1]
+                assertTrue(at >= STATUS * dp)
+                val page = a.shownViews().filterIsInstance<PageScroll>().single()
+                val header = a.shownViews().filterIsInstance<SettingsShell>().single().slot
+                for (y in listOf(0, 30, 60, 90, 150, 100_000)) {
+                    page.scrollTo(0, (y * dp).toInt())
+                    after(400)
+                    assertEquals("$name on $screen at $y", at, IntArray(2).also(back::getLocationInWindow)[1])
+                    val seen = Rect()
+                    for (v in a.shownViews()) if (v is TextView && page.isAbove(v) && v.getGlobalVisibleRect(seen)) {
+                        assertTrue("$name on $screen at $y: ${v.text} is at ${seen.top}", seen.top >= at + back.height)
+                    }
+                    // Nor does the picture that goes with it.
+                    if (a.stage.scroll >= 24 * dp) {
+                        val strip = Bitmap.createBitmap(a.stage.width, at + back.height, Bitmap.Config.ARGB_8888).also { a.stage.draw(Canvas(it)) }
+                        val colors = IntArray(strip.width * strip.height).also { strip.getPixels(it, 0, strip.width, 0, 0, strip.width, strip.height) }.distinct()
+                        assertEquals("$name on $screen at $y", 1, colors.size)
+                        covered++
+                    }
+                    // Its name is always there, and never twice.
+                    val inHeader = header.getChildAt(0).let { it as? TextView ?: (it as? ViewGroup)?.getChildAt(0) ?: it }.alpha
+                    val onPage = a.shownViews().filterIsInstance<TextView>().firstOrNull { page.isAbove(it) && it.text.toString() == name }
+                    val height = if (onPage?.getGlobalVisibleRect(seen) == true) seen.height() else 0
+                    if (height == 0) assertEquals("$name on $screen at $y", 1f, inHeader, 0f)
+                    if (onPage != null && height == onPage.height) assertEquals("$name on $screen at $y", 0f, inHeader, 0f)
+                    if (onPage != null) assertEquals("$name on $screen at $y", if (inHeader == 0f) 1 else 2, a.shownText().lines().count { it == name })
+                }
+                a.tap("Back")
+                after(1000)
+            }
+        }
+        assertTrue("$covered", covered > 5)
+    }
+
+    private fun View.isAbove(v: View) = generateSequence(v) { it.parent as? View }.any { it === this }
+
+    @Test fun `a thumb next to the way back scrolls the page and presses nothing under it`() {
+        start(ELITE)
+        shows("Typing")
+        val page = a.shownViews().filterIsInstance<PageScroll>().single()
+        val y = STATUS * dp + 32 * dp
+        fun move(action: Int, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            MotionEvent.obtain(now, now, action, 300 * dp, y, 0).also(a::dispatchTouchEvent).recycle()
+            after(16)
+        }
+        move(MotionEvent.ACTION_DOWN, y)
+        for (i in 1..5) move(MotionEvent.ACTION_MOVE, y - i * 10 * dp)
+        move(MotionEvent.ACTION_UP, y - 50 * dp)
+        assertTrue("${page.scrollY}", page.scrollY > 20 * dp)
+        page.scrollTo(0, 100_000)
+        after(400)
+        val before = listOf(prefs.showGhostHud, prefs.nextWordGhost, prefs.clipboardGhost, prefs.doubleSpacePeriod, prefs.quickFlickNumbers)
+        for (up in 0..60 step 10) {
+            move(MotionEvent.ACTION_DOWN, y + (up - 30) * dp)
+            move(MotionEvent.ACTION_UP, y + (up - 30) * dp)
+        }
+        after(400)
+        assertEquals(before, listOf(prefs.showGhostHud, prefs.nextWordGhost, prefs.clipboardGhost, prefs.doubleSpacePeriod, prefs.quickFlickNumbers))
+        assertEquals("Typing", a.title.toString())
+    }
+
     @Test fun `every screen shows another part of the keyboard`() {
-        prefs.realKeysUsed = true
+        haveKeys()
         start()
         val crops = HashMap<List<Int>, String>()
         crops[camera().map { it.toInt() }] = "main"
@@ -212,7 +285,7 @@ class CloseUpTest {
         touch("Typing")
         after(32)
         // While the clock is held, Robolectric draws no frames for Android 16, and nothing would ever be clean.
-        a.preview.keyboard.run { draw(android.graphics.Canvas(android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888))) }
+        a.preview.keyboard.run { draw(Canvas(Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888))) }
         assertFalse(a.preview.keyboard.isDirty)
         val drawn = drawings
         val size = a.preview.width to a.preview.height
@@ -314,7 +387,7 @@ class CloseUpTest {
     }
 
     @Test fun `every screen survives a restart and a turn of the phone`() {
-        prefs.realKeysUsed = true
+        haveKeys()
         for ((before, then) in listOf(PHONE to PHONE, PHONE to LAND, LAND to PHONE)) for (name in SCREENS) {
             start(before)
             shows(name)
@@ -393,7 +466,7 @@ class CloseUpTest {
     }
 
     @Test fun `the way back is read first`() {
-        prefs.realKeysUsed = true
+        haveKeys()
         for (screen in listOf(PHONE, LAND)) {
             start(screen)
             for (name in SCREENS) {
@@ -518,6 +591,7 @@ class CloseUpTest {
         const val SMALL = "w360dp-h740dp-port-notnight-xhdpi"
         const val TABLET = "w800dp-h1280dp-port-notnight-xhdpi"
         const val LAND = "w914dp-h411dp-land-notnight-xhdpi"
+        const val ELITE = "w432dp-h480dp-port-notnight-400dpi"
         const val STATUS = 28
     }
 }

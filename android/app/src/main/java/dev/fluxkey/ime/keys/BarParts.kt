@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.text.TextPaint
 import android.view.animation.PathInterpolator
 import dev.fluxkey.ime.KeyboardTheme
+import dev.fluxkey.ime.Palette
 import dev.fluxkey.ime.quotedShort
 
 /** A theme as the bar uses it. */
@@ -22,6 +23,9 @@ internal class BarColors(
     val chosen: Int,
     val chosenRim: Int,
 ) {
+    /** On this ground nothing quieter could be read, so the weight of the letters has to tell. */
+    val isEven: Boolean get() = quiet == text
+
     companion object {
         fun of(theme: KeyboardTheme): BarColors {
             val ink = theme.keyTextColor
@@ -30,7 +34,7 @@ internal class BarColors(
                 ground = theme.bgColor,
                 rim = ink.thin(if (theme.isLight) 0.10f else 0.07f),
                 text = ink,
-                quiet = theme.hintTextColor,
+                quiet = Palette.readable(theme.hintTextColor, theme.bgColor, ink, 4.8f),
                 // Keys that are only an outline have no colour of their own.
                 chosen = if (theme.keyBgColor == theme.bgColor) theme.keyPressedBgColor else theme.keyBgColor,
                 chosenRim = ink.thin(0.12f),

@@ -37,7 +37,7 @@ internal enum class BarForm { REST, OPEN, PAGE }
 @SuppressLint("ViewConstructor")
 internal class KeysBar(context: Context) : ViewGroup(context) {
     private val density = resources.displayMetrics.density
-    private val words = BarWords(density, Lettering.text(context))
+    private val words = BarWords(density, Lettering.keys(context), Lettering.text(context))
     private val grid = LineGrid(density, Lettering.keys(context), Lettering.text(context))
     private val markShape = MarkShape(density)
     private val ground = Paint()
