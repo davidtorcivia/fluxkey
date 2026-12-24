@@ -558,6 +558,12 @@ private class KeyTile(private val kit: Kit, private val palette: Palette, privat
     }
 }
 
+/** `KEYCODE_CTRL_LEFT` is Left ctrl. A key that Android has no name for is a number. */
+internal fun keyName(constant: String): String {
+    val words = constant.removePrefix("KEYCODE_").lowercase().split('_')
+    return if (words.first().toIntOrNull() != null) "Key $constant" else words.reversed().joinToString(" ").replaceFirstChar(Char::uppercase)
+}
+
 /** What real keys do, above a picture of them. */
 internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
     private val picture = KeysPicture(kit, prefs)
@@ -722,12 +728,7 @@ internal class KeysPage(host: SettingsActivity) : Page(host, "Keys") {
             else -> when (code) {
                 0, KeyEvent.KEYCODE_SYM -> "Sym"
                 HardKey.FN, KeyEvent.KEYCODE_FUNCTION -> "Fn"
-                else -> {
-                    val words = KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_").lowercase().split('_')
-                    if (words.first().toIntOrNull() != null) "Key $code"
-                    // CTRL_LEFT is the left Ctrl.
-                    else words.reversed().joinToString(" ").replaceFirstChar(Char::uppercase)
-                }
+                else -> keyName(KeyEvent.keyCodeToString(code))
             }
         }
     }

@@ -145,10 +145,11 @@ class CloseUpTest {
     }
 
     @Test fun `every screen shows another part of the keyboard`() {
+        prefs.realKeysUsed = true
         start()
         val crops = HashMap<List<Int>, String>()
         crops[camera().map { it.toInt() }] = "main"
-        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")) {
+        for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")) {
             shows(name)
             assertEquals(null, crops.put(camera().map { it.toInt() }, name))
             a.tap("Back")
@@ -313,6 +314,7 @@ class CloseUpTest {
     }
 
     @Test fun `every screen survives a restart and a turn of the phone`() {
+        prefs.realKeysUsed = true
         for ((before, then) in listOf(PHONE to PHONE, PHONE to LAND, LAND to PHONE)) for (name in SCREENS) {
             start(before)
             shows(name)
@@ -391,6 +393,7 @@ class CloseUpTest {
     }
 
     @Test fun `the way back is read first`() {
+        prefs.realKeysUsed = true
         for (screen in listOf(PHONE, LAND)) {
             start(screen)
             for (name in SCREENS) {
@@ -510,7 +513,7 @@ class CloseUpTest {
     }
 
     private companion object {
-        val SCREENS = listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")
+        val SCREENS = listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Backup")
         const val PHONE = "w411dp-h914dp-port-notnight-xhdpi"
         const val SMALL = "w360dp-h740dp-port-notnight-xhdpi"
         const val TABLET = "w800dp-h1280dp-port-notnight-xhdpi"

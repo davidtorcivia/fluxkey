@@ -1,6 +1,7 @@
 package dev.fluxkey.ime
 
 import android.content.Context
+import dev.fluxkey.ime.keys.HoldLetter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -60,6 +61,9 @@ class BackupTest {
         prefs.keyboardHeightDp = 250
         prefs.bottomLiftDp = 40
         prefs.hapticsEnabled = false
+        prefs.holdLetter = HoldLetter.SIGN
+        prefs.setSymKey(403, 251)
+        prefs.keySwipePercent = 70
         prefs.recordRecentEmoji("\uD83E\uDD80")
         prefs.ggufModelPath = "/data/model"
         prefs.rememberField("com.example.app #1 1", true)
@@ -91,10 +95,12 @@ class BackupTest {
                 Float::class.java -> m.invoke(prefs, 1f)
                 Boolean::class.java -> m.invoke(prefs, true)
                 String::class.java -> m.invoke(prefs, "x")
+                HoldLetter::class.java -> m.invoke(prefs, HoldLetter.SIGN)
                 else -> throw AssertionError("cannot try ${m.name}")
             }
         }
-        val device = setOf("gguf_path", "gguf_import_gen", "model_call_ms", "model_broken")
+        prefs.setSymKey(403, 251)
+        val device = setOf("gguf_path", "gguf_import_gen", "model_call_ms", "model_broken", "real_keys_used", "key_surface_seen")
         val exported = prefs.exportSettings().keys().asSequence().toSet()
         assertEquals("add these to BACKED_UP in FluxPrefs, or to the list here", emptySet<String>(), stored.all.keys - exported - device)
         assertEquals(emptySet<String>(), exported intersect device)

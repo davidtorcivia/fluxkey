@@ -175,7 +175,7 @@ internal class Recorder(about: String, private val start: Long, private val desc
                 InputDevice.getDeviceIds().joinToString("\n", transform = ::describeDevice)
         }
 
-        /** Every letter, most of them often, and the common signs and digits. */
+        /** Every letter, most of them often, and the common signs. */
         val SENTENCES = listOf(
             "See you at the station in ten minutes.",
             "Could you bring the big black umbrella?",

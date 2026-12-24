@@ -80,8 +80,9 @@ class SettingsTest {
     // ---- Navigation ----
 
     @Test fun `every screen opens from the main one and goes back to it`() {
+        prefs.realKeysUsed = true
         start()
-        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
+        for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
             a.tap(name)
             assertEquals(name, title())
             a.tap("Back")
@@ -98,8 +99,9 @@ class SettingsTest {
         for (window in windows) for (scale in listOf(1f, 0f)) {
             RuntimeEnvironment.setQualifiers(window)
             setAnimatorScale(scale)
+            prefs.realKeysUsed = true
             start()
-            for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup", "FluxKey")) {
+            for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup", "FluxKey")) {
                 if (name != "FluxKey") a.tap(name) else @Suppress("DEPRECATION") a.onBackPressed()
                 repeat(6) { shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS) }
                 assertTrue("$name in $window: ${a.preview.scaleX}", a.preview.scaleX > 0f && a.preview.translationX.isFinite())
@@ -530,6 +532,8 @@ class SettingsTest {
     }
 
     @Test fun `controls are large enough to hit`() {
+        prefs.realKeysUsed = true
+        prefs.keySurfaceSeen = true
         start()
         val dp = app.resources.displayMetrics.density
         fun check(screen: String) {
@@ -538,7 +542,7 @@ class SettingsTest {
             }
         }
         check("FluxKey")
-        for (name in listOf("Theme", "Size and layout", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
+        for (name in listOf("Theme", "Size and layout", "Keys", "Typing", "Gestures", "Shortcuts", "Your words", "Language model", "Voice typing", "Backup")) {
             a.tap(name)
             check(name)
             a.tap("Back")
