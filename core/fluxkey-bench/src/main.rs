@@ -6,10 +6,12 @@
 //!   fluxkey-bench eval <corpus.txt>|--personal|--repeat|--pairs FILE [options]     (accuracy; see `eval.rs`)
 //!   fluxkey-bench neural <corpus.txt> --gguf F [options]   (tap decoder alone; see `neural.rs`)
 //!   fluxkey-bench live <corpus.txt> [--gguf F] [options]   (engine and model in real time; see `live.rs`)
+//!   fluxkey-bench phys <corpus.txt> [--also F] [--gates]   (real keys instead of glass; see `phys.rs`)
 
 mod eval;
 mod live;
 mod neural;
+mod phys;
 mod repeat;
 
 use std::collections::HashMap;
@@ -39,6 +41,7 @@ fn main() {
         Some("eval") => eval::main(&args[2..]),
         Some("neural") => neural::main(&args[2..]),
         Some("live") => live::main(&args[2..]),
+        Some("phys") => phys::main(&args[2..]),
         Some("bench") | None => {
             let lex_path = args.get(2).map(|s| s.as_str());
             let ngram_path = args.get(3).map(|s| s.as_str());

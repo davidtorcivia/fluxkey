@@ -12,7 +12,7 @@ use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use jni_sys::{
-    jboolean, jbyteArray, jclass, jfloat, jfloatArray, jint, jlong, jlongArray, jsize, jstring,
+    jboolean, jchar, jbyteArray, jclass, jfloat, jfloatArray, jint, jlong, jlongArray, jsize, jstring,
     JNIEnv, JNI_FALSE, JNI_TRUE,
 };
 
@@ -44,12 +44,12 @@ fn count_panics() {
 
 /// Commit the current word and return the wire record. If the engine panics, the letters the user
 /// typed are committed unchanged rather than lost.
-fn commit_word(engine: &SharedEngine, now_ms: u64) -> String {
+fn commit_word(engine: &SharedEngine, now_ms: u64, is_enter: bool) -> String {
     let mut literal = String::new();
     engine
         .run(|eng| {
             literal = eng.decoder.raw_literal(&eng.spatial);
-            commit_wire(&eng.commit_word(now_ms))
+            commit_wire(&if is_enter { eng.commit_word_on_enter(now_ms) } else { eng.commit_word(now_ms) })
         })
         .unwrap_or_else(|| literal_commit_wire(&literal))
 }
@@ -477,6 +477,15 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeNoteTextBe
     with_engine(handle, (), |eng| eng.note_text_before(&s, typed != JNI_FALSE));
 }
 
+/// The ordinal of Kotlin's `LetterCase`.
+fn letter_case_of(ordinal: jint) -> LetterCase {
+    match ordinal {
+        1 => LetterCase::Auto,
+        2 => LetterCase::Shift,
+        _ => LetterCase::Lower,
+    }
+}
+
 /// Push a single tap (`letter_case` is the ordinal of Kotlin's `LetterCase`) and return `"raw\tpreview"` (zero JSON parsing overhead on every tap!).
 #[no_mangle]
 pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushTap(
@@ -498,14 +507,31 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushTap(
         touch_major,
         touch_minor,
         orientation,
+        press: None,
     };
-    let case = match letter_case {
-        1 => LetterCase::Auto,
-        2 => LetterCase::Shift,
-        _ => LetterCase::Lower,
-    };
+    let case = letter_case_of(letter_case);
     let res = with_engine(handle, String::new(), |eng| {
         let (raw, preview) = eng.push_letter(tap, case);
+        format!("{raw}\t{preview}")
+    });
+    to_jstring(env, &res)
+}
+
+/// A real key was pressed. Returns `"raw\tpreview"` like `nativePushTap`.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativePushPress(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    key: jchar,
+    down_ms: jlong,
+    letter_case: jint,
+    shift_held: jboolean,
+) -> jstring {
+    let key = char::from_u32(key.into()).unwrap_or('\0');
+    let res = with_engine(handle, String::new(), |eng| {
+        let (raw, preview) =
+            eng.push_press(key, down_ms.max(0) as u64, letter_case_of(letter_case), shift_held != JNI_FALSE);
         format!("{raw}\t{preview}")
     });
     to_jstring(env, &res)
@@ -595,7 +621,8 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeResetSente
 fn commit_wire(act: &CommitAction) -> String {
     let flags = (if act.was_autocorrected { 1u8 } else { 0 })
         | (if act.merged_prev_word { 2u8 } else { 0 })
-        | (if act.expanded_snippet { 4u8 } else { 0 });
+        | (if act.expanded_snippet { 4u8 } else { 0 })
+        | (if act.moved_space { 8u8 } else { 0 });
     let mut s = String::with_capacity(160);
     push_wire_field(&mut s, &act.committed);
     s.push('\u{001F}');
@@ -650,8 +677,10 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCommitWord
     _cls: jclass,
     handle: jlong,
     now_ms: jlong,
+    is_enter: jboolean,
 ) -> jstring {
-    let wire = shared(handle).map_or(String::new(), |h| commit_word(h, now_ms.max(0) as u64));
+    let is_enter = is_enter != JNI_FALSE;
+    let wire = shared(handle).map_or(String::new(), |h| commit_word(h, now_ms.max(0) as u64, is_enter));
     to_jstring(env, &wire)
 }
 
@@ -667,6 +696,20 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCycleNext(
             Some((old_w, new_w)) => format!("{old_w}\t{new_w}"),
             None => String::new(),
         }
+    });
+    to_jstring(env, &res)
+}
+
+/// Takes back the newest change of a finished word while the next one is being typed. Returns `"now\tthen"` or `""`,
+/// see `FluxKeyEngine::take_back_previous`.
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeTakeBackPrevious(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jstring {
+    let res = with_engine(handle, String::new(), |eng| {
+        eng.take_back_previous().map_or(String::new(), |(now, then)| format!("{now}\t{then}"))
     });
     to_jstring(env, &res)
 }
@@ -845,6 +888,7 @@ pub unsafe extern "system" fn Java_dev_fluxkey_ime_NativeEngine_nativeCalibrateW
             touch_major: 0.0,
             touch_minor: 0.0,
             orientation: chunk[2],
+            press: None,
         });
     }
     with_engine(handle, 0, |eng| eng.calibrate_word(&word, &taps) as jint)
@@ -1048,8 +1092,8 @@ mod tests {
     fn a_word_is_committed_with_or_without_the_engine() {
         let h = SharedEngine::new();
         type_word(&h, "teh");
-        assert_eq!(committed(&commit_word(&h, 1000)), "the");
-        assert_eq!(committed(&commit_word(&h, 1000)), "", "no word");
+        assert_eq!(committed(&commit_word(&h, 1000, false)), "the");
+        assert_eq!(committed(&commit_word(&h, 1000, false)), "", "no word");
         assert_eq!(h.panics(), 0);
     }
 
@@ -1061,7 +1105,7 @@ mod tests {
 
         let h = SharedEngine::new();
         type_word(&h, "hello");
-        let wire = commit_word(&h, 1000);
+        let wire = commit_word(&h, 1000, false);
         let header = wire.split('\u{1E}').next().unwrap();
         assert_eq!(fields(header).len(), 7);
     }

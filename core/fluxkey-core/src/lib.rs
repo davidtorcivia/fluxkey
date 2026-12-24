@@ -8,6 +8,7 @@ pub mod lexicon;
 pub mod lm;
 pub mod mmap;
 pub mod model_worker;
+pub mod press;
 pub mod shared;
 pub mod spatial;
 pub mod tap_lm;
@@ -1112,7 +1113,22 @@ mod reliability_tests {
                 now += rng.below(400) as u64;
                 let t = if rng.below(20) == 0 { rng.pick(TIMES) } else { now };
                 let text = rng.pick(TEXT);
-                match rng.below(26) {
+                match rng.below(29) {
+                    26 => {
+                        let key = rng.pick(&['a', 'e', 't', 'z', 'Q', '1', '\0', '\u{1F600}']);
+                        let case = rng.pick(&[LetterCase::Lower, LetterCase::Auto, LetterCase::Shift]);
+                        e.push_press(key, t, case, rng.below(3) > 0);
+                    }
+                    27 => {
+                        for c in rng.pick(WORDS).chars() {
+                            now += rng.below(150) as u64;
+                            e.push_press(c, now, LetterCase::Lower, false);
+                        }
+                    }
+                    28 => match rng.below(2) {
+                        0 => drop(e.commit_word_on_enter(t)),
+                        _ => drop(e.take_back_previous()),
+                    },
                     0..=5 => type_word(&mut e, rng.pick(WORDS)),
                     6..=9 => {
                         e.commit_word(t);

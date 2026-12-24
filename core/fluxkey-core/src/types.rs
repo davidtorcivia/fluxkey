@@ -1,5 +1,7 @@
 //! Core data types for FluxKey's touch, decoding, semantic, and personalization pipeline.
 
+use crate::press::Press;
+
 /// A single raw touch event normalized to the QWERTY letter grid `[0.0, 1.0] x [0.0, 1.0]`.
 #[derive(Debug, Clone, Copy)]
 pub struct TapPoint {
@@ -15,6 +17,8 @@ pub struct TapPoint {
     pub touch_minor: f32,
     /// Orientation angle in radians from `MotionEvent.getOrientation()`.
     pub orientation: f32,
+    /// Set if this was a real key and no touch. Then only the time above means anything.
+    pub press: Option<Press>,
 }
 
 impl TapPoint {
@@ -26,6 +30,7 @@ impl TapPoint {
             touch_major: 0.0,
             touch_minor: 0.0,
             orientation: 0.0,
+            press: None,
         }
     }
 }
@@ -184,6 +189,9 @@ pub struct CommitAction {
     pub was_autocorrected: bool,
     pub emoji_hint: Option<String>,
     pub expanded_snippet: bool,
+    /// The space between `retroactive` and this word was typed one letter too early or too late. Both words
+    /// belong together: either both are changed in the text or none.
+    pub moved_space: bool,
 }
 
 /// Diagnostic snapshot of a key's learned 2D Gaussian (for Debug X-Ray Overlay).

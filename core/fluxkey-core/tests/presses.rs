@@ -1,0 +1,457 @@
+//! Real keys: what is typed is known for certain, and what a slip looks like is a matter of which key and when.
+
+use fluxkey_core::types::letter_idx;
+use fluxkey_core::{CommitAction, FluxKeyEngine, LetterCase, TapPoint};
+
+const GAP: u64 = 130;
+
+struct Typist {
+    e: FluxKeyEngine,
+    now: u64,
+}
+
+impl Typist {
+    fn new() -> Self {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/../../android/app/src/main/assets");
+        let mut e = FluxKeyEngine::new();
+        e.load_lexicon_file(format!("{assets}/lexicon.flx")).unwrap();
+        e.load_ngram_file(format!("{assets}/ngram.fln")).unwrap();
+        Self { e, now: 10_000 }
+    }
+
+    /// Capitals are typed with Shift held. Returns the word so far and what it would become.
+    fn keys(&mut self, keys: &str) -> (String, String) {
+        self.keys_after(&keys.chars().map(|c| (c, GAP)).collect::<Vec<_>>())
+    }
+
+    fn keys_after(&mut self, keys: &[(char, u64)]) -> (String, String) {
+        let mut out = Default::default();
+        for &(c, gap) in keys {
+            self.now += gap;
+            let is_capital = c.is_ascii_uppercase();
+            let case = if is_capital { LetterCase::Shift } else { LetterCase::Lower };
+            out = self.e.push_press(c, self.now, case, is_capital);
+        }
+        out
+    }
+
+    fn space(&mut self) -> CommitAction {
+        self.space_after(GAP)
+    }
+
+    fn space_after(&mut self, gap: u64) -> CommitAction {
+        self.now += gap;
+        self.e.commit_word(self.now)
+    }
+
+    fn enter(&mut self) -> CommitAction {
+        self.now += GAP;
+        self.e.commit_word_on_enter(self.now)
+    }
+
+    fn word(&mut self, keys: &str) -> CommitAction {
+        self.keys(keys);
+        self.space()
+    }
+
+    /// Each word with a space after it. Returns the last one.
+    fn text(&mut self, words: &str) -> CommitAction {
+        words.split(' ').map(|w| self.word(w)).last().unwrap()
+    }
+
+    /// The last finished words.
+    fn finished(&self) -> Vec<&str> {
+        self.e.decoder.lattice.iter().map(|s| s.committed.as_str()).collect()
+    }
+
+    fn fresh(&mut self) -> &mut Self {
+        self.e.reset_sentence();
+        self.now += 3000;
+        self
+    }
+
+    /// On glass, in the middle of the keys.
+    fn taps(&mut self, keys: &str) {
+        for c in keys.chars() {
+            self.now += GAP;
+            let g = self.e.spatial.layout[letter_idx(c).unwrap()];
+            self.e.push_letter(TapPoint::simple(g.x, g.y, self.now), LetterCase::Lower);
+        }
+    }
+}
+
+fn pair(a: &str, b: &str) -> Option<(String, String)> {
+    Some((a.to_string(), b.to_string()))
+}
+
+#[test]
+fn the_word_so_far_is_always_the_keys() {
+    let mut t = Typist::new();
+    // The glass has learned that this thumb lands far to the left of everything.
+    for g in t.e.spatial.gaussians.iter_mut().flatten() {
+        g.mean_x -= 0.1;
+    }
+    for word in ["qwertyuiop", "asdfghjkl", "zxcvbnm", "tge", "Tge"] {
+        assert_eq!(t.fresh().keys(word).0, word);
+        assert_eq!(t.space().raw_literal, word);
+    }
+    t.fresh().keys("ab");
+    for odd in ['1', '\'', ' ', '\0', '\u{e9}', '\u{1F600}'] {
+        assert_eq!(t.e.push_press(odd, t.now, LetterCase::Lower, false).0, "ab", "{odd:?} is no letter");
+    }
+}
+
+#[test]
+fn slips_are_put_right() {
+    let mut t = Typist::new();
+    for (keys, want) in [("tge", "the"), ("becausw", "because"), ("peple", "people"), ("wrold", "world")] {
+        assert_eq!(t.fresh().word(keys).committed, want);
+    }
+    // Two keys that came down together, whichever was first. Nothing else has to be wrong for that.
+    for (one, two) in [('r', 't'), ('t', 'r')] {
+        t.fresh().keys_after(&[('w', GAP), ('o', GAP), (one, GAP), (two, 20), ('k', GAP)]);
+        assert_eq!(t.space().committed, "work");
+        assert!(t.e.decoder.lattice.last().unwrap().candidates[0].spatial_score > -1.0, "{one}{two}");
+    }
+    // A key that bounced.
+    t.fresh().keys_after(&[('w', GAP), ('o', GAP), ('o', 20), ('r', GAP), ('k', GAP)]);
+    assert_eq!(t.space().committed, "work");
+}
+
+#[test]
+fn time_tells_a_double_letter_from_a_bounce() {
+    let mut t = Typist::new();
+    let mut last_o_after = |gap| {
+        t.fresh().text("it is");
+        t.keys_after(&[('t', GAP), ('o', GAP), ('o', gap)]);
+        t.space();
+        t.e.decoder.lattice.last().unwrap().candidates.iter().find(|c| c.word == "to").map(|c| c.score)
+    };
+    let (bounced, slow) = (last_o_after(20).unwrap(), last_o_after(GAP).unwrap_or(f32::MIN));
+    assert!(bounced > slow + 2.0, "{bounced} {slow}");
+}
+
+#[test]
+fn right_words_stay() {
+    let mut t = Typist::new();
+    for text in ["i will be there in the morning", "we had a good time at the park", "he was not here when you came"] {
+        t.fresh();
+        for word in text.split(' ') {
+            assert!(t.word(word).committed.eq_ignore_ascii_case(word), "{word} in {text}");
+        }
+        assert!(t.finished().join(" ").to_lowercase().ends_with(text), "{text}");
+    }
+}
+
+#[test]
+fn backspace_takes_one_press_away() {
+    let mut t = Typist::new();
+    t.keys("thw");
+    assert_eq!(t.e.pop_tap().0, "th");
+    assert_eq!(t.keys("e"), ("the".to_string(), "the".to_string()));
+    // The key before the last is still known to have come along with another one.
+    t.fresh().keys_after(&[('w', GAP), ('o', GAP), ('t', GAP), ('r', 20), ('k', GAP), ('k', GAP)]);
+    t.e.pop_tap();
+    assert_eq!(t.space().committed, "work");
+}
+
+#[test]
+fn a_word_goes_on_after_it_was_picked_up() {
+    let mut t = Typist::new();
+    for g in t.e.spatial.gaussians.iter_mut().flatten() {
+        g.mean_x -= 0.1;
+    }
+    t.e.seed_prefix("tomor", "see you", t.now);
+    assert_eq!(t.keys("ro").0, "tomorro");
+    let act = t.space();
+    assert_eq!((act.raw_literal.as_str(), act.committed.as_str()), ("tomorro", "tomorrow"));
+}
+
+#[test]
+fn glass_and_keys_share_a_word_but_not_what_is_learned_about_touch() {
+    let mut t = Typist::new();
+    t.taps("tom");
+    t.keys("orow");
+    assert_eq!(t.space().committed, "tomorrow");
+    t.fresh().keys("tom");
+    t.taps("orow");
+    let act = t.space();
+    assert_eq!(act.committed, "tomorrow");
+    let before = format!("{:?}", t.e.spatial.gaussians);
+    t.word("and");
+    t.e.flush_pending_observation();
+    assert_eq!(format!("{:?}", t.e.spatial.gaussians), before);
+}
+
+#[test]
+fn presses_never_change_the_touch_model() {
+    let mut t = Typist::new();
+    // As it is in use: this thumb has its habits.
+    for _ in 0..30 {
+        t.fresh().taps("hello");
+        t.space();
+    }
+    t.e.flush_pending_observation();
+    let words = "the quick brown fox jumps over the lazy dog and we will see you tomorow at tge park for soem";
+    let before = format!("{:?}", t.e.spatial);
+    let known = t.e.brain.stats.total_words;
+    for _ in 0..50 {
+        t.fresh().text(words);
+        t.e.revert_and_learn_last();
+    }
+    t.e.flush_pending_observation();
+    assert_eq!(t.e.brain.stats.total_words - known, 1000);
+    assert_eq!(format!("{:?}", t.e.spatial), before);
+}
+
+#[test]
+fn presses_teach_words() {
+    let mut t = Typist::new();
+    for _ in 0..3 {
+        t.fresh().text("we saw zorbix today");
+    }
+    t.e.flush_pending_observation();
+    assert!(t.e.brain.learned_words.contains_key("zorbix"));
+    assert_eq!(t.fresh().word("zorbux").committed, "zorbix");
+}
+
+#[test]
+fn a_space_in_the_middle_of_a_word_goes_away() {
+    let mut t = Typist::new();
+    t.word("see");
+    t.word("tomo");
+    let act = t.word("rrow");
+    assert!(act.merged_prev_word);
+    assert_eq!(act.committed, "tomorrow");
+}
+
+#[test]
+fn a_late_shift_leaves_one_capital() {
+    let mut t = Typist::new();
+    for (typed, want) in [("THe", "The"), ("LOndon", "London"), ("WHat", "What"), ("HIs", "His"), ("WAs", "Was")] {
+        let act = t.fresh().word(typed);
+        assert_eq!((act.committed.as_str(), act.raw_literal.as_str()), (want, typed));
+        assert!(act.was_autocorrected, "{typed} can be brought back");
+    }
+    assert_eq!(t.fresh().word("THsi").committed, "This", "a slip in it as well");
+    for typed in ["IDs", "PCs", "TVs", "MPs", "DJs", "CDs", "THE", "iPhone", "McDonald", "PhD", "OK"] {
+        assert_eq!(t.fresh().word(typed).committed, typed);
+    }
+    // Two single taps on Shift are no accident.
+    t.fresh();
+    for (c, case) in [('t', LetterCase::Shift), ('h', LetterCase::Shift), ('e', LetterCase::Lower)] {
+        t.now += GAP;
+        t.e.push_press(c, t.now, case, false);
+    }
+    assert_eq!(t.space().committed, "THe");
+}
+
+#[test]
+fn a_second_capital_that_the_user_brings_back_stays() {
+    let mut t = Typist::new();
+    t.word("THe");
+    assert_eq!(t.e.revert_and_learn_last(), Some(("The".into(), "THe".into(), false)));
+    assert_eq!(t.fresh().word("THe").committed, "THe");
+    assert_eq!(t.fresh().word("the").committed, "the", "the word itself is written as before");
+    assert_eq!(t.fresh().word("WHat").committed, "What");
+    t.fresh().word("XYlo");
+    assert!(t.e.revert_and_learn_last().is_some());
+    assert_eq!(t.fresh().word("XYlo").committed, "XYlo");
+}
+
+#[test]
+fn enter_changes_no_word_that_exists() {
+    let mut t = Typist::new();
+    // With Space, this is where a second look at the word before changes it.
+    let mut last = |enter: bool, words: &str| {
+        t.fresh();
+        let (before, last) = words.rsplit_once(' ').unwrap();
+        t.text(before);
+        t.keys(last);
+        let act = if enter { t.enter() } else { t.space() };
+        (act.committed, act.retroactive.is_some() || act.merged_prev_word || act.moved_space)
+    };
+    for words in ["th ecat", "see tomo rrow", "i will be their soon"] {
+        assert!(!last(true, words).1, "{words}");
+    }
+    assert!(last(false, "th ecat").1);
+    assert_eq!(last(true, "i like teh").0, "the");
+    assert_eq!(last(true, "i dont").0, "don't");
+    // Whatever stands before it.
+    for word in ["form", "were", "hell", "fro", "ill"] {
+        for before in ["i got it", "we", "how are"] {
+            assert_eq!(last(true, &format!("{before} {word}")).0, word, "after {before}");
+        }
+    }
+}
+
+#[test]
+fn a_space_that_is_off_by_one_letter_moves() {
+    let mut t = Typist::new();
+    // How long after the last letter the space came, and the next letter after that.
+    for (typed, now, gaps) in [
+        ("th ecat", ["the", "cat"], (GAP, 30)),
+        ("thec at", ["the", "cat"], (30, GAP)),
+        ("i nLondon", ["in", "London"], (GAP, 30)),
+        ("wantt o", ["want", "to"], (30, GAP)),
+        ("pineapplep izza", ["pineapple", "pizza"], (30, GAP)),
+        // Slowly, if there is no doubt.
+        ("th ecat", ["the", "cat"], (GAP, GAP)),
+        ("yo ucan", ["you", "can"], (GAP, GAP)),
+    ] {
+        t.fresh();
+        let (first, second) = typed.split_once(' ').unwrap();
+        t.keys(first);
+        let before = t.space_after(gaps.0).committed;
+        t.keys_after(&second.chars().enumerate().map(|(i, c)| (c, if i == 0 { gaps.1 } else { GAP })).collect::<Vec<_>>());
+        let act = t.space();
+        let finished = t.finished().join(" ").to_lowercase();
+        assert!(finished.ends_with(&now.join(" ").to_lowercase()), "{typed} {finished}");
+        assert_eq!((act.committed.as_str(), act.raw_literal.as_str()), (now[1], second));
+        assert!(act.was_autocorrected);
+        // If the word before had lost its extra letter already, only this one changes.
+        assert_eq!(act.moved_space, !before.eq_ignore_ascii_case(now[0]), "{typed}");
+        if let Some(edit) = act.retroactive {
+            assert_eq!((edit.words_back, edit.old_word), (1, before));
+            assert_eq!(edit.new_word.to_lowercase(), now[0]);
+        }
+    }
+}
+
+#[test]
+fn between_words_that_exist_only_time_moves_a_space() {
+    let mut t = Typist::new();
+    // `see it on` with the space before the t. Both `i` and `ton` exist.
+    let mut type_with = |gap: u64| {
+        t.fresh().text("you can see i");
+        t.keys_after(&[('t', gap), ('o', GAP), ('n', GAP)]);
+        t.space().moved_space
+    };
+    assert!(type_with(30));
+    assert!(!type_with(GAP));
+    // Right text stays, however fast.
+    for text in ["when u here he can do it so as u can", "are you at home or at work now", "as i am on a train"] {
+        t.fresh();
+        for word in text.split(' ') {
+            t.keys_after(&word.chars().map(|c| (c, 40)).collect::<Vec<_>>());
+            assert!(!t.space_after(40).moved_space, "{word}");
+        }
+    }
+}
+
+#[test]
+fn a_moved_space_goes_back_and_stays_there() {
+    let mut t = Typist::new();
+    let first = t.word("th").committed;
+    assert!(t.word("ecat").moved_space);
+    let then = format!("{first} ecat");
+    assert_eq!(t.e.revert_and_learn_last(), Some(("the cat".into(), then.clone(), false)));
+    assert_eq!(t.finished().join(" "), then);
+    t.fresh().word("th");
+    assert!(!t.word("ecat").moved_space);
+
+    // Also when the next word has begun, and when the text could not be changed.
+    let mut t = Typist::new();
+    t.text("yo ucan");
+    t.keys("sle");
+    let (now, _) = t.e.take_back_previous().unwrap();
+    assert_eq!(now, "you can");
+    assert_eq!(t.keys("ep").0, "sleep");
+    let mut t = Typist::new();
+    let old = { t.word("th"); t.word("ecat").retroactive.unwrap().old_word };
+    t.e.revert_retroactive_in_lattice(&old, false);
+    assert_eq!(t.finished(), [old.as_str(), "ecat"]);
+    t.fresh().word("th");
+    assert!(t.word("ecat").moved_space, "nobody turned it down");
+}
+
+#[test]
+fn the_newest_change_is_taken_back_while_the_next_word_is_open() {
+    let mut t = Typist::new();
+    t.text("a quikc");
+    t.keys("bro");
+    assert_eq!(t.e.take_back_previous(), pair("quick", "quikc"));
+    assert_eq!(t.finished(), ["a", "quikc"]);
+    assert_eq!(t.e.take_back_previous(), None);
+    assert_eq!(t.keys("wn").0, "brown", "the open word is as it was");
+    assert_eq!(t.space().committed, "brown");
+    assert_eq!(t.fresh().word("quikc").committed, "quikc", "it is learned");
+}
+
+#[test]
+fn one_more_finished_word_may_be_in_between() {
+    let mut t = Typist::new();
+    t.text("a quikc brown");
+    t.keys("fo");
+    assert_eq!(t.e.take_back_previous(), pair("quick brown", "quikc brown"));
+    assert_eq!(t.finished(), ["a", "quikc", "brown"]);
+    let mut t = Typist::new();
+    t.text("a quikc brown fox");
+    t.keys("ju");
+    assert_eq!(t.e.take_back_previous(), None, "too long ago");
+    // The last word first, then the one before it.
+    let mut t = Typist::new();
+    t.text("a quikc brpwn");
+    assert_eq!(t.e.take_back_previous(), pair("brown", "brpwn"));
+    assert_eq!(t.e.take_back_previous(), pair("quick brpwn", "quikc brpwn"));
+    assert_eq!(t.e.take_back_previous(), None);
+}
+
+/// Types until the next word changes the one before.
+fn with_second_look(t: &mut Typist) -> (String, String, String) {
+    for (before, first, second) in [
+        ("i want to", "god", "home"),
+        ("i will", "bee", "there"),
+        ("are you", "gong", "home"),
+        ("he was", "gong", "to"),
+        ("i", "wad", "there"),
+        ("we", "wre", "going"),
+        ("i think", "thw", "same"),
+        ("this is", "nit", "good"),
+        ("this is", "bot", "good"),
+        ("i do", "nit", "know"),
+        ("i do", "nog", "know"),
+        ("i am", "nit", "sure"),
+        ("one", "if", "the"),
+        ("some", "if", "the"),
+        ("most", "if", "the"),
+        ("out", "if", "the"),
+        ("the end", "if", "the"),
+        ("look", "st", "the"),
+        ("part", "og", "the"),
+    ] {
+        t.fresh().text(before);
+        t.word(first);
+        let act = t.word(second);
+        if let Some(r) = act.retroactive.filter(|_| !act.moved_space) {
+            return (r.old_word, r.new_word, act.committed);
+        }
+    }
+    panic!("no second look in any of them");
+}
+
+#[test]
+fn a_second_look_is_taken_back_before_the_correction_itself() {
+    let mut t = Typist::new();
+    let (old, new, last) = with_second_look(&mut t);
+    let uses = |t: &Typist| t.e.brain.session_cache.get(&new).map(|c| format!("{c:?}"));
+    let before = uses(&t);
+    t.keys("a");
+    assert_eq!(t.e.take_back_previous(), pair(&format!("{new} {last}"), &format!("{old} {last}")));
+    assert!(t.finished().ends_with(&[old.as_str(), last.as_str()]));
+    assert_eq!(t.keys("n").0, "an");
+    t.space();
+    t.e.flush_pending_observation();
+    assert_eq!(uses(&t), before, "what was taken back is not learned");
+}
+
+#[test]
+fn a_private_field_forgets_what_was_taken_back() {
+    let mut t = Typist::new();
+    t.e.set_incognito(true);
+    t.text("a quikc");
+    assert_eq!(t.e.take_back_previous(), pair("quick", "quikc"));
+    t.e.reset_sentence();
+    t.e.set_incognito(false);
+    assert_eq!(t.fresh().word("quikc").committed, "quick");
+}

@@ -123,8 +123,10 @@ pub struct FluxKeyEngine {
     /// Pending word awaiting survival before being recorded into `PersonalBrain`.
     pending_obs: Option<PendingBrainObs>,
     /// The word before that one, if the last commit changed it. It is learned with the first letter of the next
-    /// word: until then the user can take the change back.
+    /// word, or on real keys with the next word: until then the user can take the change back.
     edited_obs: Option<PendingBrainObs>,
+    /// The user typed on after that change. Only taking it back outright still speaks against it.
+    edited_stands: bool,
     /// Deleted lattice slots (up to 10) so Swipe-Up restore brings back saved autocorrect options too!
     /// The newest word also keeps the observation that deleting it put on hold.
     deleted_slots: Vec<(LatticeSlot, Option<PendingBrainObs>)>,
@@ -154,6 +156,7 @@ fn sanitize_tap(tap: TapPoint) -> Option<TapPoint> {
         touch_major: finite_or_zero(tap.touch_major),
         touch_minor: finite_or_zero(tap.touch_minor),
         orientation: finite_or_zero(tap.orientation),
+        press: tap.press,
     })
 }
 
@@ -176,6 +179,7 @@ impl FluxKeyEngine {
             last_commit_active: false,
             pending_obs: None,
             edited_obs: None,
+            edited_stands: false,
             deleted_slots: Vec::with_capacity(10),
             taken_back: None,
             before: TextBefore::default(),
@@ -572,7 +576,7 @@ impl FluxKeyEngine {
         if slot.candidates.len() < 2 {
             return None;
         }
-        let was_auto = !slot.committed.eq_ignore_ascii_case(&slot.raw_literal);
+        let was_auto = slot.is_changed();
         let alts: Vec<String> = slot
             .candidates
             .iter()
@@ -660,11 +664,15 @@ impl FluxKeyEngine {
     pub fn push_letter(&mut self, tap: TapPoint, case: LetterCase) -> (String, String) {
         self.last_commit_active = false;
         if let Some(tap) = sanitize_tap(tap) {
-            self.learn_edited_word();
-            if self.decoder.is_empty() {
-                self.spatial.predict_drifts(tap.timestamp_ms);
+            if tap.press.is_none() {
+                self.learn_edited_word();
+                if self.decoder.is_empty() {
+                    self.spatial.predict_drifts(tap.timestamp_ms);
+                }
+                self.spatial.posture.observe_tap(tap);
+            } else {
+                self.edited_stands = true;
             }
-            self.spatial.posture.observe_tap(tap);
             self.decoder
                 .push_letter(tap, case, &self.spatial, &self.lexicon);
             self.post(false);
@@ -674,10 +682,21 @@ impl FluxKeyEngine {
         (raw, preview)
     }
 
+    /// A real key was pressed at `down_ms`. What is returned is what [`Self::push_letter`] returns, and the literal
+    /// is always the keys. Anything but a letter changes nothing.
+    pub fn push_press(&mut self, key: char, down_ms: u64, case: LetterCase, shift_held: bool) -> (String, String) {
+        if let Some(tap) = TapPoint::press(key, down_ms, shift_held) {
+            return self.push_letter(tap, case);
+        }
+        (self.decoder.raw_literal(&self.spatial), self.decoder.peek_top_word(&self.spatial, &self.lexicon))
+    }
+
     /// Push an explicit mid-word apostrophe (`don` + `'` + `t` -> `don't`) without breaking composing!
     pub fn push_apostrophe(&mut self) -> (String, String) {
         self.last_commit_active = false;
-        self.learn_edited_word();
+        if !self.edited_stands {
+            self.learn_edited_word();
+        }
         self.decoder.push_apostrophe();
         self.post(false);
         let raw = self.decoder.raw_literal(&self.spatial);
@@ -761,7 +780,7 @@ impl FluxKeyEngine {
     /// Something is deleted right after the last commit changed the word before. Without a model that is rare,
     /// and the word counts as accepted unless the change itself is taken back.
     fn note_deletion(&mut self) {
-        if !self.model.is_loaded() {
+        if self.edited_stands || !self.model.is_loaded() {
             self.learn_edited_word();
         }
     }
@@ -784,6 +803,9 @@ impl FluxKeyEngine {
     /// Forget about the last word and the one that it changed: neither did they survive, nor did the user reject
     /// them. For when the cursor moves elsewhere. What the user swiped to is a choice all the same.
     pub fn discard_pending_observation(&mut self) {
+        if self.edited_stands && !self.incognito {
+            self.learn_edited_word();
+        }
         self.edited_obs = None;
         if let Some(obs) = self.pending_obs.take().filter(|_| !self.incognito) {
             self.learn_swipe(&obs);
@@ -1020,9 +1042,19 @@ impl FluxKeyEngine {
 
     /// Commit current word via Space / Swipe Right / Punctuation.
     pub fn commit_word(&mut self, now_ms: u64) -> CommitAction {
+        self.commit(now_ms, false)
+    }
+
+    /// Enter may send the text: a word that exists as typed stays, and so does the one before.
+    pub fn commit_word_on_enter(&mut self, now_ms: u64) -> CommitAction {
+        self.commit(now_ms, true)
+    }
+
+    fn commit(&mut self, now_ms: u64, is_enter: bool) -> CommitAction {
         self.learn_edited_word();
         let insisted = self.note_retyped_word();
         self.decoder.insisted = insisted;
+        self.decoder.settle_late_shift(&self.spatial, &self.lexicon, &self.brain);
         let typed_inner_capital = self.decoder.has_typed_inner_capital();
         let typed_title_case = self.decoder.has_typed_title_case();
         let auto_capital = self.decoder.has_auto_capital();
@@ -1039,6 +1071,7 @@ impl FluxKeyEngine {
             &self.brain,
             self.current_app,
             now_ms,
+            is_enter,
             scores.as_ref(),
         );
         if !action.committed.is_empty() {
@@ -1074,7 +1107,12 @@ impl FluxKeyEngine {
         let own_words = word_count(&action.committed);
         let (prev1, prev2) = self.decoder.preceding_words(own_words);
         if let Some(retro) = &action.retroactive {
-            self.edited_obs = edited.map(|obs| PendingBrainObs { word: retro.new_word.clone(), ..obs });
+            self.edited_obs = edited.map(|obs| {
+                // The keys were right, only the space was not.
+                let raw_literal = if action.moved_space { retro.new_word.clone() } else { obs.raw_literal };
+                PendingBrainObs { word: retro.new_word.clone(), raw_literal, ..obs }
+            });
+            self.edited_stands = false;
         }
 
         // Queue this committed word as pending — it will ONLY enter PersonalBrain if it survives
@@ -1082,20 +1120,20 @@ impl FluxKeyEngine {
         if !self.incognito && !action.committed.is_empty() && !action.expanded_snippet {
             self.pending_obs = Some(PendingBrainObs {
                 word: action.committed.clone(),
-                raw_literal: action.raw_literal.clone(),
+                raw_literal: if action.moved_space { action.committed.clone() } else { action.raw_literal.clone() },
                 prev1,
                 prev2,
                 after_symbol: after_symbol && !action.merged_prev_word,
                 app: self.current_app,
                 now_ms,
-                typed_inner_capital,
+                typed_inner_capital: typed_inner_capital && !action.moved_space,
                 typed_title_case,
                 in_title,
                 auto_capital,
                 swiped_from: None,
                 counted: false,
                 deliberate: insisted && action.committed.eq_ignore_ascii_case(&action.raw_literal),
-                taps: if action.merged_prev_word || action.committed.contains(' ') {
+                taps: if action.merged_prev_word || action.moved_space || action.committed.contains(' ') {
                     Vec::new()
                 } else {
                     self.decoder.lattice.last().map_or(Vec::new(), |s| s.taps.clone())
@@ -1174,17 +1212,56 @@ impl FluxKeyEngine {
 
     /// **Swipe Up**: Revert the last autocorrect back to your literal typed word AND permanently
     /// learn it into your personal brain + penalize the rejected autocorrect forever!
+    ///
+    /// If the last commit moved the space before the word, both words go back: `the cat` to `th ecat`.
     pub fn revert_and_learn_last(&mut self) -> Option<(String, String, bool)> {
         if !self.last_commit_active {
             return None;
         }
+        if self.decoder.lattice.last()?.moved_space {
+            return self.put_space_back(true).map(|(now, then)| (now, then, false));
+        }
         self.learn_edited_word();
-        let prev_word = if self.decoder.lattice.len() >= 2 {
-            Some(self.decoder.lattice[self.decoder.lattice.len() - 2].committed.clone())
-        } else {
-            None
-        };
-        let slot = self.decoder.lattice.last()?;
+        self.revert_to_keys(0)
+    }
+
+    /// Takes back the newest thing that was done to a word, as long as at most one more word was finished after
+    /// it. The word being typed stays as it is, and it need not be there. In this order: what the last commit did
+    /// to the word before, to the last word, and what was done earlier to the word before.
+    ///
+    /// Returns what stands in the text now and what has to stand there, both up to the end of the last finished
+    /// word: `quikc brown fo` that became `quick brown fo` gives `quick brown` and `quikc brown`. A word that is
+    /// the same in both is only there to find the place. There may be a comma or the like between the two.
+    ///
+    /// It is learned like [`Self::revert_and_learn_last`].
+    pub fn take_back_previous(&mut self) -> Option<(String, String)> {
+        let slots = &self.decoder.lattice;
+        let last = slots.last()?;
+        if last.moved_space {
+            return self.put_space_back(true);
+        }
+        let last_word = last.committed.clone();
+        let change_before = slots.iter().nth_back(1).and_then(|s| Some((s.committed.clone(), s.changed_from.clone()?)));
+        if let Some((now, then)) = change_before {
+            self.revert_retroactive_in_lattice(&then, true);
+            return Some((format!("{now} {last_word}"), format!("{then} {last_word}")));
+        }
+        if last.is_changed() {
+            return self.revert_to_keys(0).map(|(now, then, _)| (now, then));
+        }
+        if slots.iter().nth_back(1)?.is_changed() {
+            let (now, then, _) = self.revert_to_keys(1)?;
+            return Some((format!("{now} {last_word}"), format!("{then} {last_word}")));
+        }
+        None
+    }
+
+    /// The last word, or the one before it (`back` is 1), becomes what the keys say, which is learned.
+    fn revert_to_keys(&mut self, back: usize) -> Option<(String, String, bool)> {
+        let at = self.decoder.lattice.len().checked_sub(1 + back)?;
+        let prev_word = at.checked_sub(1).map(|i| self.decoder.lattice[i].committed.clone());
+        let skip = self.decoder.lattice[at + 1..].iter().map(|s| word_count(&s.committed)).sum();
+        let slot = &self.decoder.lattice[at];
         if slot.raw_literal.is_empty() {
             return None;
         }
@@ -1192,18 +1269,24 @@ impl FluxKeyEngine {
         let old_word = slot.committed.clone();
         let raw_cased = slot.raw_literal.clone();
         let by_hand = slot.by_hand.clone();
+        let is_case_only = slot.late_shift && self.lexicon.lookup_alpha(&alpha_key(&raw_cased)).is_some();
         if !self.incognito && !old_word.eq_ignore_ascii_case(&raw_cased) {
             self.brain.stats.record_revert();
         }
         // After Swipe Down that is the word the keyboard had put there, not the one the user got to.
-        let swiped_from = self.pending_obs.as_mut().and_then(|p| p.swiped_from.take());
+        let swiped_from = self.pending_obs.as_mut().filter(|_| back == 0).and_then(|p| p.swiped_from.take());
         let rejected = swiped_from.as_deref().unwrap_or(&old_word);
         let rejected = Some(rejected).filter(|r| !r.eq_ignore_ascii_case(&raw_cased));
 
         // Don't learn unmerged 2-word pairs (`"for get"`) as a single learned word; only penalize merge.
         // Never persist anything to PersonalBrain in password / incognito fields!
         if !self.incognito {
-            if !raw_cased.contains(' ') {
+            if is_case_only {
+                self.brain.keep_capitals(&raw_cased);
+                if let Some(rej) = rejected {
+                    self.brain.record_anti_correction(&raw_cased, rej, prev_word.as_deref());
+                }
+            } else if !raw_cased.contains(' ') {
                 let word = self.without_auto_capital(&raw_cased, &by_hand);
                 self.brain.learn_word(&word, rejected, prev_word.as_deref());
             } else if let Some(rej) = rejected {
@@ -1211,20 +1294,56 @@ impl FluxKeyEngine {
                     .record_anti_correction(&raw_cased, rej, prev_word.as_deref());
             }
         }
-        let slot = self.decoder.lattice.last_mut()?;
+        let slot = &mut self.decoder.lattice[at];
         slot.committed = raw_cased.clone();
         slot.user_locked = true;
         slot.changed_from = None;
         // Update pending_obs & sentence_words so the rejected autocorrect is NEVER flushed to PersonalBrain!
         if let Some(ref mut p) = self.pending_obs {
-            p.word = raw_cased.clone();
-            p.deliberate = true;
+            if back == 0 {
+                p.word = raw_cased.clone();
+                p.deliberate = true;
+            } else {
+                p.prev1 = Some(raw_cased.clone());
+            }
         }
-        self.replace_in_sentence(&old_word, &raw_cased, 0);
+        self.replace_in_sentence(&old_word, &raw_cased, skip);
         self.post(false);
 
-        let learned_new = !self.incognito && !raw_cased.contains(' ');
+        let learned_new = !self.incognito && !raw_cased.contains(' ') && !is_case_only;
         Some((old_word, raw_cased, learned_new))
+    }
+
+    /// The last commit moved the space between the last two words by a letter. It goes back, and it stays there if
+    /// the same keys come again (`by_user`).
+    fn put_space_back(&mut self, by_user: bool) -> Option<(String, String)> {
+        let [.., first, last] = &mut self.decoder.lattice[..] else { return None };
+        let then_first = first.changed_from.take()?;
+        let now = format!("{} {}", first.committed, last.committed);
+        let then = format!("{then_first} {}", last.raw_literal);
+        let keys = format!("{} {}", first.raw_literal, last.raw_literal);
+        first.committed = then_first.clone();
+        last.committed = last.raw_literal.clone();
+        last.moved_space = false;
+        last.user_locked = true;
+        if let Some(p) = &mut self.pending_obs {
+            p.word = last.raw_literal.clone();
+            p.raw_literal = last.raw_literal.clone();
+            p.prev1 = Some(then_first.clone());
+        }
+        if let Some(p) = &mut self.edited_obs {
+            p.word = then_first;
+            p.raw_literal = first.raw_literal.clone();
+        }
+        self.last_commit_active = false;
+        self.replace_in_sentence(&now, &then, 0);
+        self.post(false);
+        if by_user && !self.incognito {
+            let before = self.decoder.preceding_words(2).0;
+            self.brain.record_anti_correction(&keys, &now, before.as_deref());
+            self.brain.stats.record_revert();
+        }
+        Some((now, then))
     }
 
     /// How to learn `typed`. A capital that the keyboard added says nothing, so there the known casing counts.
@@ -1248,8 +1367,12 @@ impl FluxKeyEngine {
 
     /// The word that the last commit changed is `restored_prev_word` again: the user took the change back
     /// (`by_user`), or it could not be made in the text. The word is not changed again, and it is learned as it
-    /// is now.
+    /// is now. If that change was a moved space, the last word goes back as well, to what was typed.
     pub fn revert_retroactive_in_lattice(&mut self, restored_prev_word: &str, by_user: bool) {
+        if self.decoder.lattice.last().is_some_and(|s| s.moved_space) {
+            self.put_space_back(by_user);
+            return;
+        }
         let [.., slot, last] = &mut self.decoder.lattice[..] else { return };
         let undone = std::mem::replace(&mut slot.committed, restored_prev_word.to_string());
         slot.user_locked = true;
@@ -1286,6 +1409,10 @@ impl FluxKeyEngine {
             return;
         }
         let is_typed = !self.decoder.is_empty() && self.decoder.raw_literal(&self.spatial) == word;
+        if is_typed && self.decoder.has_late_shift() && self.lexicon.lookup_alpha(&alpha_key(word)).is_some() {
+            self.brain.keep_capitals(word);
+            return;
+        }
         let by_hand = if is_typed { self.decoder.typed_by_hand(&self.spatial) } else { word.to_string() };
         let word = self.without_auto_capital(word, &by_hand);
         self.brain.learn_word(&word, None, None);

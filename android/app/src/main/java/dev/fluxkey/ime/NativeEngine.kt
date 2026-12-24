@@ -25,6 +25,11 @@ data class CommitResult(
     val retroOld: String?,
     val retroNew: String?,
     val candidates: List<CandidateInfo>,
+    /**
+     * The space of a real keyboard was typed one letter too early or too late. Then [retroOld], [retroNew] and [committed]
+     * belong together: if the word before cannot be changed, [raw] is what has to be written.
+     */
+    val movedSpace: Boolean = false,
 )
 
 data class GaussianOverlayPoint(
@@ -121,6 +126,13 @@ class NativeEngine : BrainCodec, AutoCloseable {
             orientation: Float,
             letterCase: Int,
         ): String
+        @JvmStatic private external fun nativePushPress(
+            handle: Long,
+            key: Char,
+            downMs: Long,
+            letterCase: Int,
+            shiftHeld: Boolean,
+        ): String
         @JvmStatic private external fun nativePopTap(handle: Long): String
         @JvmStatic private external fun nativePushApostrophe(handle: Long): String
         @JvmStatic private external fun nativePeekLastSlotJson(handle: Long): String
@@ -129,9 +141,11 @@ class NativeEngine : BrainCodec, AutoCloseable {
         @JvmStatic private external fun nativeCommitWord(
             handle: Long,
             nowMs: Long,
+            isEnter: Boolean,
         ): String
         @JvmStatic private external fun nativeCycleNext(handle: Long): String
         @JvmStatic private external fun nativeRevertAndLearn(handle: Long): String
+        @JvmStatic private external fun nativeTakeBackPrevious(handle: Long): String
         @JvmStatic private external fun nativeLearnWord(handle: Long, word: String)
         @JvmStatic private external fun nativeForgetWord(handle: Long, word: String): Boolean
         @JvmStatic private external fun nativeIsUsuallyLowerCase(handle: Long, word: String): Boolean
@@ -221,6 +235,17 @@ class NativeEngine : BrainCodec, AutoCloseable {
         if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
     }
 
+    /**
+     * [pushTap] for a real key, which was pressed at [downMs] of the event itself. The word so far is always the keys, and
+     * nothing is learned about touch. [shiftHeld] means that Shift was down at that moment, not only tapped before.
+     */
+    fun pushPress(key: Char, downMs: Long, letterCase: LetterCase, shiftHeld: Boolean): Pair<String, String> =
+        withHandle("" to "") {
+            val raw = nativePushPress(it, key, downMs, letterCase.ordinal, shiftHeld)
+            val tab = raw.indexOf('\t')
+            if (tab >= 0) raw.substring(0, tab) to raw.substring(tab + 1) else raw to raw
+        }
+
     fun popTap(): Pair<String, String> = withHandle("" to "") {
         val raw = nativePopTap(it)
         val tab = raw.indexOf('\t')
@@ -251,9 +276,13 @@ class NativeEngine : BrainCodec, AutoCloseable {
     fun clearWord() = withHandle(Unit) { nativeClearWord(it) }
     fun resetSentence() = withHandle(Unit) { nativeResetSentence(it) }
 
-    fun commitWord(nowMs: Long): CommitResult {
+    /**
+     * [nowMs] is when Space or whatever ended the word was pressed, on the clock of the letters. Enter may send the text, so
+     * with [isEnter] a word that exists as typed stays, and so does the word before.
+     */
+    fun commitWord(nowMs: Long, isEnter: Boolean = false): CommitResult {
         val empty = CommitResult("", "", false, false, "", false, null, null, null, emptyList())
-        val wire = withHandle("") { nativeCommitWord(it, nowMs) }
+        val wire = withHandle("") { nativeCommitWord(it, nowMs, isEnter) }
         if (wire.isEmpty()) return empty
         return runCatching {
             val recEnd = wire.indexOf('\u001E').let { if (it < 0) wire.length else it }
@@ -323,6 +352,7 @@ class NativeEngine : BrainCodec, AutoCloseable {
                 retroOld = retroOld,
                 retroNew = retroNew,
                 candidates = cands,
+                movedSpace = (flags and 8) != 0,
             )
         }.getOrDefault(empty)
     }
@@ -335,6 +365,18 @@ class NativeEngine : BrainCodec, AutoCloseable {
 
     fun revertAndLearn(): Pair<String, String>? = withHandle(null) {
         val res = nativeRevertAndLearn(it)
+        val tab = res.indexOf('\t')
+        if (tab >= 0) res.substring(0, tab) to res.substring(tab + 1) else null
+    }
+
+    /**
+     * Takes back the newest change of a finished word: of the last one, or of the one before it. The word being typed stays.
+     * Returns what stands in the text now and what has to stand there, both up to the end of the last finished word, or null
+     * if there is nothing to take back: `quick brown` and `quikc brown`. A word that is the same in both is only there to
+     * find the place. The engine already goes by the second, so if the text cannot be changed, tell it the context again.
+     */
+    fun takeBackPrevious(): Pair<String, String>? = withHandle(null) {
+        val res = nativeTakeBackPrevious(it)
         val tab = res.indexOf('\t')
         if (tab >= 0) res.substring(0, tab) to res.substring(tab + 1) else null
     }
