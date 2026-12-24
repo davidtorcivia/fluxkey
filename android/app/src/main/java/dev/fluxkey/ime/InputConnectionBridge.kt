@@ -494,6 +494,20 @@ class InputConnectionBridge {
         return true
     }
 
+    /** What the keyboard has made of the keys [typed], which are the last ones, becomes just those again, if it can be told. */
+    fun writeLiterally(ic: InputConnection, typed: String) {
+        val now = readContextBeforeCursor(ic, 2 * typed.length)
+        var from = now.length
+        for (c in typed.reversed()) {
+            while (c != ' ' && from > 0 && isSpaceOrNbsp(now[from - 1])) from--
+            if (from == 0 || !isAt(now[from - 1], c)) return
+            from--
+        }
+        if (now.substring(from) != typed) replaceBeforeCursor(ic, now.substring(from), typed, "")
+    }
+
+    private fun isAt(there: Char, typed: Char) = there.equals(typed, ignoreCase = true) || typed == ' ' && isSpaceOrNbsp(there)
+
     /**
      * True if the app has done something with the text before the cursor that would be lost if it was written again, such as
      * a mention.

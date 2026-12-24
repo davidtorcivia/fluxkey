@@ -135,6 +135,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private var scannedLetters = 0
     private var scannedMs = 0L
 
+    /** The last characters from another keyboard that came like that, whatever they are. */
+    private val scan = StringBuilder()
+
     /** The sign typed last if it has siblings, and the [contextEpoch] for which it is the last thing that happened. */
     private var lastSign = ""
     private var signEpoch = -1L
@@ -212,6 +215,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         /** A barcode scanner types like a keyboard, only faster than any hand, and what it types is no misspelt word. */
         private const val SCANNER_MS = 25L
         private const val SCANNED_WORD = 3
+
+        /** From this character on it cannot have been anything else. */
+        private const val SCANNED = 5
         private val SENTENCE_ENDS = setOf(".", "!", "?")
         private val NO_WORD = Regex("[^\\p{L}\\p{N}']+")
         private val PUNCT_CYCLE = listOf(".", ",", "?", "!", "...", ":", ";", "-")
@@ -813,10 +819,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         scannedLetters = when {
             isByHand -> 0
             activeRawWord.isEmpty() -> 1
-            scannedLetters > 0 && timeMs - scannedMs < SCANNER_MS -> scannedLetters + 1
+            // [typeScanned] has just seen this one.
+            scannedLetters > 0 && scan.length > 1 -> scannedLetters + 1
             else -> 0
         }
-        scannedMs = timeMs
         if (dictation != null) endDictationNow()
         val letter = LastLetter(char, push, lastAction, currentMark(), shift.takeIf { shiftIsAuto })
         letter.case = writeLetter(ic, char, timeMs, ownCase, push)
@@ -1224,7 +1230,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val ic = currentInputConnection ?: return null
         // The switch in the settings can change while the keyboard is open.
         updateNextWordWanted()
-        val isScanned = scannedLetters >= SCANNED_WORD && scannedLetters == activeRawWord.length
+        val isScanned = scannedLetters == activeRawWord.length && maxOf(scannedLetters, scan.length) >= SCANNED_WORD
         if (isScanned && isCapitalAuto) {
             val word = activeRawWord.toString()
             val scanned = if (icBridge.capsEveryLetter) word.lowercase() else word.replaceFirstChar { it.lowercase() }
@@ -2610,6 +2616,31 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     /** @param isOwnKey it is one of the phone. */
     internal fun typeKey(char: Char, downMs: Long, ownCase: LetterCase?, isShiftHeld: Boolean, isOwnKey: Boolean) =
         typeLetter(char, downMs, ownCase, isByHand = isOwnKey) { engine.pushPress(char, downMs, it, isShiftHeld).first }
+
+    /** Writes [char] just so, and returns true, if it comes from a scanner that calls itself a keyboard. */
+    internal fun typeScanned(char: String, timeMs: Long): Boolean {
+        val ic = currentInputConnection ?: return false
+        if (timeMs - scannedMs >= SCANNER_MS) scan.setLength(0)
+        scannedMs = timeMs
+        val first = scan.toString()
+        if (scan.length <= SCANNED) scan.append(char)
+        if (scan.length < SCANNED) return false
+        if (scan.length == SCANNED) {
+            if (activeRawWord.isNotEmpty()) commitAsTyped(ic, appendSpace = false)
+            withInternalEdit { icBridge.writeLiterally(ic, first) }
+            notices.settle()
+        }
+        contextEpoch++
+        lastAction = LastAction.None
+        currentHudAction = HudAction.None
+        markSpacing = null
+        midWordRawEdit = false
+        knownAtCleanWordBoundary = false
+        suppressDoubleSpaceOnce = true
+        withInternalEdit { ic.commitText(char, 1) }
+        setAutoShiftKnown(false)
+        return true
+    }
 
     /** The app is about to change the text or to move the cursor, and what it reports then is news. */
     internal fun endWordForApp() {

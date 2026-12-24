@@ -69,6 +69,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
 
     /** The key pressed last belongs to the phone and not to another keyboard. */
     private var isOwnKey = true
+    private var keyMs = 0L
     private var isClosed = false
 
     /** When the key for speech went down. */
@@ -99,6 +100,7 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         try {
             val key = device.read(event)
             isOwnKey = key.isBuiltIn
+            keyMs = key.timeMs
             noteUse(key)
             if (key.code == KeyEvent.KEYCODE_DICTATE) return onTalkKey(key)
             if (!isOn && !device.isInUse && isNoneOfGlass(event)) return false
@@ -362,7 +364,11 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         say { it.clear() }
     }
 
+    /** Another keyboard may be a scanner. */
+    private fun isScanned(text: String) = !isOwnKey && ime.typeScanned(text, keyMs)
+
     override fun letter(char: Char, downMs: Long, shift: KeyShift) {
+        if (isScanned(if (shift == KeyShift.NONE) "$char" else char.uppercase())) return
         write()
         val ownCase = if (shift == KeyShift.NONE) null else LetterCase.SHIFT
         ime.typeKey(char, downMs, ownCase, isShiftHeld = shift == KeyShift.HELD, isOwnKey)
@@ -372,11 +378,13 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
     override fun restoreHeldLetter() = ime.restoreHeldLetter()
 
     override fun sign(text: String) {
+        if (isScanned(text)) return
         write()
         ime.onSymbolTap(text)
     }
 
     override fun space(downMs: Long) {
+        if (isScanned(" ")) return
         write()
         ime.onSpaceTap(downMs)
     }

@@ -309,6 +309,21 @@ class KeysModeTest : ServiceRig() {
         keys.idle()
     }
 
+    /** The same with signs, which have keys of their own there. */
+    private fun scan(text: String, gap: Long) {
+        for (c in text) {
+            val code = KeyEvent.keyCodeFromString("KEYCODE_" + (mapOf('.' to "PERIOD", ',' to "COMMA", '-' to "MINUS", ' ' to "SPACE", ':' to "SEMICOLON")[c] ?: c.uppercase()))
+            val meta = if (c == ':') KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
+            keys.later(gap)
+            val now = SystemClock.uptimeMillis()
+            for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                val event = KeyEvent(now, now, action, code, 0, meta, keys.deviceId, 30, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD)
+                if (action == KeyEvent.ACTION_DOWN) assertTrue("$c", ime.onKeyDown(code, event)) else ime.onKeyUp(code, event)
+            }
+        }
+        keys.idle()
+    }
+
     @Test fun `what a scanner types is no misspelt word`() {
         attach(5)
         for ((typed, there) in listOf("teh wrold " to "teh wrold |", "widgte " to "widgte |", "teh. " to "teh. |")) {
@@ -322,6 +337,15 @@ class KeysModeTest : ServiceRig() {
         assertTrue("$ed", ed.toString().startsWith("brkt"))
         assertEquals(emptyList<Any>(), engine.brainInspector().learned)
         assertEquals(emptyList<Any>(), engine.brainInspector().anti)
+        // What is no word comes as it is as well, and from the first character on.
+        for ((n, code) in listOf("w1x2y3.a", "abc, def", "teh:wrold-1", "a.b.c.teh", "im,wrold", "i:dont-1").withIndex()) {
+            open(TEXT or CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE, id = 40 + n)
+            scan(code, gap = 4)
+            assertEquals("$code|", ed.toString())
+            keys.later(400)
+            machine(" teh ", gap = 90)
+            assertEquals("$code the |", ed.toString())
+        }
         // The next word can come from somewhere else.
         open(id = 7)
         machine("zyx ", gap = 4)
