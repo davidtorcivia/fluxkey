@@ -80,11 +80,8 @@ open class KeysSessionTest : ServiceRig() {
             val before = ed.toString()
             act()
             assertFalse("$log", hasFailed)
-            val word = openWord
-            if (word.isNotEmpty()) {
-                val shown = if (ed.composingStart >= 0) ed.buffer.substring(ed.composingStart, ed.composingEnd) else ""
-                assertEquals("$log $before -> $ed", word, shown)
-            }
+            val shown = if (ed.composingStart >= 0) ed.buffer.substring(ed.composingStart, ed.composingEnd) else ""
+            assertEquals("$log $before -> $ed", openWord, shown)
             if (ed.toString() != before) {
                 val now = intArrayOf(ed.selStart, ed.selEnd, ed.composingStart, ed.composingEnd)
                 val seen = ed

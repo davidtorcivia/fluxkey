@@ -429,6 +429,10 @@ class KeysModeTest : ServiceRig() {
         find("nbsp")
         find("nbsp")
         assertEquals("two of them are no period", "\u00A0\u00A0|", ed.toString())
+        open(text = "10")
+        find("nbsp")
+        space()
+        assertEquals("10\u00A0 |", ed.toString())
     }
 
     @Test fun `letters kept from the line are one word`() {

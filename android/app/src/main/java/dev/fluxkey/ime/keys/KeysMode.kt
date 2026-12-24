@@ -256,7 +256,6 @@ internal class KeysMode(private val ime: FluxKeyImeService, private val prefs: F
         if (door === view) return
         door?.run {
             setOnGenericMotionListener(null)
-            isFocusableInTouchMode = false
             isFocusable = false
         }
         door = view?.apply {
