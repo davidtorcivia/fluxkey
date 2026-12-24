@@ -3,6 +3,7 @@
 //! - Online Bayesian / EMA adaptation per key
 //! - Session-level 2D Kalman filter for dynamic grip-drift compensation
 
+use crate::press;
 use crate::types::{idx_letter, letter_idx, KeyGaussianDebug, KeyGeom, Posture, TapPoint};
 
 /// Default QWERTY geometry normalized to `[0, 1] x [0, 1]` across the 3 letter rows.
@@ -528,6 +529,9 @@ impl SpatialModel {
     /// an uncalibrated key, negative as distance grows).
     #[inline]
     pub fn key_log_prob(&self, tap: TapPoint, key_idx: usize) -> f32 {
+        if let Some(p) = tap.press {
+            return press::cost(p.key, key_idx);
+        }
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
         let g = self.active_gaussian(key_idx);
         g.evidence_at(ax, ay, g.mean_x, g.mean_y, &self.typical_gaussian(key_idx))
@@ -543,12 +547,15 @@ impl SpatialModel {
         key_idx: usize,
         prev_tap: Option<TapPoint>,
     ) -> f32 {
+        if let Some(p) = tap.press {
+            return press::cost(p.key, key_idx);
+        }
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
         let g = self.active_gaussian(key_idx);
         let mut ex = g.mean_x;
         let mut ey = g.mean_y;
 
-        if let Some(pt) = prev_tap {
+        if let Some(pt) = prev_tap.filter(|t| t.press.is_none()) {
             let dt = tap.timestamp_ms.saturating_sub(pt.timestamp_ms);
             if dt > 0 && dt < 220 {
                 let (px, py) = self.adjusted_coords_for_key(pt, key_idx);
@@ -581,13 +588,20 @@ impl SpatialModel {
     /// [`Self::key_log_prob`] it is not flattened, so differences are real odds.
     #[inline]
     pub fn key_log_likelihood(&self, tap: TapPoint, key_idx: usize) -> f32 {
+        if let Some(p) = tap.press {
+            return press::cost(p.key, key_idx);
+        }
         let (ax, ay) = self.adjusted_coords_for_key(tap, key_idx);
         self.active_gaussian(key_idx).log_likelihood(ax, ay)
     }
 
     /// Nearest physical key to a tap (hand-drift-compensated, log-likelihood maximizing so
     /// high-variance keys cannot steal taps from low-variance neighbors), used for raw literal echo.
+    /// A real key is what it is.
     pub fn nearest_char(&self, tap: TapPoint) -> char {
+        if let Some(p) = tap.press {
+            return idx_letter(p.key as usize);
+        }
         let mut best_idx = 0usize;
         let mut best_ll = f32::NEG_INFINITY;
         for k in 0..26 {
@@ -604,13 +618,20 @@ impl SpatialModel {
     /// which indicates a plausible accidental letter instead of space (`inbthe` -> `in the`).
     #[inline]
     pub fn is_near_spacebar(&self, tap: TapPoint) -> bool {
+        if let Some(p) = tap.press {
+            return press::is_above_space(p.key);
+        }
         let (_, ay) = self.adjusted_coords(tap);
         ay > 0.66 && tap.x > 0.16 && tap.x < 0.84
     }
 
     /// Online adaptation when a word is accepted and its tap sequence aligns 1:1 with letters.
-    /// Independently tracks left-thumb and right-thumb Kalman drift vectors!
+    /// Independently tracks left-thumb and right-thumb Kalman drift vectors! A word with a press of a real key in
+    /// it says nothing reliable about touch.
     pub fn adapt_accepted_word(&mut self, taps: &[TapPoint], accepted: &str) {
+        if taps.iter().any(|t| t.press.is_some()) {
+            return;
+        }
         let letters: Vec<usize> = accepted
             .chars()
             .filter_map(letter_idx)

@@ -401,12 +401,25 @@ impl PersonalBrain {
         let rl = raw.to_ascii_lowercase();
         let jl = rejected.to_ascii_lowercase();
         let before = self.anti_corrections.len();
-        self.anti_corrections.retain(|(r, j, _), _| !(r == &rl && j == &jl));
+        self.anti_corrections.retain(|(r, j, _), _| !(r.eq_ignore_ascii_case(&rl) && j == &jl));
         let changed = self.anti_corrections.len() != before;
         if changed {
             self.dirty = true;
         }
         changed
+    }
+
+    /// The user wants `typed` with exactly these capitals when they type them. That says nothing about how the word
+    /// is written otherwise.
+    pub fn keep_capitals(&mut self, typed: &str) {
+        let rule = (typed.to_string(), typed.to_ascii_lowercase(), 0);
+        self.anti_corrections.insert(rule, 4.5);
+        self.dirty = true;
+    }
+
+    pub fn keeps_capitals(&self, typed: &str) -> bool {
+        !self.anti_corrections.is_empty()
+            && self.anti_corrections.contains_key(&(typed.to_string(), typed.to_ascii_lowercase(), 0))
     }
 
     /// Record negative feedback so the keyboard never repeats a rejected autocorrect.
