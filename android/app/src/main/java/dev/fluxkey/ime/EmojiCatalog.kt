@@ -108,6 +108,9 @@ object EmojiCatalog {
         entries = all
     }
 
+    /** False if this phone cannot draw [emoji]. While the list is not loaded nobody knows. */
+    fun has(emoji: String): Boolean = !isLoaded || emoji in byText
+
     /** False if the phone's font is older than the emoji and would show a box or several pictures for it. */
     private fun Paint.canDraw(emoji: String): Boolean =
         hasGlyph(emoji) || (EMOJI_VARIATION in emoji && hasGlyph(emoji.replace(EMOJI_VARIATION.toString(), "")))
@@ -173,7 +176,39 @@ object EmojiCatalog {
             .map { it.text }
     }
 
-    private fun matches(query: String): List<Entry> {
+    /** [whole] have all of a word as it was typed, [begun] only its beginning. The best first in both. */
+    class Matches(val whole: List<String>, val begun: List<String>)
+
+    /** The same as [search] for one word, but it tells apart what is certain and what is only possible. */
+    fun searchWord(word: String): Matches {
+        val q = plain(word)
+        val (whole, begun) = scored(q).partition { it.second < BEGUN }
+        val singular = if (q.length > 3 && q.endsWith('s')) scored(q.dropLast(1)) else emptyList()
+        val sure = (whole + singular.filter { it.second < BEGUN }).map { it.first.text }.distinct()
+        val maybe = begun.ifEmpty { if (sure.isEmpty()) singular else begun }.map { it.first.text }
+        return Matches(sure, if (sure.isEmpty() && maybe.isEmpty()) joined(q) else maybe - sure.toSet())
+    }
+
+    /** "icecream" for "ice cream", but no "brainy" for "rainy". */
+    private fun joined(word: String): List<String> {
+        fun fits(words: String): Boolean {
+            var at = -1
+            while (true) {
+                at = words.indexOf(' ', at + 1)
+                if (at < 0) return false
+                var i = 0
+                var j = at + 1
+                while (i < word.length && j < words.length) if (words[j] == ' ') j++ else if (words[j++] == word[i]) i++ else break
+                if (i == word.length) return true
+            }
+        }
+        return entries.filter { it.owner == null && fits(it.words) }.sortedBy { it.rank }.take(MAX_RESULTS).map { it.text }
+    }
+
+    private fun matches(query: String): List<Entry> = scored(query).map { it.first }
+
+    /** The numbers from [BEGUN] on are for beginnings of words. */
+    private fun scored(query: String): List<Pair<Entry, Int>> {
         val starts = query.split(' ').map { " $it" }
         val whole = starts.map { "$it " }
         val asName = " !$query "
@@ -192,7 +227,7 @@ object EmojiCatalog {
             if (e.owner == null) ownerMatched = quality >= 0
             if (quality >= 0) scored += e to quality * (UNRANKED + 1) + e.rank
         }
-        return scored.sortedBy { it.second }.map { it.first }
+        return scored.sortedBy { it.second }
     }
 
     /** Lower-case words with single spaces between them. */
@@ -205,6 +240,7 @@ object EmojiCatalog {
     const val VARIANT_COLUMNS = 6
     private const val MAX_RESULTS = 24
     private const val UNRANKED = 9999
+    private const val BEGUN = 2 * (UNRANKED + 1)
     private const val ZERO_WIDTH_JOINER = 0x200D
     private const val EMOJI_VARIATION = '\uFE0F'
     private val SKIN_TONES = 0x1F3FB..0x1F3FF

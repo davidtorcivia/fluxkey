@@ -25,19 +25,14 @@ internal class BarColors(
     companion object {
         fun of(theme: KeyboardTheme): BarColors {
             val ink = theme.keyTextColor
-            // A thin bar belongs to the app above it more than a whole keyboard does.
-            val ground = if (theme.isLight) theme.bgColor.mix(Color.WHITE, 0.5f) else theme.bgColor.mix(Color.BLACK, 0.35f)
             return BarColors(
-                ground = ground,
+                // The page is written on the same.
+                ground = theme.bgColor,
                 rim = ink.thin(if (theme.isLight) 0.10f else 0.07f),
                 text = ink,
                 quiet = theme.hintTextColor,
-                chosen = when {
-                    theme.isLight -> theme.bgColor
-                    // Keys that are only an outline have no colour of their own.
-                    theme.keyBgColor == theme.bgColor -> theme.keyPressedBgColor
-                    else -> theme.keyBgColor
-                },
+                // Keys that are only an outline have no colour of their own.
+                chosen = if (theme.keyBgColor == theme.bgColor) theme.keyPressedBgColor else theme.keyBgColor,
                 chosenRim = ink.thin(0.12f),
             )
         }
@@ -45,11 +40,6 @@ internal class BarColors(
 }
 
 internal fun Int.thin(alpha: Float) = Color.argb((Color.alpha(this) * alpha + 0.5f).toInt(), Color.red(this), Color.green(this), Color.blue(this))
-
-private fun Int.mix(other: Int, share: Float): Int {
-    fun part(of: (Int) -> Int) = (of(this) + (of(other) - of(this)) * share + 0.5f).toInt()
-    return Color.rgb(part(Color::red), part(Color::green), part(Color::blue))
-}
 
 internal val BAR_EASE = PathInterpolator(0.3f, 0f, 0.2f, 1f)
 

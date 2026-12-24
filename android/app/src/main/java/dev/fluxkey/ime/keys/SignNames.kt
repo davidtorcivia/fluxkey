@@ -9,7 +9,7 @@ package dev.fluxkey.ime.keys
 internal object SignNames {
     class Signs(val signs: List<String>, val isEmojiFirst: Boolean, val rank: Int)
 
-    private val byWord = HashMap<String, Signs>(900)
+    private val byWord = HashMap<String, Signs>(1800)
     private val words: Array<String>
 
     init {
@@ -39,8 +39,7 @@ internal object SignNames {
             if (words[i] != start) found += byWord.getValue(words[i])
             i++
         }
-        found.sortBy { it.rank }
-        return found
+        return found.distinct().sortedBy { it.rank }
     }
 
     /** How [sign] is drawn. Those that nobody could see have a name instead. */
@@ -57,41 +56,44 @@ internal object SignNames {
     }
 
     /** Among the signs are some emoji, which can have a skin tone and are kept with the others. */
-    fun isEmoji(sign: String) = sign.codePointAt(0) >= 0x1F000 || sign.last() == '\uFE0F' || sign in "⭐✨⚡☕❌✅✋❓"
+    fun isEmoji(sign: String) = sign.codePointAt(0) >= 0x1F000 || sign.last() in "\uFE0F\u20E3" || sign in EMOJI
 
     /** Every name, for tests. */
     internal val names: Set<String> get() = byWord.keys
+
+    /** The other emoji have nothing in their code that says so. */
+    private const val EMOJI = "⭐✨⚡☕❌✅✋❓❔❗❕➕➖⏰⏳⌚⌛⛄⛔⛪⛳⛵⛺⛽☔⚽⚾"
 
     private const val TAB = "TAB"
     private const val NO_BREAK = "NBSP"
 
     private const val DOLLAR = '$'
     private const val TABLE = """
-        euro euros eur = €
-        dollar dollars usd = $DOLLAR
-        percent percentage pct = % ‰
+        euro euros eur eurosign = € 💶 🪙 🇪🇺
+        dollar dollars usd dollarsign = $DOLLAR
+        percent percentage pct percentsign = % ‰
         degree degrees deg = °
-        and ampersand amp = &
-        at = @
+        and ampersand amp andsign = &
+        at atsign = @
         hash hashtag octothorpe = #
-        arrow arrows = → ← ↑ ↓ ↔
-        right rightarrow = → ⇒ ▶
-        left leftarrow = ← ⇐ ◀
-        up uparrow = ↑ ⇧ ▲
-        down downarrow = ↓ ⇩ ▼
+        arrow arrows = → ← ↑ ↓ ↔ ⇒ ⇐ ⇔ ↗ ↘ ↙ ↖ ➡️ ⬅️ ⬆️ ⬇️
+        right rightarrow = → ⇒ ▶ ➡️ 👉 ✓
+        left leftarrow = ← ⇐ ◀ ⬅️ 👈 ↩️
+        up uparrow = ↑ ⇧ ▲ ⬆️ 👆 ☝️ 📈 👍
+        down downarrow = ↓ ⇩ ▼ ⬇️ 👇 📉 👎
         bullet bullets bulletpoint = • ◦ ▪ ‣ ·
         dash dashes = – — - −
         emdash em longdash = —
         endash en = –
-        equal equals = = ≠ ≈ ≡
-        plus add = + ±
-        minus subtract = − - –
-        times multiply multiplication multiplied x = × · ✕
+        equal equals = = ≠ ≈ ≡ ≤ ≥
+        plus add = + ± ➕ ⊕
+        minus subtract = − - – ➖
+        times multiply multiplication multiplied = × · ✕
         divide divided division = ÷ /
         half onehalf = ½
         quarter onequarter = ¼ ¾
         threequarters = ¾
-        third onethird = ⅓ ⅔
+        third onethird = ⅓ ⅔ 🥉
         twothirds = ⅔
         fraction fractions = ½ ¼ ¾ ⅓ ⅔
         section = §
@@ -103,16 +105,16 @@ internal object SignNames {
         ~bar = |
         backslash = \
         slash forwardslash = / \
-        tilde = ~
+        tilde squiggle = ~
         caret = ^
         backtick backquote = `
         bracket brackets squarebracket squarebrackets = [ ] ( )
         brace braces curly curlybrace curlybraces curlybracket curlybrackets = { }
         parenthesis parentheses paren parens = ( )
         less lessthan = < ≤
-        lessequal lessorequal atmost = ≤
+        lessequal lessorequal atmost leq = ≤
         greater greaterthan = > ≥
-        greaterequal greaterorequal atleast = ≥
+        greaterequal greaterorequal atleast geq = ≥
         underscore underline = _
         asterisk = * ⁎ ※
         pound pounds sterling gbp = £ #
@@ -137,8 +139,8 @@ internal object SignNames {
         dot = • · … ● .
         middot middledot interpunct = ·
         hyphen = - ‑
-        approx approximately approximate roughly almost = ≈ ~
-        notequal unequal notequals = ≠
+        approx approximately approximate roughly almost about = ≈ ~
+        notequal unequal notequals neq = ≠
         plusminus = ±
         infinity infinite inf = ∞
         pi = π
@@ -159,6 +161,7 @@ internal object SignNames {
         superscript exponent = ² ³ ¹ ⁰ ⁿ
         subscript = ₂ ₁ ₃ ₀ ₙ
         ordinal = º ª
+        average diameter = ⌀ Ø
         m2 sqm = m²
         m3 = m³
         km2 = km²
@@ -168,7 +171,7 @@ internal object SignNames {
         co2 = CO₂
         h2o = H₂O
         checkmark tick ticks = ✓ ✔ ✅
-        ~check = ✓ ✔ ☑
+        check = ✅ ✓ ✔ ☑ ☒ 👍
         checkbox = ☐ ☑ ☒
         todo = ☐
         ~done = ✓
@@ -183,8 +186,8 @@ internal object SignNames {
         apostrophe = ’ '
         guillemet guillemets anglequotes = « » ‹ ›
         lowquote = „ ‚
-        question questionmark = ? ¿
-        exclamation exclamationmark exclamationpoint bang = ! ¡
+        question questionmark = ? ¿ ❓ ❔ ⁉️ 🤔
+        exclamation exclamationmark exclamationpoint bang = ! ¡ ❗ ‼️ ❕ ⁉️
         interrobang = ‽
         inverted = ¿ ¡
         colon = :
@@ -211,8 +214,8 @@ internal object SignNames {
         enter return = ↵ ⏎
         doublearrow = ⇒ ⇐ ⇔
         chevron chevrons = › ‹ » «
-        ~heart hearts = ♥ ♡
-        ~star stars = ★ ☆ ✦ ✩
+        heart hearts = ❤️ 🩷 🧡 💛 💚 🩵 💙 💜 🤎 🖤 🤍 ♥ ♡ 💔 💕 💖
+        star stars = ⭐ ★ ☆ ✦ ✩ 🌟 ✨ 💫 🌠 🤩
         ~diamond diamonds = ♦ ◆ ◇
         ~spade spades = ♠
         ~club clubs = ♣
@@ -226,9 +229,9 @@ internal object SignNames {
         triangle = ▲ △ ▼ ▶ ◀
         circle = ● ○ ◉ ◌
         square = ■ □ ▪ ²
-        box = □ ☐ 📦 ■
+        box = □ ☐ 📦 ■ 🎁 🗳️ 🥡
         block = █ ▓ ▒ ░
-        ~info information = ℹ
+        info information = ℹ ℹ️ 💁
         careof = ℅
         servicemark = ℠
         reference = ※
@@ -242,7 +245,7 @@ internal object SignNames {
         backspace = ⌫
         tab = TAB ⇥
         nbsp nonbreaking nobreak = NBSP
-        ~space = NBSP ␣
+        space = 🚀 🌌 🪐 👽 🛰️ ☄️ ␣ NBSP
         alpha = α Α
         beta = β Β
         gamma = γ Γ
@@ -283,7 +286,7 @@ internal object SignNames {
         identical equivalent = ≡
         accent accents = é è ê ñ ç
         umlaut umlauts = ä ö ü
-        eszett sharps szlig = ß
+        eszett sharps szlig sz = ß
         circumflex = ê â î ô û
         acute = é á í ó ú
         grave = ` è à ù
@@ -315,31 +318,32 @@ internal object SignNames {
         thorn = þ
         schwa = ə
         macron = ¯
-        a = á à ä â æ
-        b = 🎂 • 👋 🍺 ₿
-        c = © 🎉 ☕ ç ¢
-        d = ° $DOLLAR ÷ — Δ
-        e = € é è ê ë
-        f = 🔥 ½ ¼ ¾ ⅓
-        g = 👍 🎁 > ≥
-        h = ❤️ 😂 👋 ½ #
-        i = ∞ í î ï ¿
-        j = 😂 🤣 😉
-        k = 😘 👑 ⌘
-        l = 😂 ❤️ ← ♥ £
-        m = µ − 🎵 💰
-        n = ñ ≠ № 🎵 👎
-        o = ó ö ô ø 👌
-        p = | % + £ π
-        q = “ ” ¿ ¼ 👑
-        r = → ® √ 🚀 ❤️
-        s = ß § ⭐ 😊 ²
-        t = ™ ✓ × 👍 ~
-        u = ü ú ù û ↑
-        v = ✓ | ❤️ ✌️
-        w = 👋 😉 ⚠️ ₩
-        y = ¥ 👍 😋 ÿ
-        z = 😴 ⚡ ζ
+        a = á à ä â æ å ã &
+        b = 🎂 • 👋 🍺 ₿ 💙 🐻 🎈
+        c = © 🎉 ☕ ç ¢ 🐱 🚗 👏
+        d = ° $DOLLAR ÷ — Δ 🐶 💃 👇
+        e = € é è ê ë 👀 … =
+        f = 🔥 ½ ¼ ¾ ⅓ 🤦 🌸 🤞
+        g = 👍 🎁 > ≥ 😁 👻 🎸 💚
+        h = ❤️ 😂 👋 ½ # 🤗 🏠 💔
+        i = ∞ í î ï ¿ 💡 🍦 ℹ
+        j = 😂 🤣 😉 😄 🤪 🤡 🎃 🧃
+        k = 😘 👑 ⌘ 💋 🔑 💙 🔪 κ
+        l = 😂 ❤️ ← ♥ £ 💀 🍋 💡
+        m = µ − 🎵 💰 🌙 💪 🎤 🧠
+        n = ñ ≠ № 🎵 👎 🙈 📝 🌃
+        o = ó ö ô ø 👌 ° œ Ω
+        p = | % + £ π 🙏 🎉 🍕
+        q = “ ” ¿ ¼ 👑 ❓ 🤫 „
+        r = → ® √ 🚀 ❤️ 🌹 🌈 🤣
+        s = ß § ⭐ 😊 ² ☀️ 😴 🤷
+        t = ™ ✓ × 👍 ~ 🤔 🙏 🎉
+        u = ü ú ù û ↑ _ 🦄 ☂️
+        v = ✓ | ❤️ ✌️ √ 🤮 🌋 🎻
+        w = 👋 😉 ⚠️ ₩ 🍷 😮 💧 ω
+        x = × · ✕ ✗ ❌ 😆 ⊕ ξ
+        y = ¥ 👍 😋 ÿ 🥳 💛 🧘 🥱
+        z = 😴 ⚡ ζ 💤 🤐 🧟 🦓
         ar = → ← ↑ ↓ 💪
         ba = \ [ 👶 `
         bu = • ◦ 🔥
@@ -366,35 +370,35 @@ internal object SignNames {
         th = 👍 🙏 🤔 ⅓ ∴
         ti = ✓ × ⏰ ~
         un = _ 🦄 ∪ ≠
-        ~one = ½ ¹
-        ~two = ² ⅔
-        ~three = ³ ¾
-        ~car cat ok no eu us uk am ten ban dance doll pig pin per bull end hear lamb the there time under table bit cube open great super atm
-        ~close sing mic low back spa part imp service long double parent for forward full
+        one = 1️⃣ ¹ ½ ☝️ 🥇 🕐
+        two = 2️⃣ ² ⅔ ✌️ 🥈 🕑
+        three = 3️⃣ ³ ¾ 👌 🥉 🕒
+        ~car cat ok us am ten ban dance doll per bull end lamb the there under table bit cube super atm
+        ~close sing mic low spa part imp service long double parent for forward full
         think thinking = 🤔 💭
         lock locked = 🔒 🔐 🔓 🔑
-        tool tools = 🛠️ 🔧 🔨 ⚙️
-        smiley = 😊 🙂 😀
+        tool tools = 🛠️ 🔧 🔨 ⚙️ 🧰 🔩 ⛏️ ⚒️
+        smile smiling smiley = 😊 🙂 😄 😀 😃 😁 ☺️ 🥰 😍 🤗 😇 😎 😺
         care = 🤗 🫶 ℅
         milk = 🥛 🍼
         cheese = 🧀
         chocolate = 🍫
         rice = 🍚 🍙
         leaf = 🍃 🍂 🌿
-        light = 💡 ☀️
+        light = 💡 ☀️ 🕯️ 🔦 ✨ 🚨 🏮
         shopping = 🛒 🛍️
         bag bags = 👜 🛍️ 🎒
         shoe shoes = 👟 👞 👠
-        shirt = 👕 👔
+        shirt = 👕 👔 👚 🎽
         speaker = 🔊 🔈
-        knife = 🔪 🗡️
+        knife = 🔪 🗡️ 🍽️ 🍴
         map = 🗺️ 📍
         golf = ⛳ 🏌️
         doctor = 🧑‍⚕️ 🩺
         boat = ⛵ 🚤
-        truck = 🚚 🛻
+        truck = 🚚 🛻 🚛 🚒
         bot = 🤖
-        new = 🆕 ✨
+        new = 🆕 ✨ 🌱 🎉
         forbidden = 🚫 ⛔
         fingerscrossed = 🤞
         highfive = ✋ 🙏
@@ -404,6 +408,186 @@ internal object SignNames {
         south = ↓ ↘ ↙
         east = → ↗ ↘
         west = ← ↖ ↙
+        thank thanks thankyou thx ty tysm = 🙏 😊 🤗 💐 ❤️ 🙌 🫶
+        yes yeah yep yup yea = 👍 ✅ 👌 💯 🙌 ✓
+        no nope nah = 👎 ❌ 🙅 🚫 🙈 🙉
+        np noproblem = 👍 👌 😊 🙌
+        plusone plus1 +1 = 👍 ☝️ ➕ 💯 🙌
+        haha hahaha hahahaha laugh laughing = 😂 🤣 😆 😄 😹 💀 😁
+        lol lmao lmfao rofl = 😂 🤣 😭 💀 😆 😹
+        hi hey hello = 👋 😊 🤗 🙂 😀
+        bye goodbye cya = 👋 😘 ✌️ 🤗 😢
+        cry crying tears sob = 😭 😢 🥹 🥲 😿 💧 😂
+        kiss kisses kissing mwah xoxo = 😘 💋 😚 😗 😙 💏 😽 ❤️
+        love = ❤️ 🥰 😍 😘 💕 💖 💗 💘 💝 💞 💓 💋 💌 🌹 🫶 ♥
+        loveyou iloveyou ily = ❤️ 🥰 😘 😍 💕 🤟 🫶
+        miss missyou missu = 😢 🥺 💔 😘 🤗
+        awesome amazing = 🤩 🔥 🎉 🙌 👏 😎 💯 ✨
+        good = 👍 👌 😊 👏 💯 🙌
+        great = 👍 👏 👌 🎉 💯 🙌 ≥
+        nice = 👍 👌 😊 👏 🙌 😎
+        perfect = 👌 💯 ✨ 🤩 👏
+        wow = 😮 🤩 😲 🤯 😱 👀
+        omg = 😱 😮 🤯 😳 😲 🙈 🤦
+        wtf = 😳 🤯 😱 🤬 🤨 🤦
+        smh = 🤦 🙄 😤 😑
+        idk dunno = 🤷 🤔 😅
+        sus suspicious = 🤨 👀 🧐
+        please pls plz = 🙏 🥺 🥹 😇
+        pray praying prayer = 🙏 🤲 📿 🛐 ⛪
+        welcome = 🤗 👋 🙌 😊
+        yw = 😊 🤗 👍 🙌
+        sorry = 🥺 🙏 😔 😢 😞 🙇 😕
+        brb = 🔜 🏃 👋 ⏳
+        soon = 🔜 ⏳ ⏰
+        later = 👋 ⏳ 🔜
+        gn goodnight = 😴 🌙 💤 🛌 ⭐
+        gm goodmorning morning = ☀️ 🌅 🌞 ☕ 🌄 🥐
+        birthday bday hbd = 🎂 🎉 🥳 🎁 🎈 🎊 🍰 🕯️
+        gift gifts present presents = 🎁 🎀 🛍️ 🎄 🎉
+        congrats congratulations congratulation = 🎉 👏 🥳 🎊 🍾 🥂 🏆 💐
+        surprise = 🎁 🎉 😮 😲 🤯
+        shock shocked surprised = 😱 😲 😳 🤯 😮 🙀
+        scared fear = 😱 😨 😰 🙈 👻 🫣
+        worried nervous = 😟 😰 😬 😥 😨 😅
+        embarrassed = 😳 🙈 😅 🫣
+        cringe = 😬 😖 🙈 🫠
+        sarcasm = 🙃 🙄 😏
+        jealous = 😒 💚 👀 😑
+        upset disappointed = 😞 😔 😢 😠 💔
+        crazy = 🤪 🤯 😜 😵‍💫
+        exciting excited = 🎉 🤩 🥳 😆 🙌
+        proud = 😊 🥹 👏 🏆 💪
+        tired = 😴 😫 🥱 😩 😪 💤
+        bored = 🥱 😒 😑 😴
+        sick ill = 🤒 🤢 🤮 😷 🤧 💊
+        cough = 🤧 😷 🤒
+        hurt pain ouch = 🤕 😣 😖 🩹 💔
+        headache = 🤕 😣 🤯 💊
+        bandaid bandage = 🩹 🤕
+        vaccine vaccinated = 💉 💊 🩹
+        virus covid = 🦠 😷 💉 🤒
+        calm relax = 😌 🧘 🌴 🕊️
+        hungry = 😋 🤤 🍔 🍕 🍴
+        yum yummy nom delicious = 😋 🤤 🍴 🍽️
+        spicy = 🌶️ 🥵 🔥
+        breakfast = 🥐 🍳 🥞 ☕ 🥓 🥣 🥯 🧇
+        lunch = 🥪 🍔 🌮 🍜 🥗 🍴
+        dinner = 🍽️ 🍝 🍕 🍷 🥘 🍴
+        wine = 🍷 🥂 🍾 🍇
+        vodka whiskey whisky gin rum = 🥃 🍸 🍹
+        tea = ☕ 🍵 🫖 🧋
+        water = 💧 💦 🌊 🚰 🥤 🚿
+        salad = 🥗 🥬 🥒 🍅
+        corn = 🌽 🍿
+        cherry cherries = 🍒 🌸
+        orange = 🍊 🧡 🟠 🟧
+        rain rainy raining = 🌧️ ☔ ☂️ 🌦️ ⛈️ 🌂 🌈 💧
+        storm stormy = ⛈️ 🌩️ 🌪️ ⚡ 🌧️
+        wind windy = 🌬️ 💨 🍃 🎐 🪁
+        summer = ☀️ 🏖️ 😎 🌴 🍦 ⛱️
+        winter = ❄️ ⛄ 🧣 🎿 ☃️
+        autumn fall = 🍂 🍁 🎃 🍄
+        spring = 🌸 🌷 🌱 🐣
+        palm = 🌴 ✋ 🤲 🥥
+        plant plants = 🌱 🪴 🌿 🌵 🍀 🌳 🌷 🌻
+        bird birds = 🐦 🐥 🦅 🦉 🕊️ 🐧 🦆 🦜
+        bee bees = 🐝 🍯 🌼
+        pig = 🐷 🐖 🐽 🐗
+        reindeer rudolph = 🦌 🎄 🛷
+        mistletoe = 🌿 💋 🎄
+        newyear nye = 🎉 🎆 🥂 🍾 🎊 🥳 🎇
+        flight = ✈️ 🛫 🛬 🧳
+        vacation holiday holidays = 🏖️ ✈️ 🌴 ☀️ 🧳 😎
+        weekend friday = 🎉 😎 🍻 🥳
+        call calling = 📞 📱 🤙 ☎️ 📲
+        message text = 💬 ✉️ 📩 📱
+        letter = ✉️ 💌 📩 📬 ✍️ 🔤
+        paper = 📄 📃 📝 📜 📰 🗞️ 🧻 📎
+        date = 📅 📆 💕 🌹 🍷 🗓️
+        today tomorrow = 📅 📆 🗓️
+        time = ⏰ ⌚ ⏳ ⌛ ⏱️ 🕰️ ⏲️ 🕒
+        early = ⏰ 🌅 🐦
+        late hurry = ⏰ 🏃 💨 ⏳ 😅
+        now = ⏰ 👇 ❗
+        wait waiting = ⏳ ✋ ⏰ ⌛ 🫷
+        watch watching = ⌚ 👀 📺 🍿
+        look see = 👀 👁️ 🔍 👓 🙈
+        hear listen = 👂 🎧 🎶 🙉
+        shh silence quiet = 🤫 🤐 🙊 🔇
+        search find = 🔍 🔎 👀 🕵️
+        save = 💾 📌 🛟
+        delete remove = 🗑️ ❌ ⌫
+        edit = ✏️ 📝 ✂️
+        settings = ⚙️ 🛠️ 🔧
+        pin = 📌 📍 🧷
+        key keys = 🔑 🗝️ 🔐 🔓 🎹
+        danger = ⚠️ 🚨 ⚡ 💣 ☠️ 🛑
+        warning caution = ⚠️ 🚨 🚧 🛑
+        next = → ⏭️ ➡️ 👉 🔜
+        back = ← 🔙 ⬅️ ↩️ 👈
+        play = ▶ ▶️ ⏯️ 🎮
+        pause = ⏸️ ⏯️ ✋
+        first = 🥇 1️⃣ 🏆
+        second = 🥈 2️⃣ ⏱️ ″
+        100 hundred = 💯 🔥 👏 🙌
+        top = 🔝 🏆 👑 ⬆️
+        free = 🆓 🎁 🕊️
+        sale = 🛍️ 💸 🏷️ 🛒
+        vip = ⭐ 👑 💎
+        growth grow growing increase = 📈 🌱 ⬆️ 🌷
+        decrease = 📉 ⬇️ 👇
+        stock stocks = 📈 📉 💹 📊
+        stats statistics = 📊 📈 📉
+        rich = 🤑 💰 💵 💎 👑
+        broke poor = 💸 🥺 😔 💔
+        announcement = 📢 📣 🔔 ❗
+        notification notifications = 🔔 📲 🔕
+        bluetooth = 📶 🎧 📱
+        code coding programmer = 💻 🧑‍💻 ⌨️ 🤖
+        ai = 🤖 ✨ 🧠
+        meeting = 📅 🤝 👥 💼
+        office = 🏢 💼 💻 🖨️
+        sofa couch = 🛋️ 📺
+        film movie cinema = 🎬 🎥 🍿 🎞️ 📽️
+        read reading = 📖 📚 👓
+        art paint painting = 🎨 🖼️ 🖌️ 🎭
+        gym workout exercise training = 💪 🏋️ 🏃 🤸 🚴 🧘
+        ski skiing = ⛷️ 🎿 🏂 🏔️
+        win winner winning = 🏆 🥇 🎉 💪 👑 😎
+        luck lucky goodluck = 🍀 🤞 🙏 ⭐
+        hope wish = 🤞 🙏 🌠 ⭐ ✨
+        goat = 🐐 🏆 👑
+        lit = 🔥 🎉 💯
+        sparkle sparkles shiny = ✨ 💫 🌟 💎
+        magic = ✨ 🪄 🔮 🎩 🧙 🦄
+        fairy = 🧚 🪄 ✨
+        dead rip = 💀 🪦 ☠️ ⚰️ 🕊️ 💔
+        eye = 👁️ 👀 🙄 😍 🧿
+        mouth = 👄 👅 🦷 🤐 😮
+        hand = ✋ 🤚 🖐️ 👋 🤝 🙏 👏 🤲
+        handheart = 🫶 ❤️
+        hands = 🙌 👐 🤲 🤝 👏 🙏 🫶
+        handshake deal = 🤝 👍 🙌
+        friend friends bff bestie = 🤗 👯 👫 👭 👬 💕
+        boy = 👦 🧒 👶 👨
+        girl = 👧 🧒 👩 👸
+        kid kids child children = 🧒 👦 👧 👶 👪 🚸
+        man men = 👨 🧔 👴 🤵 🕺 👦
+        woman women = 👩 👵 💃 👸 👧
+        family = 👪 👨‍👩‍👧 👨‍👩‍👧‍👦 🏠 ❤️
+        marry married = 💍 💒 👰 🤵 💑
+        pregnant = 🤰 👶 🤱 🍼
+        hat = 🎩 🧢 👒 🎓 🤠 ⛑️
+        cap = 🧢 🎓 👒
+        dress = 👗 👠 💃 👰
+        hair haircut = 💇 ✂️ 💈 👱
+        cook cooking = 🧑‍🍳 🍳 🍲 🔪
+        gas = ⛽ 🚗 💨
+        uk gb britain british = 🇬🇧
+        vegan vegetarian = 🌱 🥗 🥑 🥦
+        eu = 🇪🇺 € 💶 🌍 🏰 ë
+        he = ❤️ 👋 💔 😍 🎧 ♥ 🚁 🦔
         ( = ( [ { <
         ) = ) ] } >
         [ = [ { ( <

@@ -299,7 +299,12 @@ class SettingsKeysTest {
         val keys = HardKey.all()
         assertEquals(keys.size, keys.map { it.scan }.toSet().size)
         for (row in 0..3) assertEquals((0..9).toList(), keys.filter { it.row == row }.flatMap { k -> (k.column until k.column + k.span).toList() }.sorted())
-        assertEquals(26, keys.count { it.isLetter && it.sign.isNotBlank() })
+    }
+
+    @Test fun `the signs on the keys are those that Alt writes`() {
+        start("Keys")
+        assertEquals("0123()_-+@*456/:#'\"789?!,.", picture.keys.filter { it.isLetter }.joinToString("", transform = picture::signOf))
+        assertEquals("", picture.signOf(picture.find(KeyEvent.KEYCODE_SPACE, 57)!!))
     }
 
     @Test fun `trying keys leaves the page where it is`() {
@@ -380,6 +385,47 @@ class SettingsKeysTest {
         a.tap("Delete recording")
         after(20_000)
         assertFalse(file().exists())
+    }
+
+    @Test fun `a new recording is not deleted with the old one`() {
+        Recorder.save(app, "old")
+        start("Keys", "Delete recording")
+        a.tap("Record 20 sentences")
+        assertNull("the message is gone", a.find("Undo"))
+        assertFalse(file().exists())
+        type(3)
+        press(KeyEvent.KEYCODE_ENTER, 28)
+        @Suppress("DEPRECATION") a.onBackPressed()
+        a.settle()
+        after(20_000)
+        assertTrue(file().exists())
+        assertFalse("old" == file().readText())
+        assertNotNull(a.find("Save recording"))
+    }
+
+    @Test fun `a recording that was left ends by itself`() {
+        for (isReopened in listOf(true, false)) {
+            start("Keys", "Record 20 sentences")
+            type(3)
+            press(KeyEvent.KEYCODE_ENTER, 28)
+            val recorder = Recorder.current!!
+            if (isReopened) controller!!.pause().stop().destroy() else a.onWindowFocusChanged(false)
+            after(2 * 60_000)
+            if (isReopened) start("Keys") else a.onWindowFocusChanged(true)
+            assertTrue("back soon: it goes on", Recorder.current === recorder)
+            if (isReopened) controller!!.pause().stop().destroy() else a.onWindowFocusChanged(false)
+            after(24 * 3600_000L)
+            if (isReopened) start("Keys") else a.onWindowFocusChanged(true)
+            a.settle()
+            assertNull(Recorder.current)
+            val length = recorder.text().length
+            type(2)
+            assertEquals(length, recorder.text().length)
+            assertFalse("2 of 20" in a.shownText())
+            if (isReopened) assertTrue("what was done is kept", file().exists())
+            finish()
+            file().delete()
+        }
     }
 
     /** The first key after a pause turns the light under the keys on, and that is another configuration. */

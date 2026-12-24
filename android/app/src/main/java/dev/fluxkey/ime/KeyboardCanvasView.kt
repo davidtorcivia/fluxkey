@@ -281,7 +281,10 @@ class KeyboardCanvasView(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         if (isPageOnly) {
             val high = min(VoicePanel.PAGE_DP * density, resources.displayMetrics.heightPixels * 0.46f - navBarBottomInsetPx)
-            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), high.toInt().coerceAtLeast(1) + navBarBottomInsetPx)
+            val own = high.toInt().coerceAtLeast(1) + navBarBottomInsetPx
+            // The bar around it knows how much room there is.
+            val given = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) MeasureSpec.getSize(heightMeasureSpec) else own
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), given)
             return
         }
         topBarPx = activeTopBarPx()
