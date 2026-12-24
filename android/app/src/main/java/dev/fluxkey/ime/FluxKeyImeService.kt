@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -48,6 +49,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     private lateinit var model: LanguageModel
     private var nextWordWanted: Boolean? = null
     private var isKeyboardOpen = false
+    private var lastConfig = Configuration()
+
+    /** Where the user reads what the keyboard did. */
+    internal var notices: Notices = PillNotices({ keyboardView }, { icBridge.isPasswordField })
 
     /** What to record with. The tests have another one. */
     internal var microphone: () -> Microphone = { DeviceMicrophone(this) }
@@ -136,6 +141,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     // True right after committing a trailing space so Tap #1 of the next word skips all read IPCs!
     private var knownAtCleanWordBoundary: Boolean = false
     private var hasUserSnippets: Boolean = false
+    /** The view only shows it. */
+    private var shift = ShiftMode.ONE_SHOT
     // Whether the keyboard itself turned the one-shot shift on.
     private var shiftIsAuto: Boolean = true
 
@@ -143,6 +150,10 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         private const val MAX_UNDO_WORDS = 10
         private val SENTENCE_ENDS = setOf(".", "!", "?")
         private val PUNCT_CYCLE = listOf(".", ",", "?", "!", "...", ":", ";", "-")
+
+        /** What changes when the user opens a physical keyboard, or only wakes its light. */
+        private const val KEYBOARD_CHANGES =
+            ActivityInfo.CONFIG_KEYBOARD or ActivityInfo.CONFIG_KEYBOARD_HIDDEN or ActivityInfo.CONFIG_NAVIGATION
     }
 
     private inline fun <T> withInternalEdit(block: () -> T): T {
@@ -160,6 +171,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     override fun onCreate() {
         super.onCreate()
         CrashGuard.onKeyboardCreated(applicationContext)
+        lastConfig = Configuration(resources.configuration)
         prefs = FluxPrefs(this, forKeyboard = true)
         haptics = HapticsEngine(this).apply { enabled = prefs.hapticsEnabled }
         clipboardMonitor = SmartClipboardMonitor(this, onCopied = { mainHandler.post(::onCopied) }) { prefs.clipboardGhost }.apply { start() }
@@ -205,6 +217,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         CrashGuard.onKeyboardOpening(applicationContext)
         val view = KeyboardCanvasView(this, prefs, this)
         keyboardView = view
+        view.setShift(shift)
         // The phone was turned meanwhile.
         if (dictation != null) {
             view.openVoice()
@@ -257,7 +270,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         contextEpoch++
         if (currentHudAction !is HudAction.PasteClipboard) {
             currentHudAction = HudAction.None
-            keyboardView?.clearGhostHud()
+            notices.clear()
         }
     }
 
@@ -275,6 +288,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+        val changes = newConfig.diff(lastConfig)
+        lastConfig = Configuration(newConfig)
+        if (changes != 0 && changes and KEYBOARD_CHANGES.inv() == 0) {
+            // From Android 12 on, method.xml says that this ends nothing. Before, the system would make a new view and
+            // start the input again, in the middle of a word.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) super.onConfigurationChanged(newConfig)
+            return
+        }
         super.onConfigurationChanged(newConfig)
         engine.setLandscape(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
         // Live-sync Auto Dark/Light, Material You Monet palette, and foldable/tablet split layout!
@@ -284,40 +305,57 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         withInternalEdit { currentInputConnection?.finishComposingText() }
-        startField(attribute, sameVisit = restarting)
-        keepDictating(restarting)
-        if (!restarting) autofill?.onFieldChanged()
-        filledText.onInputStarted(attribute, icBridge.isPasswordField, restarting, lastTrackedCursor, currentInputConnection)
-        engine.flushPendingObs()
+        activeRawWord.clear()
+        setUpField(attribute, restarting, isShown = false)
+    }
+
+    /**
+     * Everything that depends on the field. A physical key can come before the keyboard [isShown], or without it, so the
+     * field has to be ready after the first of both calls. A word that was begun in between stays.
+     */
+    private fun setUpField(info: EditorInfo?, restarting: Boolean, isShown: Boolean) {
+        val before = icBridge.readContextBeforeCursor(currentInputConnection, 96)
+        val keepsWord = isShown && activeRawWord.isNotEmpty() && before.endsWith(activeRawWord)
+        startField(info, sameVisit = isShown || restarting)
+        if (!isShown) {
+            keepDictating(restarting)
+            if (!restarting) autofill?.onFieldChanged()
+            filledText.onInputStarted(info, icBridge.isPasswordField, restarting, lastTrackedCursor, currentInputConnection)
+        }
+        if (!keepsWord) engine.flushPendingObs()
         engine.setAppPackage(icBridge.currentPackage)
         engine.setIncognito(icBridge.isIncognitoField)
-        engine.clearWord()
-        activeRawWord.clear()
-        midWordRawEdit = false
-        isInFrontOfWord = false
+        engine.setLandscape(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        engine.setOneHandedMode(prefs.oneHandedMode)
+        syncSnippetsToEngine()
+        if (brain.needsLoad) loadBrainAsync()
+
         currentHudAction = HudAction.None
-        suppressDoubleSpaceOnce = false
-        knownAtCleanWordBoundary = false
-        lastTrackedCursor = attribute?.initialSelStart ?: -1
+        if (!keepsWord) {
+            engine.clearWord()
+            activeRawWord.clear()
+            midWordRawEdit = false
+            isInFrontOfWord = false
+            suppressDoubleSpaceOnce = false
+            knownAtCleanWordBoundary = false
+            lastTrackedCursor = info?.initialSelStart ?: -1
+            forgetLastAction(restarting, before)
+            setContext(before)
+            contextEpoch++
+        }
 
-        val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
-        forgetLastAction(restarting, ctx)
-        setContext(ctx)
-        contextEpoch++
-
-        val wantMode = when (icBridge.fieldKind) {
+        val mode = when (icBridge.fieldKind) {
             FieldKind.NUMBER, FieldKind.PHONE -> KeyboardMode.NUMPAD
             else -> KeyboardMode.QWERTY
         }
         keyboardView?.let { kv ->
+            if (isShown) kv.applyPrefs()
             kv.setActiveAppPackage(icBridge.currentPackage)
             kv.setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField, icBridge.isTextMasked)
             kv.enterLabel = icBridge.actionLabel
-            if (kv.mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
-                kv.setMode(wantMode)
-            }
-            setAutoShiftFromText(ctx)
+            if (isShown && !restarting || kv.mode == KeyboardMode.NUMPAD || mode == KeyboardMode.NUMPAD) kv.setMode(mode)
         }
+        if (!keepsWord) setAutoShiftFromText(before)
     }
 
     /**
@@ -356,48 +394,11 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         super.onStartInputView(info, restarting)
         CrashGuard.onKeyboardShown(applicationContext)
         AutoBackup.onTyping()
-        startField(info, sameVisit = true)
         haptics.enabled = prefs.hapticsEnabled
         autofill?.applyTheme()
-
-        engine.flushPendingObs()
-        engine.setAppPackage(icBridge.currentPackage)
-        engine.setIncognito(icBridge.isIncognitoField)
-        engine.setLandscape(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
-        engine.setOneHandedMode(prefs.oneHandedMode)
-        syncSnippetsToEngine()
+        setUpField(info, restarting, isShown = true)
         model.onKeyboardShown()
-        if (brain.needsLoad) loadBrainAsync()
-
-        val ctx = icBridge.readContextBeforeCursor(currentInputConnection, 96)
-        setContext(ctx)
-        contextEpoch++
-
-        activeRawWord.clear()
-        midWordRawEdit = false
-        forgetLastAction(restarting, ctx)
-        engine.clearWord()
-        currentHudAction = HudAction.None
-        suppressDoubleSpaceOnce = false
-        knownAtCleanWordBoundary = false
-        lastTrackedCursor = info?.initialSelStart ?: -1
-
-        val wantMode = when (icBridge.fieldKind) {
-            FieldKind.NUMBER, FieldKind.PHONE -> KeyboardMode.NUMPAD
-            else -> KeyboardMode.QWERTY
-        }
-        keyboardView?.apply {
-            applyPrefs()
-            setActiveAppPackage(icBridge.currentPackage)
-            setFieldContext(icBridge.fieldKind, icBridge.isIncognitoField, icBridge.isTextMasked)
-            enterLabel = icBridge.actionLabel
-            if (!restarting || mode == KeyboardMode.NUMPAD || wantMode == KeyboardMode.NUMPAD) {
-                setMode(wantMode)
-            }
-            setAutoShiftFromText(ctx)
-            if (prefs.debugXray) updateXrayGaussians(engine.debugGaussians())
-        }
-
+        if (prefs.debugXray) keyboardView?.updateXrayGaussians(engine.debugGaussians())
         isKeyboardOpen = true
         offerPaste()
         sayWhatIsOff()
@@ -408,15 +409,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (!prefs.clipboardGhost || icBridge.isIncognitoField) return
         val chip = clipboardMonitor.getFreshChip() ?: return
         currentHudAction = HudAction.PasteClipboard(chip.pasteText)
-        keyboardView?.showGhostHud(chip.displayLabel, if (chip.isOtp) "OTP" else "tap to paste", null, 5000L)
+        notices.offerPaste(chip.displayLabel, chip.isOtp)
     }
 
     /** Something was copied, maybe from the message above the field. */
     private fun onCopied() {
-        val hud = keyboardView?.hud ?: return
         if (!isKeyboardOpen || activeRawWord.isNotEmpty()) return
         // A correction that can still be undone comes first.
-        if (!hud.isVisible || currentHudAction is HudAction.PasteClipboard) offerPaste()
+        if (!notices.isShowing || currentHudAction is HudAction.PasteClipboard) offerPaste()
     }
 
     /** Once per crash. The guard may stop the model only after the keyboard has opened. */
@@ -424,7 +424,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         if (!isKeyboardOpen) return
         val notice = CrashGuard.notice(applicationContext) ?: return
         currentHudAction = HudAction.None
-        keyboardView?.showGhostHud(notice, "", null, 6000L)
+        notices.message(notice, 6000L)
     }
 
     override fun onUpdateSelection(
@@ -523,7 +523,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             engine.discardPendingObs()
             lastAction = LastAction.None
             if (currentHudAction !is HudAction.PasteClipboard) {
-                if (currentHudAction != HudAction.None) keyboardView?.clearGhostHud()
+                if (currentHudAction != HudAction.None) notices.clear()
                 currentHudAction = HudAction.None
             }
             suppressDoubleSpaceOnce = true
@@ -640,34 +640,44 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         orientation: Float,
         fallbackChar: Char,
     ) {
+        typeLetter(fallbackChar, timestampMs) { case ->
+            engine.pushTap(normX, normY, timestampMs, touchMajor, touchMinor, orientation, case).first
+        }
+    }
+
+    /**
+     * A letter from any source.
+     *
+     * @param ownCase the case it was typed in, if the source knows. Otherwise the shift key decides, which may have turned
+     * itself on.
+     * @param push gives the letter to the engine and returns the word so far. Not every letter gets there.
+     */
+    internal fun typeLetter(char: Char, timeMs: Long, ownCase: LetterCase? = null, push: (LetterCase) -> String) {
         val ic = currentInputConnection ?: return
-        val kv = keyboardView ?: return
+        if (dictation != null) endDictationNow()
+        var letterCase = ownCase ?: when {
+            shift == ShiftMode.LOWER -> LetterCase.LOWER
+            icBridge.capsEveryLetter || shift == ShiftMode.ONE_SHOT && shiftIsAuto -> LetterCase.AUTO
+            else -> LetterCase.SHIFT
+        }
         if (lastAction is LastAction.Dictation) separateFromDictation(ic)
         // Two capitalized words can be a name.
-        if (lastAction == LastAction.LiteralSpace && kv.shiftMode == ShiftMode.LOWER) startCorrectingProse(ic)
+        if (lastAction == LastAction.LiteralSpace && letterCase == LetterCase.LOWER) startCorrectingProse(ic)
         val mark = currentMark()
         lastAction = LastAction.None
         deletedWordStack.clear()
         suppressDoubleSpaceOnce = false
         contextEpoch++
 
-        if (currentHudAction is HudAction.PasteClipboard || currentHudAction is HudAction.InsertNextWord) kv.clearGhostHud()
+        if (currentHudAction is HudAction.PasteClipboard || currentHudAction is HudAction.InsertNextWord) notices.clear()
         currentHudAction = HudAction.None
 
+        consumeOneShotShift()
         if (icBridge.isRawField) {
             knownAtCleanWordBoundary = false
-            val ch = if (kv.shiftMode != ShiftMode.LOWER) fallbackChar.uppercaseChar() else fallbackChar
-            withInternalEdit { ic.commitText(ch.toString(), 1) }
-            consumeOneShotShift(kv)
+            withInternalEdit { ic.commitText((if (letterCase == LetterCase.LOWER) char else char.uppercaseChar()).toString(), 1) }
             return
         }
-
-        var letterCase = when {
-            kv.shiftMode == ShiftMode.LOWER -> LetterCase.LOWER
-            icBridge.capsEveryLetter || (kv.shiftMode == ShiftMode.ONE_SHOT && shiftIsAuto) -> LetterCase.AUTO
-            else -> LetterCase.SHIFT
-        }
-        consumeOneShotShift(kv)
         if (activeRawWord.isEmpty()) {
             isWordLiteral = false
             composingStart = -1
@@ -689,7 +699,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 val reattached = withInternalEdit { icBridge.pullTrailingWordPrefixFromSnapshot(ic, snap) }
                 if (reattached != null) {
                     val (prefix, precedingContext) = reattached
-                    continueWord(prefix, precedingContext, timestampMs)
+                    continueWord(prefix, precedingContext, timeMs)
                     // Left over from where the cursor was before.
                     if (letterCase == LetterCase.AUTO && !icBridge.capsEveryLetter) letterCase = LetterCase.LOWER
                 } else if (!filledText.isActive) {
@@ -701,14 +711,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
 
         knownAtCleanWordBoundary = false
-        val typedChar = if (letterCase == LetterCase.LOWER) fallbackChar else fallbackChar.uppercaseChar()
+        val typedChar = if (letterCase == LetterCase.LOWER) char else char.uppercaseChar()
 
         if (midWordRawEdit) {
             withInternalEdit { ic.commitText(typedChar.toString(), 1) }
             return
         }
 
-        val (raw, _) = engine.pushTap(normX, normY, timestampMs, touchMajor, touchMinor, orientation, letterCase)
+        val raw = push(letterCase)
         if (raw.isEmpty()) {
             // The engine is unusable. Keep the keyboard typing.
             activeRawWord.clear()
@@ -783,7 +793,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         rememberField(false)
         icBridge.switchToLiteral()
         refreshAutoShift()
-        keyboardView?.showGhostHud("Autocorrect off here", "", null, 1800L)
+        notices.message("Autocorrect off here", 1800L)
     }
 
     /**
@@ -902,7 +912,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 contextEpoch++
                 rereadContext()
                 setAutoShiftKnown(false)
-                keyboardView?.showGhostHud("${snippetHit.first} -> ${snippetHit.second.quotedShort()}", "", null, 1400L)
+                notices.expanded(snippetHit.first, snippetHit.second)
                 returnToQwertyIfInSymbols()
                 return
             }
@@ -924,7 +934,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 currentHudAction = HudAction.CycleCandidate
                 contextEpoch++
                 setAutoShiftKnown(true)
-                keyboardView?.showGhostHud(". ", "Down , ? !  |  Up undo", null, 1300L)
+                notices.endedSentence()
                 returnToQwertyIfInSymbols()
                 return
             }
@@ -1014,30 +1024,15 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         )
         lastAction = if (res.snippet) LastAction.None else committedAction
 
-        val alts = res.candidates.drop(1).take(2).joinToString(" / ") { it.word }
-        val spokenCorrection = "Autocorrected ${res.raw} to ${res.committed}"
         val showedAutocorrectHud = when {
             appliedRetroOld != null && appliedRetroNew != null -> {
                 currentHudAction = HudAction.Undo
-                val spoken = "Changed $appliedRetroOld to $appliedRetroNew"
-                keyboardView?.showGhostHud(
-                    "$appliedRetroOld -> $appliedRetroNew",
-                    "Up undo",
-                    null,
-                    1800L,
-                    announcement = if (res.autocorrected) "$spoken. $spokenCorrection" else spoken,
-                )
+                notices.changedBefore(appliedRetroOld, appliedRetroNew, res.raw.takeIf { res.autocorrected }, res.committed)
                 true
             }
             res.autocorrected -> {
                 currentHudAction = HudAction.CycleCandidate
-                keyboardView?.showGhostHud(
-                    res.committed,
-                    if (alts.isNotEmpty()) "Down $alts" else "Up learn ${res.raw}",
-                    null,
-                    1600L,
-                    announcement = spokenCorrection,
-                )
+                notices.corrected(res.raw, res.committed, res.candidates.drop(1).map { it.word })
                 true
             }
             else -> false
@@ -1322,7 +1317,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         )
         if (showHud && slot.alts.isNotEmpty()) {
             currentHudAction = HudAction.CycleCandidate
-            keyboardView?.showGhostHud(slot.word, "Down ${slot.alts.take(2).joinToString(" / ")}", null, 1500L)
+            notices.choices(slot.word, slot.alts)
         }
     }
 
@@ -1333,9 +1328,6 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val before = ic?.getTextBeforeCursor(length, 0)?.toString() ?: return
         syncLastActionFromText(before, showHud)
     }
-
-    /** For HUD messages that quote the field's text. Passwords must not become readable on the keyboard. */
-    private fun hudText(verb: String, text: String) = if (icBridge.isPasswordField) verb else "$verb \"${text.quotedShort()}\""
 
     private fun pushUndoWord(text: String) = pushUndo(Deleted(text))
 
@@ -1363,7 +1355,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             withInternalEdit { ic.setComposingText("", 1) }
             pushUndoWord(wiped)
             syncLastActionFromLattice(ic, showHud = false)
-            keyboardView?.showGhostHud(hudText("Cleared", wiped), "Up undo (${deletedWordStack.size})", null, 1400L)
+            notices.deleted(wiped, deletedWordStack.size, isOpenWord = true, others = emptyList())
             return
         }
 
@@ -1375,15 +1367,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             // Slow editors report the new position after the echo window; it must not look like a jump.
             if (lastTrackedCursor >= deleted.length) lastTrackedCursor -= deleted.length
             syncLastActionFromText(remainingBefore, showHud = false)
-            val savedAlts = (lastAction as? LastAction.CommittedWord)?.let {
-                engine.peekLastSlot()?.alts?.take(2)?.joinToString(" / ")
-            }
-            val depthNote = when {
-                !savedAlts.isNullOrEmpty() -> "Up undo  |  Down $savedAlts"
-                deletedWordStack.size > 1 -> "Up undo (${deletedWordStack.size})"
-                else -> "Up undo"
-            }
-            keyboardView?.showGhostHud(hudText("Deleted", deleted.trim()), depthNote, null, 1500L)
+            val others = if (lastAction is LastAction.CommittedWord) engine.peekLastSlot()?.alts.orEmpty() else emptyList()
+            notices.deleted(deleted.trim(), deletedWordStack.size, isOpenWord = false, others)
             setAutoShiftFromText(remainingBefore)
         } else {
             refreshAutoShift()
@@ -1414,8 +1399,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     knownAtCleanWordBoundary = act.trailing == " "
                     deletedWordStack.clear()
                     currentHudAction = HudAction.CycleCandidate
-                    val up = if (act.retroNew != null) "undo ${act.retroOld} -> ${act.retroNew}" else "learn"
-                    keyboardView?.showGhostHud(newW, "Down next  |  Up $up", null, 1500L)
+                    notices.chose(newW, act.retroOld, act.retroNew)
                 }
             }
             is LastAction.Punctuation -> {
@@ -1432,7 +1416,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     act.cycleIdx = nextIdx
                     setAutoShiftKnown(endsSentence)
                     currentHudAction = HudAction.CycleCandidate
-                    if (!icBridge.isPasswordField) keyboardView?.showGhostHud(nextPunct, "Down cycle", null, 1200L)
+                    notices.choseMark(nextPunct)
                 }
             }
             else -> {}
@@ -1460,12 +1444,8 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             val literal = activeRawWord.toString()
             activeRawWord.clear()
             if (literal.length >= 2) {
-                if (icBridge.isIncognitoField) {
-                    keyboardView?.showGhostHud(hudText("Committed", literal), "", null, 1400L)
-                } else {
-                    engine.learnWord(literal)
-                    keyboardView?.showGhostHud(hudText("Learned", literal), "", null, 1600L)
-                }
+                if (!icBridge.isIncognitoField) engine.learnWord(literal)
+                notices.kept(literal, isLearned = !icBridge.isIncognitoField)
             }
             // Only now, as the engine knows which capitals of the word are automatic.
             engine.clearWord()
@@ -1494,8 +1474,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             }
             if (filledText.isActive) noteFilledBefore(restored) else rereadContext()
             haptics.learnOrUndo()
-            val rem = if (deletedWordStack.isNotEmpty()) "${deletedWordStack.size} left" else ""
-            keyboardView?.showGhostHud(hudText("Restored", restored.trim()), rem, null, 1400L)
+            notices.restored(restored.trim(), deletedWordStack.size)
             if (restored.isBlank()) refreshAutoShift() else setAutoShiftFromText(restored)
             return
         }
@@ -1521,11 +1500,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                         withInternalEdit { icBridge.replaceLastCommittedWord(ic, oldW, learned, act.trailing) }
                     }
                     haptics.learnOrUndo()
-                    if (icBridge.isIncognitoField) {
-                        keyboardView?.showGhostHud("Reverted -> \"$learned\"", "", null, 1400L)
-                    } else {
-                        keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1700L)
-                    }
+                    notices.tookBack(learned, isLearned = !icBridge.isIncognitoField)
                     lastAction = LastAction.None
                     currentHudAction = HudAction.None
                     contextEpoch++
@@ -1549,11 +1524,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                         val currentTrail = if (!icBridge.isRawField) "${act.currentPunct} " else act.currentPunct
                         withInternalEdit { icBridge.replaceLastCommittedWord(ic, oldW, learned, currentTrail) }
                         haptics.learnOrUndo()
-                        if (icBridge.isIncognitoField) {
-                            keyboardView?.showGhostHud("Reverted -> \"$learned\"", "", null, 1400L)
-                        } else {
-                            keyboardView?.showGhostHud("Learned \"$learned\"", "saved to brain", null, 1600L)
-                        }
+                        notices.tookBack(learned, isLearned = !icBridge.isIncognitoField)
                         lastAction = LastAction.None
                         if (prior.wasAutocorrected) noteReverted()
                     }
@@ -1570,7 +1541,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                     setContext(before)
                     syncLastActionFromText(before, showHud = false)
                     setAutoShiftKnown(false)
-                    keyboardView?.showGhostHud("Reverted period", "", null, 1200L)
+                    notices.tookBackSentenceEnd()
                     return
                 }
             }
@@ -1605,14 +1576,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         val new = act.retroNew ?: return null
         currentHudAction = HudAction.None
         if (!withInternalEdit { icBridge.changePrevWord(ic, new, old, act.currentWord, trailing) }) {
-            keyboardView?.clearGhostHud()
+            notices.clear()
             return null
         }
         engine.revertRetroactive(old, byUser = true)
         contextEpoch++
         haptics.learnOrUndo()
         val left = if (act.wasAutocorrected) act.copy(retroOld = null, retroNew = null) else null
-        keyboardView?.showGhostHud("Reverted -> $old", if (left != null) "Up learn ${act.rawLiteral}" else "", null, 1400L)
+        notices.tookBackBefore(old, left?.rawLiteral)
         noteReverted()
         return left.takeIf { !icBridge.isRawField }
     }
@@ -1638,18 +1609,18 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     override fun onShiftTap() {
-        val kv = keyboardView ?: return
-        val next = when (kv.shiftMode) {
-            ShiftMode.LOWER -> ShiftMode.ONE_SHOT
-            ShiftMode.ONE_SHOT, ShiftMode.CAPS_LOCK -> ShiftMode.LOWER
-        }
         shiftIsAuto = false
-        kv.setShift(next)
+        setShift(if (shift == ShiftMode.LOWER) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
     }
 
     override fun onShiftDoubleTap() {
         haptics.learnOrUndo()
-        keyboardView?.setShift(ShiftMode.CAPS_LOCK)
+        setShift(ShiftMode.CAPS_LOCK)
+    }
+
+    private fun setShift(mode: ShiftMode) {
+        shift = mode
+        keyboardView?.setShift(mode)
     }
 
     override fun onCursorScrub(deltaChars: Int) {
@@ -1718,7 +1689,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 deletedWordStack.clear()
                 currentHudAction = HudAction.None
                 contextEpoch++
-                keyboardView?.clearGhostHud()
+                notices.clear()
                 refreshAutoShift()
             }
             is HudAction.InsertNextWord -> {
@@ -1732,7 +1703,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 deletedWordStack.clear()
                 currentHudAction = HudAction.None
                 contextEpoch++
-                keyboardView?.clearGhostHud()
+                notices.clear()
                 offerNextWord()
                 setAutoShiftKnown(false)
             }
@@ -1749,7 +1720,6 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     override fun onVoiceKey() {
         val ic = currentInputConnection ?: return
-        val kv = keyboardView ?: return
         if (!mayDictate || dictation != null) return
         haptics.learnOrUndo()
         val create = SpeechEngine.provider(applicationContext)
@@ -1758,13 +1728,13 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             return
         }
         if (!MicPermissionActivity.isAllowed(this)) {
-            if (!MicPermissionActivity.ask(this)) kv.showGhostHud(MicPermissionActivity.ALLOW, "", null, 2400L, always = true)
+            if (!MicPermissionActivity.ask(this)) notices.message(MicPermissionActivity.ALLOW, 2400L, isNeeded = true)
             return
         }
-        val userShift = if (shiftIsAuto || activeRawWord.isNotEmpty()) null else kv.shiftMode
+        val userShift = if (shiftIsAuto || activeRawWord.isNotEmpty()) null else shift
         endWordAsTyped()
         currentHudAction = HudAction.None
-        kv.clearGhostHud()
+        notices.clear()
         dictation = DictatedText(
             icBridge,
             ic,
@@ -1773,7 +1743,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         )
         registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF))
         // Not announced: the microphone would hear it. The buzz says it.
-        kv.openVoice()
+        keyboardView?.openVoice()
         voice.start(create)
         CrashGuard.onKeyboardUsed(applicationContext)
     }
@@ -1822,7 +1792,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
                 VoiceInput.Problem.TOO_LONG -> "Stopped after 3 minutes"
                 VoiceInput.Problem.ENGINE_FAILED -> "Voice typing stopped working"
                 null -> return
-            }.let { keyboardView?.showGhostHud(it, "", null, 2400L, always = true) }
+            }.let { notices.message(it, 2400L, isNeeded = true) }
         }
     }
 
@@ -1929,7 +1899,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
 
     private fun offerDictationBack(ic: InputConnection, text: String, replaced: String) {
         pushUndo(Deleted(text, replaced, icBridge.readPlace(ic)))
-        keyboardView?.showGhostHud("Deleted", "Up undo", null, 1500L, always = true)
+        notices.deletedSpeech()
     }
 
     /** Swipe Up after that. */
@@ -1939,7 +1909,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
         }
         knownAtCleanWordBoundary = false
         haptics.learnOrUndo()
-        keyboardView?.showGhostHud(hudText("Restored", text.trim()), "", null, 1400L)
+        notices.restored(text.trim(), 0)
         onDictationEnded(ic, LastAction.Dictation(text, if (isReplaced) replaced else ""))
     }
 
@@ -1952,10 +1922,9 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun setAutoShift(autoCap: Boolean) {
-        val kv = keyboardView ?: return
-        if (kv.shiftMode == ShiftMode.CAPS_LOCK) return
+        if (shift == ShiftMode.CAPS_LOCK) return
         shiftIsAuto = true
-        kv.setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
+        setShift(if (autoCap) ShiftMode.ONE_SHOT else ShiftMode.LOWER)
     }
 
     /** For callers that know whether a sentence just ended. Other caps rules have to look at the text. */
@@ -1970,14 +1939,14 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
     }
 
     private fun refreshAutoShift() {
-        if (keyboardView?.shiftMode == ShiftMode.CAPS_LOCK) return
+        if (shift == ShiftMode.CAPS_LOCK) return
         if (lastAction is LastAction.Dictation) return setAutoShiftFromText(icBridge.readContextBeforeCursor(currentInputConnection, 96))
         setAutoShift(icBridge.shouldAutoCapitalize(currentInputConnection))
     }
 
     /** A one-shot shift ends with the letter it was used for, except in all-caps fields. */
-    private fun consumeOneShotShift(kv: KeyboardCanvasView) {
-        if (kv.shiftMode == ShiftMode.ONE_SHOT && !icBridge.capsEveryLetter) kv.setShift(ShiftMode.LOWER)
+    private fun consumeOneShotShift() {
+        if (shift == ShiftMode.ONE_SHOT && !icBridge.capsEveryLetter) setShift(ShiftMode.LOWER)
     }
 
     /** Filled text and what raw fields hold is not context for the user's next word, and the model must not read it. */
@@ -2030,7 +1999,7 @@ class FluxKeyImeService : InputMethodService(), KeyboardListener {
             currentHudAction != HudAction.None
         ) return
         currentHudAction = HudAction.InsertNextWord(word)
-        keyboardView?.showGhostHud("-> $word", "tap", null, 2400L)
+        notices.offerNextWord(word)
     }
 
     private fun loadEngineAssetsAsync() {

@@ -50,13 +50,13 @@ import javax.xml.parsers.DocumentBuilderFactory
 open class FluxKeyImeServiceTest {
     /** The kind of [FakeEditor] to type into. */
     protected open val queued get() = false
-    private val app: Application = RuntimeEnvironment.getApplication()
+    protected val app: Application = RuntimeEnvironment.getApplication()
     private lateinit var controller: ServiceController<FluxKeyImeService>
-    private lateinit var ime: FluxKeyImeService
-    private lateinit var kv: KeyboardCanvasView
-    private lateinit var ed: FakeEditor
+    protected lateinit var ime: FluxKeyImeService
+    protected lateinit var kv: KeyboardCanvasView
+    protected lateinit var ed: FakeEditor
     private var destroyed = false
-    private val keyCenters = HashMap<Char, Pair<Float, Float>>()
+    protected val keyCenters = HashMap<Char, Pair<Float, Float>>()
     private val brainFile get() = File(app.filesDir, "brain.flb")
 
     @Before fun setUp() {
@@ -75,13 +75,13 @@ open class FluxKeyImeServiceTest {
         destroyed = true
     }
 
-    private fun startClean() {
+    protected fun startClean() {
         stopService()
         app.filesDir.listFiles()!!.forEach { it.deleteRecursively() }
         setUp()
     }
 
-    private fun startService() {
+    protected open fun startService() {
         destroyed = false
         controller = Robolectric.buildService(FluxKeyImeService::class.java).create()
         ime = controller.get()
@@ -107,13 +107,13 @@ open class FluxKeyImeServiceTest {
         }
     }
 
-    private val engine: NativeEngine
+    protected val engine: NativeEngine
         get() = FluxKeyImeService::class.java.getDeclaredField("engine").apply { isAccessible = true }.get(ime) as NativeEngine
 
     private val model: LanguageModel
         get() = FluxKeyImeService::class.java.getDeclaredField("model").apply { isAccessible = true }.get(ime) as LanguageModel
 
-    private fun layOut(view: View) {
+    protected fun layOut(view: View) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(2000, View.MeasureSpec.AT_MOST),
@@ -122,17 +122,17 @@ open class FluxKeyImeServiceTest {
     }
 
     /** Waits for the service's background thread. */
-    private fun settle() {
+    protected fun settle() {
         val f = FluxKeyImeService::class.java.getDeclaredField("ioExecutor").apply { isAccessible = true }
         runCatching { (f.get(ime) as java.util.concurrent.ExecutorService).submit {}.get() }
         runCatching { modelThread(model).submit {}.get() }
         shadowOf(Looper.getMainLooper()).idle()
     }
 
-    private fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") =
+    protected fun open(type: Int = TEXT, text: String = "", id: Int = 1, pkg: String = "com.example.app") =
         open(field(type, pkg).apply { fieldId = id }, text)
 
-    private fun open(info: EditorInfo, text: String = "") {
+    protected fun open(info: EditorInfo, text: String = "") {
         ed = FakeEditor(app, text, queued)
         info.initialSelStart = ed.selStart
         info.initialSelEnd = ed.selEnd
@@ -142,30 +142,49 @@ open class FluxKeyImeServiceTest {
         later(1000)
     }
 
-    private fun later(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
+    protected fun later(ms: Long) = ShadowSystemClock.advanceBy(Duration.ofMillis(ms))
 
-    private fun letter(c: Char) {
+    // What the user does. A subclass can do the same in another way.
+
+    protected open fun letter(c: Char) {
         val (x, y) = keyCenters.getValue(c)
         later(120)
         ime.onLetterTap(x, y, SystemClock.uptimeMillis(), 60f, 50f, 0f, c)
         later(5)
     }
 
-    private fun type(s: String) {
+    protected open fun capital(c: Char) {
+        if (kv.shiftMode == ShiftMode.LOWER) shift()
+        letter(c)
+    }
+
+    protected open fun symbol(text: String) = ime.onSymbolTap(text)
+
+    protected open fun space() {
+        later(120)
+        ime.onSpaceTap(SystemClock.uptimeMillis())
+    }
+
+    protected open fun enter() = ime.onEnterTap()
+    protected open fun backspace() = ime.onBackspaceTap()
+    protected open fun shift() = ime.onShiftTap()
+    protected open fun capsLock() = ime.onShiftDoubleTap()
+    protected open fun deleteWord() = ime.onSwipeLeftDeleteWord()
+    protected open fun cycle() = ime.onSwipeDownCycle()
+    protected open fun undo() = ime.onSwipeUpUndoOrLearn(null)
+
+    protected open fun type(s: String) {
         for (c in s) when (c) {
-            ' ' -> { later(120); ime.onSpaceTap(SystemClock.uptimeMillis()) }
-            '\n' -> ime.onEnterTap()
+            ' ' -> space()
+            '\n' -> enter()
             in 'a'..'z' -> letter(c)
-            in 'A'..'Z' -> {
-                if (kv.shiftMode == ShiftMode.LOWER) ime.onShiftTap()
-                letter(c.lowercaseChar())
-            }
-            else -> ime.onSymbolTap(c.toString())
+            in 'A'..'Z' -> capital(c.lowercaseChar())
+            else -> symbol(c.toString())
         }
     }
 
     /** Runs [edit] and reports the resulting selection to the keyboard [delay] ms later. */
-    private fun report(delay: Long = 5, edit: () -> Unit) {
+    protected fun report(delay: Long = 5, edit: () -> Unit) {
         val (s, e) = ed.selStart to ed.selEnd
         edit()
         later(delay)
@@ -173,7 +192,7 @@ open class FluxKeyImeServiceTest {
     }
 
     /** Everything the HUD pill shows right now. */
-    private fun hud(): String = listOf("primary", "alt").joinToString(" | ") { name ->
+    protected fun hud(): String = listOf("primary", "alt").joinToString(" | ") { name ->
         GhostHud::class.java.getDeclaredField(name).apply { isAccessible = true }.get(kv.hud) as String
     }
 
@@ -206,7 +225,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `shift inside a word capitalizes one letter and turns off`() {
         open(text = "my ")
         type("i")
-        ime.onShiftTap()
+        shift()
         assertEquals(ShiftMode.ONE_SHOT, kv.shiftMode)
         type("p")
         assertEquals("my iP|", ed.toString())
@@ -220,14 +239,14 @@ open class FluxKeyImeServiceTest {
     @Test fun `caps lock inside a word lasts until it is turned off`() {
         open(text = "a ")
         type("ab")
-        ime.onShiftTap(); ime.onShiftDoubleTap()
+        shift(); capsLock()
         type("cd")
         assertEquals(ShiftMode.CAPS_LOCK, kv.shiftMode)
         assertEquals("a abCD|", ed.toString())
-        ime.onShiftTap()
+        shift()
         type("ef ")
         assertEquals("a abCDef |", ed.toString())
-        ime.onShiftTap(); ime.onShiftDoubleTap()
+        shift(); capsLock()
         type("teh wrold dont ")
         assertEquals("a abCDef THE WORLD DON'T |", ed.toString())
     }
@@ -264,18 +283,18 @@ open class FluxKeyImeServiceTest {
     @Test fun `backspace over a capital forgets it`() {
         open(text = "my ")
         type("iP")
-        ime.onBackspaceTap()
+        backspace()
         assertEquals("my i|", ed.toString())
         assertEquals(ShiftMode.LOWER, kv.shiftMode)
         type("p")
         assertEquals("my ip|", ed.toString())
-        repeat(2) { ime.onBackspaceTap() }
+        repeat(2) { backspace() }
         type("PDFx")
-        ime.onBackspaceTap()
+        backspace()
         type("s ")
         assertEquals("my PDFs |", ed.toString())
         // The word is no longer composing now.
-        repeat(3) { ime.onBackspaceTap() }
+        repeat(3) { backspace() }
         assertEquals("my PD|", ed.toString())
         type("Fs ")
         assertEquals("my PDFs |", ed.toString())
@@ -327,25 +346,25 @@ open class FluxKeyImeServiceTest {
         open(text = "the ")
         type("wOrlf ")
         assertEquals("the wOrlf |", ed.toString())
-        ime.onSwipeDownCycle()
+        cycle()
         val cycled = ed.toString()
         assertTrue(cycled, cycled != "the wOrlf |" && cycled.startsWith("the w"))
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("the wOrlf |", ed.toString())
         assertEquals("Learned \"wOrlf\" | saved to brain", hud())
 
         open(text = "the ")
         type("eBay ")
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         assertEquals("the |", ed.toString())
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("the eBay |", ed.toString())
         type("gR")
-        ime.onSwipeLeftDeleteWord()
-        ime.onSwipeUpUndoOrLearn(null)
+        deleteWord()
+        undo()
         assertEquals("the eBay gR|", ed.toString())
         type("u")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("the eBay gRu |", ed.toString())
         assertTrue("gRu" in learnedWords())
     }
@@ -355,7 +374,7 @@ open class FluxKeyImeServiceTest {
             open(text = "my ")
             type("$typed ")
             assertEquals("my $corrected |", ed.toString())
-            ime.onSwipeUpUndoOrLearn(null)
+            undo()
             assertEquals("my $typed |", ed.toString())
             engine.forgetWord(typed)
             engine.removeAntiCorrection(typed, corrected)
@@ -368,7 +387,7 @@ open class FluxKeyImeServiceTest {
             open(text = "the ")
             type("monday$end")
             assertEquals("the Monday$end|", ed.toString())
-            ime.onSwipeUpUndoOrLearn(null)
+            undo()
             assertEquals("the monday$end|", ed.toString())
             assertEquals("Learned \"monday\" | saved to brain", hud())
             type("monday ")
@@ -395,9 +414,9 @@ open class FluxKeyImeServiceTest {
             open(username(type))
             repeat(2) { type("pAss4wOrD zOrbLe ") }
             assertEquals("pAss4wOrD zOrbLe pAss4wOrD zOrbLe |", ed.toString())
-            ime.onShiftDoubleTap()
+            capsLock()
             type("ab")
-            ime.onShiftTap()
+            shift()
             type("c")
             assertEquals("pAss4wOrD zOrbLe pAss4wOrD zOrbLe ABc|", ed.toString())
         }
@@ -409,7 +428,7 @@ open class FluxKeyImeServiceTest {
         repeat(3) { type("my zOrbLe ") }
         assertEquals("My zOrbLe my zOrbLe my zOrbLe |", ed.toString())
         type("gRuu")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         open()
         assertEquals(emptyList<String>(), learnedWords())
     }
@@ -438,7 +457,7 @@ open class FluxKeyImeServiceTest {
         // Shift turned off by hand in a field of capitals.
         open(TEXT or CAP_CHARACTERS, "THE ")
         type("ansib")
-        ime.onShiftTap()
+        shift()
         type("le is ")
         assertTrue(ed.toString(), ed.toString().startsWith("THE ANSIBle "))
         assertFalse("ANSIBle" in learnedWords())
@@ -446,9 +465,9 @@ open class FluxKeyImeServiceTest {
 
     @Test fun `caps lock turned off late can be corrected`() {
         open(text = "the ")
-        ime.onShiftTap(); ime.onShiftDoubleTap()
+        shift(); capsLock()
         type("kube")
-        ime.onShiftTap()
+        shift()
         type("rnetes is ")
         assertEquals("the KUBErnetes is |", ed.toString())
         repeat(2) { assertEquals("the Kubernetes is |", typeIn("the ", "Kubernetes is ")) }
@@ -456,7 +475,7 @@ open class FluxKeyImeServiceTest {
 
         repeat(2) { typeIn("not ", "suRe now ") }
         assertEquals("not suRe |", typeIn("not ", "sure "))
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         type("sure now ")
         assertEquals("not sure now |", ed.toString())
         assertEquals("not sure now |", typeIn("not ", "sure now "))
@@ -468,7 +487,7 @@ open class FluxKeyImeServiceTest {
         repeat(3) {
             open()
             type("tadhg ")
-            ime.onBackspaceTap()
+            backspace()
             type(",are you there ")
             assertEquals("Tadhg, are you there |", ed.toString())
         }
@@ -476,7 +495,7 @@ open class FluxKeyImeServiceTest {
         repeat(3) {
             open()
             type("tadhg 12")
-            ime.onSwipeLeftDeleteWord()
+            deleteWord()
             type("called me ")
             assertEquals("Tadhg called me |", ed.toString())
         }
@@ -484,7 +503,7 @@ open class FluxKeyImeServiceTest {
         repeat(3) {
             open()
             type("tadhg cakl")
-            ime.onSwipeLeftDeleteWord()
+            deleteWord()
             type("called ")
             assertEquals("Tadhg called |", ed.toString())
         }
@@ -500,7 +519,7 @@ open class FluxKeyImeServiceTest {
         // Really replaced.
         open()
         type("tadhg ")
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         type("maybe ")
         assertEquals((before + 9) / 2, uses("Tadhg"))
     }
@@ -522,13 +541,13 @@ open class FluxKeyImeServiceTest {
         assertEquals("he was, I'll |", typeIn("he was, ", "ill "))
         open(text = "he ")
         type("was,")
-        repeat(2) { ime.onBackspaceTap() }
+        repeat(2) { backspace() }
         type(" ill ")
         assertEquals("he was ill |", ed.toString())
         open(text = "he ")
         type("was,")
-        ime.onSwipeLeftDeleteWord()
-        ime.onSwipeUpUndoOrLearn(null)
+        deleteWord()
+        undo()
         type("ill ")
         assertEquals("he was, I'll |", ed.toString())
     }
@@ -555,12 +574,12 @@ open class FluxKeyImeServiceTest {
         open(username(), "hello world ")
         type("zorbl qux ")
         // Swiping up learns the last word elsewhere, swiping down cycles and records a rejection.
-        ime.onSwipeUpUndoOrLearn(null)
-        ime.onSwipeDownCycle()
-        ime.onSwipeLeftDeleteWord()
-        ime.onSwipeLeftDeleteWord()
-        ime.onSwipeDownCycle()
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
+        cycle()
+        deleteWord()
+        deleteWord()
+        cycle()
+        undo()
         open()
         ime.onFinishInputView(true); settle()
         val after = NativeEngine().use { it.loadBrain(brainFile.readBytes()); it.brainInspector() }
@@ -582,7 +601,7 @@ open class FluxKeyImeServiceTest {
         type("ab c")
         assertEquals("AB C|", ed.toString())
         // Shift still turns it off by hand.
-        ime.onShiftTap()
+        shift()
         type("de")
         assertEquals("AB Cde|", ed.toString())
     }
@@ -642,7 +661,7 @@ open class FluxKeyImeServiceTest {
         type("olrd dont work  see you tomorow.its fine ")
         assertEquals("teh world don't work. See you tomorrow. It's fine |", ed.toString())
         // Deleting back into the words from before the switch.
-        repeat(11) { ime.onSwipeLeftDeleteWord() }
+        repeat(11) { deleteWord() }
         assertEquals("|", ed.toString())
         // From the first word next time, also after the keyboard was restarted.
         stopService(); startService()
@@ -667,11 +686,11 @@ open class FluxKeyImeServiceTest {
         report(400) { type("wokr ") }
         assertEquals("teh world don't work |", ed.toString())
         // Swipes work on corrected words as usual.
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("teh world don't wokr |", ed.toString())
     }
 
-    private fun restart(info: EditorInfo) {
+    protected fun restart(info: EditorInfo) {
         ime.onStartInput(info, true)
         ime.onStartInputView(info, true)
     }
@@ -769,12 +788,12 @@ open class FluxKeyImeServiceTest {
         )
         for (f in fields) repeat(3) {
             open(f())
-            ime.onShiftDoubleTap(); ime.onShiftTap()
+            capsLock(); shift()
             type("jonh")
             type("\n")
             assertEquals("jonh|", ed.toString().trim())
             open(f())
-            ime.onShiftDoubleTap(); ime.onShiftTap()
+            capsLock(); shift()
             type("zorblfrq\n")
         }
         assertEquals(emptyList<String>(), learnedWords())
@@ -877,7 +896,7 @@ open class FluxKeyImeServiceTest {
         fun takeBack(word: String, trail: String = " ") {
             type("$word$trail")
             assertFalse(ed.toString(), ed.toString().endsWith("$word$trail|"))
-            ime.onSwipeUpUndoOrLearn(null)
+            undo()
             assertTrue(ed.toString(), "$word$trail|" in ed.toString() || "$word$trail |" in ed.toString())
         }
         open(box(), "so ")
@@ -1069,7 +1088,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `a word is corrected again after what kept it raw is gone`() {
         open()
         type("mail me@exmaple")
-        repeat(10) { ime.onBackspaceTap(false) }
+        repeat(10) { backspace() }
         type("wolrd ")
         assertEquals("Mail world |", ed.toString())
         open(text = "I like |cats and dogs")
@@ -1079,7 +1098,7 @@ open class FluxKeyImeServiceTest {
         assertEquals("I like big cats and dogs because I want the", ed.buffer.toString())
         open()
         type("note:(")
-        ime.onBackspaceTap(false)
+        backspace()
         type("yes ")
         assertEquals("Note: yes |", ed.toString())
     }
@@ -1109,7 +1128,7 @@ open class FluxKeyImeServiceTest {
         )) {
             open()
             type(keys)
-            repeat(deletes.toInt()) { ime.onBackspaceTap(false) }
+            repeat(deletes.toInt()) { backspace() }
             type(more)
             assertEquals("$keys -$deletes +$more", want, ed.toString())
         }
@@ -1198,8 +1217,8 @@ open class FluxKeyImeServiceTest {
         }
         check("at 10. |", "at 10", ".") {}
         check("at 10.30 |", "at 10", ".30") {}
-        check("Hello.x |", keys = "hello.") { ime.onBackspaceTap(); type("x") }
-        check("Hello. |", keys = "hello.") { ime.onBackspaceTap() }
+        check("Hello.x |", keys = "hello.") { backspace(); type("x") }
+        check("Hello. |", keys = "hello.") { backspace() }
         // The user looked elsewhere and came back.
         check("Hello.  |", keys = "hello.") {
             later(1000); report(400) { ed.ic.setSelection(2, 2) }
@@ -1210,7 +1229,7 @@ open class FluxKeyImeServiceTest {
         check("Hello.\u200b |", keys = "hello.") { ed.set("Hello.\u200b") }
         check("Hello. \ud83d\ude00. |", keys = "hello.") { ime.onHudEmojiTap("\ud83d\ude00") }
         // Undone correction.
-        check("so teh.  |", "so ", "teh.") { ime.onSwipeUpUndoOrLearn(null) }
+        check("so teh.  |", "so ", "teh.") { undo() }
         // Another field.
         open(); type("hello.")
         open(text = "Hello. ")
@@ -1258,11 +1277,11 @@ open class FluxKeyImeServiceTest {
         for (keys in listOf("teh.", "teh. ")) {
             open(text = "so ")
             type(keys)
-            ime.onSwipeDownCycle()
+            cycle()
             assertEquals("so the, |", ed.toString())
             open(text = "so ")
             type(keys)
-            ime.onSwipeUpUndoOrLearn(null)
+            undo()
             assertEquals("so teh. |", ed.toString())
             engine.forgetWord("teh")
             engine.removeAntiCorrection("teh", "the")
@@ -1270,7 +1289,7 @@ open class FluxKeyImeServiceTest {
         // Cycling first: the space is still the keyboard's own.
         open()
         type("hello.")
-        ime.onSwipeDownCycle()
+        cycle()
         type(" ")
         assertEquals("Hello, |", ed.toString())
     }
@@ -1310,7 +1329,7 @@ open class FluxKeyImeServiceTest {
         open()
         type("hello  ")
         type(" ")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("Hello |", ed.toString())
         type(" ")
         assertEquals("Hello  |", ed.toString())
@@ -1352,22 +1371,22 @@ open class FluxKeyImeServiceTest {
                 kv.clearGhostHud()
             }
             check(" | ") { type("hunter zyxxy ") }
-            check(" | ") { ime.onSwipeDownCycle() }
-            check("Deleted | Up undo") { ime.onSwipeLeftDeleteWord() }
-            check("Deleted | Up undo (2)") { ime.onSwipeLeftDeleteWord() }
-            check("Restored | 1 left") { ime.onSwipeUpUndoOrLearn(null) }
-            check("Restored | ") { ime.onSwipeUpUndoOrLearn(null) }
-            check(" | ") { ime.onSwipeUpUndoOrLearn(null) }
+            check(" | ") { cycle() }
+            check("Deleted | Up undo") { deleteWord() }
+            check("Deleted | Up undo (2)") { deleteWord() }
+            check("Restored | 1 left") { undo() }
+            check("Restored | ") { undo() }
+            check(" | ") { undo() }
             assertEquals("hunter zyxxy |", ed.toString())
             check(" | ") { type("ab.") }
-            check(" | ") { ime.onSwipeDownCycle() }
+            check(" | ") { cycle() }
             assertEquals("hunter zyxxy ab.|", ed.toString())
-            check(" | ") { ime.onBackspaceTap() }
+            check(" | ") { backspace() }
             check(" | ") { type("teh  \n") }
         }
         open()
         type("hunter ")
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         assertTrue(hud(), hud().startsWith("Deleted \"Hunter\""))
     }
 
@@ -1375,10 +1394,10 @@ open class FluxKeyImeServiceTest {
         val text = "The first line of a letter\nand then ${"so many words that ".repeat(200)}end"
         open()
         report { ed.set("|$text|") }
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         assertEquals("|", ed.toString())
         assertEquals("Deleted \"The first line of a…\" | Up undo", hud())
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("$text|", ed.toString())
         assertEquals("Restored \"The first line of a…\" | ", hud())
     }
@@ -1412,8 +1431,6 @@ open class FluxKeyImeServiceTest {
         later(120)
         ime.onLetterTap(x + 0.2f * (keyCenters.getValue('i').first - x), y, SystemClock.uptimeMillis(), 60f, 50f, 0f, 'u')
     }
-
-    private fun undo() = ime.onSwipeUpUndoOrLearn(null)
 
     /** Starts with an empty memory, as it learns what is taken back here. */
     private fun whenU(rest: String) {
@@ -1453,10 +1470,10 @@ open class FluxKeyImeServiceTest {
             type("so ")
             assertEquals("When u love so |", ed.toString())
             // Typing the next word again is no new reason.
-            repeat(2) { ime.onSwipeLeftDeleteWord() }
+            repeat(2) { deleteWord() }
             type("love ")
             assertEquals("When u love |", ed.toString())
-            repeat(3) { ime.onBackspaceTap(false) }
+            repeat(3) { backspace() }
             type("ve ")
             assertEquals("When u love |", ed.toString())
         }
@@ -1472,9 +1489,9 @@ open class FluxKeyImeServiceTest {
 
         whenU("love.")
         assertEquals("When I love. |", ed.toString())
-        ime.onSwipeDownCycle()
+        cycle()
         assertEquals("When I love, |", ed.toString())
-        ime.onSwipeDownCycle()
+        cycle()
         assertEquals("When I love? |", ed.toString())
         undo()
         assertEquals("When u love? |", ed.toString())
@@ -1482,12 +1499,12 @@ open class FluxKeyImeServiceTest {
         assertEquals("When u love? Yes |", ed.toString())
 
         whenU("love ")
-        ime.onBackspaceTap(false)
+        backspace()
         undo()
         assertEquals("When u love|", ed.toString())
 
         whenU("love ")
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         assertEquals("When I |", ed.toString())
         undo()
         assertEquals("When I love |", ed.toString())
@@ -1526,14 +1543,14 @@ open class FluxKeyImeServiceTest {
             open()
             type("i needthe ")
             assertEquals("I need the |", ed.toString())
-            repeat(deleted) { ime.onBackspaceTap(false) }
+            repeat(deleted) { backspace() }
             ime.onSwipeUpUndoOrLearn("5")
             assertEquals(if (deleted == 0) "I needthe |" else "I needthe|", ed.toString())
         }
         startClean()
         open()
         type("i needthe,")
-        ime.onSwipeDownCycle()
+        cycle()
         assertEquals("I need the? |", ed.toString())
         ime.onSwipeUpUndoOrLearn("5")
         assertEquals("I needthe? |", ed.toString())
@@ -1541,7 +1558,7 @@ open class FluxKeyImeServiceTest {
 
     @Test fun `another choice for the last word leaves the change before it undoable`() {
         whenU("love ")
-        ime.onSwipeDownCycle()
+        cycle()
         val last = ed.toString().removePrefix("When I ")
         assertNotEquals("love |", last)
         assertTrue(hud(), hud().endsWith("Up undo u -> I"))
@@ -1712,9 +1729,9 @@ open class FluxKeyImeServiceTest {
         open()
         type("wolrd ")
         fill("world")
-        ime.onSwipeDownCycle()
+        cycle()
         assertEquals("world|", ed.toString())
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("world|", ed.toString())
         type("'")
         assertEquals("world'|", ed.toString())
@@ -1725,14 +1742,14 @@ open class FluxKeyImeServiceTest {
         fun steps(filled: String) = brainAfter {
             open()
             type("hello there ")
-            ime.onSwipeLeftDeleteWord()
+            deleteWord()
             fill(filled)
-            ime.onSwipeLeftDeleteWord()
-            ime.onSwipeUpUndoOrLearn(null)
+            deleteWord()
+            undo()
             assertEquals("$filled|", ed.toString())
         }
         assertEquals(steps("zebra"), steps("tiger"))
-        val typed = brainAfter { open(); type("hello there "); ime.onSwipeLeftDeleteWord() }
+        val typed = brainAfter { open(); type("hello there "); deleteWord() }
         assertEquals(typed, steps("tiger"))
     }
 
@@ -1991,7 +2008,7 @@ open class FluxKeyImeServiceTest {
         // A letter that belongs to the word stays as it is, however the user goes on.
         for (leave in listOf<() -> Unit>(
             { report(400) { ed.ic.setSelection(5, 5) } },
-            { ime.onEnterTap() },
+            { enter() },
             { ime.onFinishInputView(true) },
         )) {
             open(text = "say |ello")
@@ -2034,9 +2051,9 @@ open class FluxKeyImeServiceTest {
         open()
         report { type("hello ") }
         later(1000)
-        report { ime.onSwipeLeftDeleteWord() }
+        report { deleteWord() }
         assertEquals("|", ed.toString())
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         assertEquals("Hello |", ed.toString())
     }
 
@@ -2044,8 +2061,8 @@ open class FluxKeyImeServiceTest {
         open()
         report { type("hello world ") }
         later(1000)
-        report(400) { ime.onSwipeLeftDeleteWord() }
-        ime.onSwipeUpUndoOrLearn(null)
+        report(400) { deleteWord() }
+        undo()
         assertEquals("Hello world |", ed.toString())
     }
 
@@ -2053,10 +2070,10 @@ open class FluxKeyImeServiceTest {
         open()
         report { type("one two ") }
         later(1000)
-        repeat(2) { ime.onSwipeLeftDeleteWord() }
+        repeat(2) { deleteWord() }
         ime.onUpdateSelection(8, 8, 4, 4, -1, -1)
         ime.onUpdateSelection(4, 4, 0, 0, -1, -1)
-        repeat(2) { ime.onSwipeUpUndoOrLearn(null) }
+        repeat(2) { undo() }
         assertEquals("One two |", ed.toString())
     }
 
@@ -2064,9 +2081,9 @@ open class FluxKeyImeServiceTest {
         open()
         report { type("one two three ") }
         later(1000)
-        repeat(3) { report { ime.onSwipeLeftDeleteWord() } }
+        repeat(3) { report { deleteWord() } }
         assertEquals("|", ed.toString())
-        repeat(3) { report { ime.onSwipeUpUndoOrLearn(null) } }
+        repeat(3) { report { undo() } }
         assertEquals("One two three |", ed.toString())
     }
 
@@ -2082,7 +2099,7 @@ open class FluxKeyImeServiceTest {
         open()
         report { type("hello ") }
         later(1000)
-        ime.onSwipeLeftDeleteWord()
+        deleteWord()
         type("wor")
         ime.onUpdateSelection(6, 6, 0, 0, -1, -1)
         type("ld ")
@@ -2127,7 +2144,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `brain survives a restart and a damaged file`() {
         open()
         type("zorbl")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         stopService()
         fun learned() = NativeEngine().use { e ->
             assertTrue(e.loadBrain(brainFile.readBytes()))
@@ -2138,7 +2155,7 @@ open class FluxKeyImeServiceTest {
         startService()
         open()
         type("quuxy")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         stopService()
         assertTrue("quuxy" in learned())
 
@@ -2224,7 +2241,7 @@ open class FluxKeyImeServiceTest {
         val hold = CountDownLatch(1)
         modelThread(model).execute { hold.await() }
         type("teh qwop ")
-        ime.onSwipeUpUndoOrLearn(null)
+        undo()
         type("and more ")
         ime.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         ime.onFinishInputView(true)
@@ -2304,7 +2321,7 @@ open class FluxKeyImeServiceTest {
     @Test fun `the model reads what is in the field`() {
         installModel()
         FluxPrefs(app).putSnippet("@@", "me at home")
-        val delete = { ime.onSwipeLeftDeleteWord() }
+        val delete = { deleteWord() }
         val cases = mapOf<String, () -> Unit>(
             "hyphen" to { type("she is well-known ") },
             "slash" to { type("tea and/or coffee ") },
@@ -2320,8 +2337,8 @@ open class FluxKeyImeServiceTest {
             "the same with a mark" to { type("when "); typeU(); type(" love."); undo(); type("so ") },
             "delete and undo" to { type("see you in there "); delete(); undo() },
             "delete, undo and go on" to { type("see you in there now "); repeat(3) { delete() }; repeat(2) { undo() }; type("the ") },
-            "backspace after quotes" to { type("he said \"hello\" and then "); ime.onBackspaceTap(false); type(" the ") },
-            "another mark" to { type("see you. "); ime.onSwipeDownCycle(); type("how ") },
+            "backspace after quotes" to { type("he said \"hello\" and then "); backspace(); type(" the ") },
+            "another mark" to { type("see you. "); cycle(); type("how ") },
             "emoji inside a word" to {
                 type("i love pizza")
                 ime.onModeChanged(KeyboardMode.EMOJI)
