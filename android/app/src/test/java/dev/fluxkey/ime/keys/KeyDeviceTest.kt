@@ -50,6 +50,8 @@ class KeyDeviceTest {
             code == KeyEvent.KEYCODE_1 -> if (meta and KeyEvent.META_SHIFT_ON != 0) '!'.code else '1'.code
             code == KeyEvent.KEYCODE_SPACE -> ' '.code
             letter !in 0..25 -> 0
+            code == KeyEvent.KEYCODE_Q && meta and KeyEvent.META_ALT_RIGHT_ON != 0 ->
+                if (meta and KeyEvent.META_SHIFT_ON != 0) 'Ω'.code else '@'.code
             meta and KeyEvent.META_ALT_ON == 0 -> 'a'.code + letter
             else -> printed[id]?.get(code)?.code ?: if (code == KeyEvent.KEYCODE_C) 'ç'.code else 0
         }
@@ -162,6 +164,67 @@ class KeyDeviceTest {
         assertEquals(251, key.scan)
         keyboard.symKey = -KeyEvent.KEYCODE_ALT_LEFT
         assertEquals(KeyEvent.KEYCODE_SYM, keyboard.read(event(KeyEvent.KEYCODE_ALT_LEFT, scan = 0)).code)
+    }
+
+    @Test
+    fun `the chosen Sym key is no Ctrl and no Alt any more`() {
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        assertEquals(ctrl, keyboard.read(event(KeyEvent.KEYCODE_C, meta = ctrl)).meta)
+        keyboard.symKey = 251
+        val shift = KeyEvent.META_SHIFT_ON
+        fun fn(action: Int) = keyboard.read(event(KeyEvent.KEYCODE_CTRL_LEFT, scan = 251, action = action, meta = if (action == KeyEvent.ACTION_DOWN) ctrl else 0))
+        assertEquals(KeyEvent.META_SYM_ON, fn(KeyEvent.ACTION_DOWN).meta)
+        assertEquals("the sensor under Space", 0, keyboard.read(event(KeyEvent.KEYCODE_SPACE)).meta)
+        val key = keyboard.read(event(KeyEvent.KEYCODE_C, meta = ctrl or shift))
+        assertEquals(KeyEvent.META_SYM_ON or shift, key.meta)
+        assertFalse(endsWord(key))
+        fn(KeyEvent.ACTION_UP)
+        assertEquals("another Ctrl", ctrl, keyboard.read(event(KeyEvent.KEYCODE_C, meta = ctrl)).meta)
+        fn(KeyEvent.ACTION_DOWN)
+        keyboard.read(event(KeyEvent.KEYCODE_C))
+        assertEquals("its up got lost", ctrl, keyboard.read(event(KeyEvent.KEYCODE_C, meta = ctrl)).meta)
+    }
+
+    @Test
+    fun `the chosen Sym key does all that Sym does`() {
+        keyboard.symKey = 251
+        val board = FakeKeyboard()
+        val timer = FakeTimer()
+        val router = KeyRouter(board, board, timer)
+        fun key(code: Int, scan: Int, isDown: Boolean, meta: Int) {
+            val action = if (isDown) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
+            val key = keyboard.read(KeyEvent(0, timer.nowMs, action, code, 0, meta, 0, scan))
+            assertTrue(router.onKey(key))
+            timer.moveTo(timer.nowMs + 200)
+        }
+        val ctrl = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        for ((code, scan) in listOf(KeyEvent.KEYCODE_C to 46, KeyEvent.KEYCODE_Z to 44, KeyEvent.KEYCODE_SPACE to 57)) {
+            key(KeyEvent.KEYCODE_CTRL_LEFT, 251, true, ctrl)
+            key(code, scan, true, ctrl)
+            key(code, scan, false, ctrl)
+            key(KeyEvent.KEYCODE_CTRL_LEFT, 251, false, 0)
+        }
+        assertEquals(listOf("ctrl c", "take back", "talk true"), board.log)
+    }
+
+    @Test
+    fun `right Alt of another keyboard`() {
+        add(bluetooth)
+        add(titan)
+        val altGr = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
+        fun alt(code: Int, meta: Int, deviceId: Int = 7) = keyboard.read(event(code, deviceId, meta = meta)).alt.toChar()
+        assertEquals('@', alt(KeyEvent.KEYCODE_Q, altGr))
+        assertEquals('Ω', alt(KeyEvent.KEYCODE_Q, altGr or KeyEvent.META_SHIFT_ON))
+        assertEquals("nothing there", '\u0000', alt(KeyEvent.KEYCODE_D, altGr))
+        assertEquals("the left one does it too", '\u0000', alt(KeyEvent.KEYCODE_C, altGr))
+        assertEquals('ç', alt(KeyEvent.KEYCODE_C, KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON))
+        assertEquals("the Alt of the phone is a right one", '0', alt(KeyEvent.KEYCODE_Q, altGr, deviceId = 5))
+        // As Sym it writes nothing.
+        keyboard.symKey = 100
+        keyboard.read(event(KeyEvent.KEYCODE_ALT_RIGHT, 7, scan = 100, meta = altGr))
+        val key = keyboard.read(event(KeyEvent.KEYCODE_Q, 7, meta = altGr))
+        assertEquals(KeyEvent.META_SYM_ON, key.meta)
+        assertEquals(0, key.alt)
     }
 
     @Test
