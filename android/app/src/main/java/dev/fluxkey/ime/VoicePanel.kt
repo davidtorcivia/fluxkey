@@ -22,6 +22,9 @@ import kotlin.math.min
  * Takes the place of the keys while the user dictates. The line of the space bar rises and stretches across the page, the voice
  * runs along it, and at its end a pen writes down what is said. The keys beside the space bar become Cancel and Done. In the end
  * the writing is pulled straight, and the line lies on the space bar again as the keys come back.
+ *
+ * With real keys ([KeyboardCanvasView.isPageOnly]) there is only the page. The keys are the buttons, and the line comes from the
+ * edge of the screen above them, and goes there.
  */
 internal class VoicePanel(private val kb: KeyboardCanvasView) {
     var isOpen = false
@@ -102,7 +105,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
     /** How far each row is gone, the lowest first. */
     private val gone = Array(8) { Glide() }
-    private val glides = arrayOf(ink, rise, stretch, grown, covered, *gone)
+
+    /** How much there is of the page itself, where no keys make way for it. */
+    private val sheet = Glide()
+    private val glides = arrayOf(ink, rise, stretch, grown, covered, sheet, *gone)
     private val finished = Glide()
 
     /** The writing is pulled straight, or is gone. */
@@ -139,6 +145,9 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var pitch = 0f
     private var rows = 1
     private var hair = 1f
+
+    /** Nobody was told yet that the page is gone. */
+    private var isToldLater = false
 
     private var softInk = 0
     private val plate = RectF()
@@ -192,6 +201,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         for (i in gone.indices) gone[i].go(1f, 80 + 20 * i, 25 * (i - 1).coerceAtLeast(0))
         covered.go(1f, 40)
         grown.go(1f, 240, 30, SETTLE)
+        if (kb.isPageOnly) {
+            sheet.go(1f, 90)
+            isToldLater = true
+        }
         // Turned to its side in the middle of a sentence, the phone has no keys to begin with.
         if (kb.width == 0) settle()
         kb.invalidate()
@@ -247,8 +260,18 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         for (i in gone.indices) gone[i].go(0f, 120, max(0, hold - 60) + if (i == 0) 0 else 85 + 35 * min(i, 4))
         grown.go(0f, 150, max(0, hold - 110), DROP)
         covered.go(0f, 80, max(0, hold - 60) + 60)
+        // The line is seen until it has arrived.
+        sheet.go(0f, 110, hold + 110)
+        if (kb.isPageOnly) for (g in gone) g.set(0f)
         if (!moves) settle()
         kb.invalidate()
+    }
+
+    /** There are keys now, or there are none any more. */
+    fun onFormChanged() {
+        if (!isOpen) settle()
+        sheet.set(if (isOpen && kb.isPageOnly) 1f else 0f)
+        for (g in gone) g.set(if (isOpen) 1f else 0f)
     }
 
     private fun settle() {
@@ -284,6 +307,10 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         val density = kb.density
         val layout = kb.keyLayout
         val keys = layout.keys
+        if (kb.isPageOnly) {
+            placeWithoutKeys()
+            return
+        }
         if (keys.isEmpty()) return
         val row = keys[keys.lastIndex].rect
         cancelRect.set(row)
@@ -304,7 +331,19 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         val cx = (layout.dockLeft + layout.dockRight) * 0.5f
         val cy = (4f * density + row.top) * 0.5f
         middleRect.set(cx - r, cy - r, cx + r, cy + r)
-        placePage(row.top)
+        placePage(row.top, TOP_DP * density, BOTTOM_DP * density)
+    }
+
+    private fun placeWithoutKeys() {
+        val layout = kb.keyLayout
+        val floor = kb.height - kb.bottomChinPx()
+        // Not to be seen, but a screen reader needs something to point at.
+        cancelRect.set(layout.dockLeft, 0f, layout.dockLeft + 0.25f * layout.dockWidth, floor)
+        doneRect.set(cancelRect.right, 0f, layout.dockRight, floor)
+        val r = min(42f * kb.density, 0.4f * floor)
+        val cx = (layout.dockLeft + layout.dockRight) * 0.5f
+        middleRect.set(cx - r, 0.5f * floor - r, cx + r, 0.5f * floor + r)
+        placePage(floor, 8f * kb.density, 10f * kb.density)
     }
 
     private fun width(beside: Float): Float {
@@ -314,11 +353,11 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     }
 
     /** As many lines as can be read well, as large as they fit, in a column that is not too wide for them. */
-    private fun placePage(floor: Float) {
+    private fun placePage(floor: Float, above: Float, below: Float) {
         val density = kb.density
         val layout = kb.keyLayout
         val margin = MARGIN_DP * density
-        val high = floor - (TOP_DP + BOTTOM_DP) * density
+        val high = floor - above - below
         rows = MOST_ROWS
         while (rows > 1 && high / heights(rows) < SMALLEST_DP * density) rows--
         tall = max(1f, min(min(high / heights(rows), LARGEST_DP * density), (layout.dockWidth - 2 * margin) / 17f))
@@ -328,7 +367,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         left = layout.dockLeft + (layout.dockWidth - width) * 0.5f
         hair = max(1f, Math.round(1.14f * density).toFloat())
         // The middle of the writing is a little higher than half of the way: what hangs weighs less than what stands.
-        middle = TOP_DP * density + high * 0.5f + (UP - DOWN) * 0.5f * tall
+        middle = above + high * 0.5f + (UP - DOWN) * 0.5f * tall
         type.typeface = kb.paints.text.typeface
         onPage { page.resize(width, tall, pitch, rows, hair) }
     }
@@ -341,7 +380,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     // ---- Drawing ----
 
     fun draw(canvas: Canvas) {
-        if (kb.keyLayout.keys.isEmpty()) return
+        if (kb.keyLayout.keys.isEmpty() && !kb.isPageOnly) return
         val now = AnimationUtils.currentAnimationTimeMillis()
         val millis = (now - drawnAt).coerceIn(0L, 50L).toInt()
         // Nobody wants to see the rest of a way back that something else has covered.
@@ -352,18 +391,21 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         if (moves && !isLate) advance(millis) else settle()
         if (!moves) drop = if (page.isBlank) 1f else 0f
         if (!isOpen && !isLeaving) {
-            kb.renderer.draw(canvas)
+            if (kb.isPageOnly) tellGone() else kb.renderer.draw(canvas)
             return
         }
 
-        if (gone.any { it.at < 1f }) drawKeysLeaving(canvas) else {
+        if (kb.isPageOnly) {
+            kb.paints.fill.color = seenOf(kb.paints.theme.bgColor, sheet.at)
+            canvas.drawRect(0f, 0f, kb.width.toFloat(), kb.height.toFloat(), kb.paints.fill)
+        } else if (gone.any { it.at < 1f }) drawKeysLeaving(canvas) else {
             canvas.drawRect(0f, 0f, kb.width.toFloat(), kb.height.toFloat(), kb.paints.background)
             kb.drawGutterButtons(canvas)
         }
-        drawButtons(canvas)
+        if (!kb.isPageOnly) drawButtons(canvas)
         val theme = kb.paints.theme
         val saves = canvas.save()
-        canvas.clipRect(0f, 0f, kb.width.toFloat(), cancelRect.top - PAD * kb.density + (kb.height - cancelRect.top) * max(1f - rise.at, flat.at))
+        if (!kb.isPageOnly) canvas.clipRect(0f, 0f, kb.width.toFloat(), cancelRect.top - PAD * kb.density + (kb.height - cancelRect.top) * max(1f - rise.at, flat.at))
         onPage {
             page.draw(canvas, left, level(), theme.keyTextColor, theme.bgColor, seenOfPage(), flat.at, above.at, kb.paints.fill)
             drawLines(canvas)
@@ -372,6 +414,14 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         if (isPlain) drawPlain(canvas)
         if (moves && (isOpen || isLeaving)) kb.postInvalidateOnAnimation()
     }
+
+    private fun tellGone() {
+        if (!isToldLater) return
+        isToldLater = false
+        kb.mainHandler.post { if (!isOpen && kb.isPageOnly) kb.onPageGone() }
+    }
+
+    private fun seenOf(color: Int, part: Float) = color and 0x00FFFFFF or ((part * 255f).toInt() shl 24)
 
     /** Pulled straight, the letters become the line, which is there already. */
     private fun seenOfPage() = (1f - lost.at) * (1f - VoiceLine.smooth((flat.at - 0.7f) / 0.3f))
@@ -405,7 +455,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         val layout = kb.keyLayout
         val density = kb.density
         val theme = kb.paints.theme
-        val resting = VoiceLine.blend(theme.specialKeyBgColor, theme.hintTextColor, KeyboardRenderer.SPACE_BAR_ALPHA / 255f)
+        val resting = if (kb.isPageOnly) theme.bgColor else VoiceLine.blend(theme.specialKeyBgColor, theme.hintTextColor, KeyboardRenderer.SPACE_BAR_ALPHA / 255f)
         // Nothing is certain yet of what is heard, and beside words it is not to be read.
         softInk = VoiceLine.blend(theme.bgColor, theme.keyTextColor, SOFT + (SOFTER - SOFT) * whisper.at + (1f - SOFTER) * flat.at)
         pose.color = VoiceLine.blend(resting, softInk, ink.at)
@@ -413,6 +463,13 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         pose.tall = tall
         pose.whisper = whisper.at
         pose.play = if (moves) stretch.at * (1f - max(flat.at, lost.at)) * page.voice else 0f
+        if (kb.isPageOnly) {
+            val center = (layout.dockLeft + layout.dockRight) * 0.5f
+            val edge = kb.height - kb.bottomChinPx() - EDGE_DP * density
+            bar.set(center, edge, center, edge)
+            drawLine(canvas)
+            return
+        }
         // Two halves of a split keyboard have a line each, which meet in the middle and are one from there on.
         var isDrawn = false
         if (!kb.incognito) for (i in layout.keys.indices) {
@@ -465,7 +522,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
             else -> 1f
         }
         val part = min(seen, left)
-        pose.color = if (isHome) VoiceLine.blend(kb.paints.theme.bgColor, color, part) else {
+        // In the colour of the paper it would cut the letters it is drawn over.
+        pose.color = if (kb.isPageOnly) seenOf(color, part) else if (isHome) VoiceLine.blend(kb.paints.theme.bgColor, color, part) else {
             // It comes from where the keys are, and must let them through.
             val shown = min(part, VoiceLine.smooth((rise.at - 0.35f) / 0.5f))
             color and 0x00FFFFFF or ((shown * 255f).toInt() shl 24)
@@ -641,6 +699,8 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
     private fun targetAt(x: Float, y: Float): RectF? {
         place()
+        // A thumb on the keys can touch the rest.
+        if (kb.isPageOnly) return middleRect.takeIf { it.contains(x, y) }
         // Down to the edge of the screen, as with the space bar.
         val slop = 8f * kb.density
         return when {
@@ -718,6 +778,11 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
         private const val MOST_MS = 1200L
 
         // The page, in dp.
+        /** How high it is where there is nothing else: as much as three lines need. */
+        const val PAGE_DP = 172f
+
+        /** How far above the real keys the line begins. */
+        private const val EDGE_DP = 10f
         private const val MARGIN_DP = 24f
         private const val TOP_DP = 10f
         private const val BOTTOM_DP = 12f
