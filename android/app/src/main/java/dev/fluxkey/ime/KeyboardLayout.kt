@@ -52,6 +52,8 @@ internal class KeyboardLayout {
         val oneHandedMode: Int,
         val topBarPx: Float,
         val chinPx: Float,
+        /** False if nothing but the bounds is needed. */
+        val hasKeys: Boolean = true,
     )
 
     fun rebuild(p: Params, onLetterLayout: (String, FloatArray) -> Unit) {
@@ -65,6 +67,13 @@ internal class KeyboardLayout {
         viewHeight = p.height
         if (p.width <= 0f || p.height <= 0f) return
 
+        if (!p.hasKeys) {
+            dockLeft = 0f
+            dockRight = p.width
+            oneHandExpandRect.setEmpty()
+            oneHandFlipRect.setEmpty()
+            return
+        }
         val dockedW = if (p.oneHandedMode == 0) p.width else p.width * 0.82f
         dockLeft = if (p.oneHandedMode == 2) p.width - dockedW else 0f
         dockRight = dockLeft + dockedW

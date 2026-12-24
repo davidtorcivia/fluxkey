@@ -47,6 +47,24 @@ class KeyboardCanvasView(
     private var mayHold = false
     internal val accessibility = KeyboardAccessibility(this)
 
+    /**
+     * There are real keys: nothing but the page of [voicePanel] is ever here, as wide as the screen, and nobody is told where
+     * the letters are. While nobody dictates it is empty, and best not visible.
+     */
+    var isPageOnly: Boolean = false
+        set(value) {
+            if (field == value) return
+            cancelActiveTouch()
+            field = value
+            voicePanel.onFormChanged()
+            keyLayout.keys.clear()
+            requestLayout()
+            if (value) rebuildLayout()
+        }
+
+    /** Where [isPageOnly], the last of the page has left the screen after [closeVoice]. */
+    var onPageGone: () -> Unit = {}
+
     var mode: KeyboardMode = KeyboardMode.QWERTY
         private set
     var shiftMode: ShiftMode = ShiftMode.ONE_SHOT
@@ -248,7 +266,9 @@ class KeyboardCanvasView(
     }
 
     /** Space kept clear below the keys for the navigation bar and the user's bottom lift. */
-    internal fun bottomChinPx(): Float = if (isLandscape) {
+    internal fun bottomChinPx(): Float = if (isPageOnly) {
+        navBarBottomInsetPx.toFloat()
+    } else if (isLandscape) {
         max(navBarBottomInsetPx.toFloat(), 6f * density)
     } else {
         max(navBarBottomInsetPx.toFloat(), 28f * density) + prefs.bottomLiftDp * density
@@ -259,6 +279,11 @@ class KeyboardCanvasView(
     private fun activeTopBarPx(): Float = if (emojiSearch.isActive) 36f * density else hudBarPx()
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (isPageOnly) {
+            val high = min(VoicePanel.PAGE_DP * density, resources.displayMetrics.heightPixels * 0.46f - navBarBottomInsetPx)
+            setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), high.toInt().coerceAtLeast(1) + navBarBottomInsetPx)
+            return
+        }
         topBarPx = activeTopBarPx()
         // Measured with the plain HUD bar in every mode, so the app above never resizes on a mode switch.
         val stableTopPx = hudBarPx()
@@ -275,8 +300,12 @@ class KeyboardCanvasView(
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
-        if (changed || keyLayout.keys.isEmpty()) {
+        if (changed || keyLayout.keys.isEmpty() && !isPageOnly) {
             rebuildLayout()
+            if (isPageOnly) {
+                systemGestureExclusionRects = emptyList()
+                return
+            }
             // The system honours at most 200dp of exclusion per edge; spend it on the lowest rows.
             val exclBottom = (height - bottomChinPx()).toInt().coerceAtLeast(0)
             val exclTop = max(0, exclBottom - (200f * density).toInt())
@@ -297,6 +326,7 @@ class KeyboardCanvasView(
             oneHandedMode = if (isLandscape) 0 else prefs.oneHandedMode,
             topBarPx = topBarPx,
             chinPx = bottomChinPx(),
+            hasKeys = !isPageOnly,
         )
         keyLayout.rebuild(params, listener::onLetterLayoutChanged)
         invalidate()
@@ -305,6 +335,7 @@ class KeyboardCanvasView(
 
     override fun onDraw(canvas: Canvas) {
         when {
+            isPageOnly -> voicePanel.draw(canvas)
             mode == KeyboardMode.EMOJI && !voicePanel.isOpen -> emojiPanel.draw(canvas)
             voicePanel.isOpen || voicePanel.isLeaving -> voicePanel.draw(canvas)
             else -> renderer.draw(canvas)
@@ -318,6 +349,7 @@ class KeyboardCanvasView(
             voicePanel.onTouch(event)
             return true
         }
+        if (isPageOnly) return false
         val isLate = voicePanel.isLateTap(event)
         // The rest of this touch as well.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
