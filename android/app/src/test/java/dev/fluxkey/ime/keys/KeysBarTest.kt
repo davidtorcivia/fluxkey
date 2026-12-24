@@ -3,9 +3,11 @@ package dev.fluxkey.ime.keys
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Insets
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Looper
 import android.os.SystemClock
@@ -17,6 +19,8 @@ import android.view.RoundedCorner
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
+import android.view.WindowMetrics
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
@@ -36,6 +40,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowChoreographer
+import java.lang.reflect.Proxy
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
@@ -73,6 +78,7 @@ class KeysBarTest {
         override fun takeBack() { done += "back" }
         override fun result(index: Int) { done += "result $index" }
         override fun fault() { done += "fault" }
+        override fun empty(isHeld: Boolean) { done += if (isHeld) "empty held" else "empty" }
     }
     private lateinit var window: Window
     private lateinit var signs: KeysSigns
@@ -135,8 +141,9 @@ class KeysBarTest {
         touch(MotionEvent.ACTION_UP, it.centerX(), it.centerY())
     }
 
-    private fun insets(bottom: Int, side: Int = 0, corner: Int = 0) = WindowInsets.Builder()
+    private fun insets(bottom: Int, side: Int = 0, corner: Int = 0, buttons: Int = 0) = WindowInsets.Builder()
         .setInsets(WindowInsets.Type.navigationBars(), Insets.of(side, 0, 0, bottom))
+        .setInsets(WindowInsets.Type.captionBar(), Insets.of(0, 0, 0, buttons))
         .setRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT, RoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT, corner, corner, high - corner))
         .build()
 
@@ -236,6 +243,63 @@ class KeysBarTest {
         wait(400)
         assertTrue("${bar.height}", bar.height <= high / 4)
         assertTrue(bar.targets().all { middleOf(it).bottom <= bar.height - 60 })
+    }
+
+    @Test fun `after a turn it asks the screen, which knows more than the window is told`() {
+        start()
+        val low = bar.height
+        var ofScreen = insets(60)
+        val screen = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(WindowManager::class.java)) { _, method, _ ->
+            check(method.name == "getCurrentWindowMetrics") { method.name }
+            WindowMetrics(Rect(0, 0, bar.width, high), ofScreen)
+        }
+        window.removeView(bar)
+        signs.createBar(object : ContextWrapper(window.context) {
+            override fun getSystemService(name: String) = if (name == Context.WINDOW_SERVICE) screen else super.getSystemService(name)
+        })
+        window.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        bar.dispatchApplyWindowInsets(insets(0))
+        assertEquals(listOf(low + 60), wait(100).filter { it > 0 }.distinct())
+        assertTrue(middleOfWord("word").bottom <= bar.height - 60)
+        ofScreen = insets(0, side = 90)
+        bar.dispatchApplyWindowInsets(insets(0, side = 90))
+        open()
+        wait(400)
+        assertEquals(dp(112f), bar.height)
+        assertTrue(middleOf(KeysBar.RESULT + 8).left >= 90)
+    }
+
+    @Test fun `nothing lies under the buttons that the system draws over a keyboard`() {
+        start()
+        bar.dispatchApplyWindowInsets(insets(dp(24f)))
+        wait(50)
+        val low = bar.height
+        signs.choices(List(12) { "possibility$it" })
+        assertTrue(middleOf(0).left < dp(78f))
+        bar.dispatchApplyWindowInsets(insets(dp(24f), buttons = dp(48f)))
+        wait(50)
+        assertEquals("at rest it is as thin as before", low, bar.height)
+        assertTrue(bar.targets().all { middleOf(it).left >= dp(78f) && middleOf(it).right <= bar.width - dp(78f) })
+        signs.settle()
+        open()
+        val seen = wait(400)
+        assertEquals("$seen", 2, seen.size)
+        assertEquals(16, bar.targets().size)
+        assertTrue(bar.targets().all { middleOf(it).bottom <= bar.height - dp(48f) })
+        signs.page = View(bar.context)
+        signs.isPageOpen = true
+        wait(400)
+        assertEquals(bar.height - dp(48f), signs.page!!.bottom)
+        assertEquals(dp(172f), signs.page!!.height)
+        signs.isPageOpen = false
+        signs.line(null)
+        wait(400)
+        assertEquals(low, bar.height)
+        // Three buttons below the keyboard are higher, and then there are none over it.
+        bar.dispatchApplyWindowInsets(insets(dp(48f)))
+        signs.choices(List(12) { "possibility$it" })
+        wait(50)
+        assertTrue(middleOf(0).left < dp(78f))
     }
 
     private fun middleOfWord(word: String): RectF {
@@ -639,6 +703,7 @@ class KeysBarTest {
         assertEquals(3, names().size)
         assertEquals(listOf("Search", "What was typed"), names().take(2))
         val all = window.events.flatMap { it.text + it.contentDescription }.filterNotNull().map { it.toString() }
+        assertEquals("Search", spoken()[1])
         assertTrue("$all", all.any { it.startsWith("First result: ") } && "No results" in all)
         assertTrue("$all", all.none { "hu" in it || "5" in it })
         signs.createBar(bar.context)
@@ -655,7 +720,7 @@ class KeysBarTest {
         open("fi", found("🔥", "on my way"), chosen = 1)
         open("fix", emptyList())
         val spoken = spoken()
-        assertEquals("Search", spoken[0])
+        assertEquals("Search, euro", spoken[0])
         assertTrue(spoken[1], spoken[1].startsWith("fi, first result: "))
         assertEquals(listOf("on my way", "fix, no results"), spoken.drop(2))
         open("fi", found("€", "on my way"), chosen = 1)
@@ -673,6 +738,63 @@ class KeysBarTest {
         assertEquals(listOf("result 0"), done)
         signs.isPageOpen = true
         assertNull("the page speaks for itself", bar.accessibilityNodeProvider)
+    }
+
+    @Test fun `a screen reader finds the way to the keyboard on glass`() {
+        start(reader = true)
+        val provider = bar.accessibilityNodeProvider!!
+        fun click(id: Int) = provider.performAction(id, AccessibilityNodeInfo.ACTION_CLICK, null)
+        fun hover(x: Float, y: Float) {
+            val now = SystemClock.uptimeMillis()
+            val event = MotionEvent.obtain(now, now, MotionEvent.ACTION_HOVER_ENTER, x, y, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            bar.dispatchGenericMotionEvent(event)
+        }
+        assertEquals("Show the keyboard", node(View.NO_ID).contentDescription)
+        assertTrue(node(View.NO_ID).isClickable)
+        window.events.clear()
+        hover(5f, bar.height / 2f)
+        assertEquals(1, window.events.count { it.eventType == AccessibilityEvent.TYPE_VIEW_HOVER_ENTER })
+        assertTrue(click(View.NO_ID))
+        assertEquals(listOf("empty held"), done)
+        open()
+        wait(400)
+        assertNull(node(View.NO_ID).contentDescription)
+        assertFalse(node(View.NO_ID).isClickable)
+        assertFalse(click(View.NO_ID))
+        assertEquals(1, done.size)
+    }
+
+    @Test fun `only a word that does something is a button`() {
+        start(reader = true)
+        fun buttons() = bar.targets().map { node(it) }.onEach {
+            assertEquals(it.isClickable, it.className == "android.widget.Button")
+            assertEquals(it.isClickable, AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK in it.actionList)
+        }.map { it.isClickable }
+        signs.changed("the", "teh")
+        assertEquals(listOf(false, true), buttons())
+        assertFalse(bar.accessibilityNodeProvider!!.performAction(0, AccessibilityNodeInfo.ACTION_CLICK, null))
+        assertEquals(listOf("the", "teh"), shown())
+        signs.tookBack("teh")
+        assertEquals(listOf(false), buttons())
+        signs.deleted("this ")
+        assertEquals(listOf(true), buttons())
+        signs.choices(listOf("our", "out", "over"))
+        signs.choices(listOf("out", "over", "our"))
+        assertEquals(listOf(true, false, true), buttons())
+        signs.nextWord("day")
+        signs.settle()
+        wait(400)
+        assertEquals(listOf(true), buttons())
+    }
+
+    @Test fun `every sign has a name`() {
+        fun name(sign: String) = KeysBarAccessibility.spokenName(LineResult(sign, sign), "", isPrivate = false)
+        for ((sign, name) in listOf(
+            "€" to "euro", "→" to "rightwards arrow", "≤" to "less-than or equal to", "µ" to "micro", "Ω" to "ohm", "α" to "alpha", "Σ" to "sum",
+            "°C" to "celsius", "¯\\_(ツ)_/¯" to "shrug", "é" to "é", "ß" to "ß", "on my way" to "on my way",
+        )) assertEquals(sign, name, name(sign))
+        assertEquals("What was typed", KeysBarAccessibility.spokenName(LineResult("µ", "µ"), "µ", isPrivate = true))
     }
 
     private companion object {

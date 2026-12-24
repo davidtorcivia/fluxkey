@@ -103,6 +103,7 @@ internal class KeysSigns(
         it.isPrivate = isPrivate
         it.onWord = ::tapWord
         it.onResult = taps::result
+        it.onKeyboard = { taps.empty(isHeld = true) }
         it.onEmpty = { fromMs, untilMs -> if (fromMs - keyAt >= KEY_MS) taps.empty(isHeld = untilMs - fromMs >= EMPTY_MS) }
     }
 
@@ -148,13 +149,13 @@ internal class KeysSigns(
     override fun changed(word: String, typed: String) {
         val isKnown = typed.isNotBlank() && typed != word
         say(if (isKnown) "Autocorrected $typed to $word" else "Autocorrected to $word")
-        val words = listOfNotNull(BarWord(word), if (isKnown) BarWord(typed, isQuiet = true, spoken = "Back to $typed") else null)
+        val words = listOfNotNull(BarWord(word, isFixed = true), if (isKnown) BarWord(typed, isQuiet = true, spoken = "Back to $typed") else null)
         did(BarLine(words), CHANGED_MS) { if (it > 0) taps.takeBack() }
     }
 
     override fun tookBack(word: String) {
         say("Reverted to $word")
-        did(BarLine(listOf(BarWord(word))), BACK_MS, isShort = true) {}
+        did(BarLine(listOf(BarWord(word, isFixed = true))), BACK_MS, isShort = true) {}
     }
 
     /** A swipe up brings [text] back. */
@@ -168,7 +169,7 @@ internal class KeysSigns(
         say(KeySpeech.symbol(present))
         // The words stay where they are, and the mark goes on.
         val order = choices.takeIf { it.size == words.size && it.toSet() == words.toSet() } ?: words
-        val line = BarLine(order.map { BarWord(it, spoken = KeySpeech.symbol(it)) }, order.indexOf(present))
+        val line = BarLine(order.map { BarWord(it, spoken = KeySpeech.symbol(it), isFixed = it == present) }, order.indexOf(present))
         did(line, CHOICES_MS, isShort = true) {
             val index = words.indexOf(order[it])
             if (index > 0) taps.choice(index)
@@ -282,7 +283,7 @@ internal class KeysSigns(
         val chosen = state.results.getOrNull(state.chosen)?.let { KeysBarAccessibility.spokenName(it, state.typed, isPrivate) }
         when {
             before != null && before.typed == state.typed -> if (chosen != null && before.chosen != state.chosen) bar.announce(chosen)
-            state.typed.isEmpty() -> bar.announce("Search")
+            state.typed.isEmpty() -> bar.announce(if (chosen == null || isPrivate) "Search" else "Search, $chosen")
             isPrivate -> bar.announce(if (chosen == null) "No results" else "First result: $chosen")
             chosen == null -> bar.announce("${state.typed}, no results")
             else -> bar.announce("${state.typed}, first result: $chosen")

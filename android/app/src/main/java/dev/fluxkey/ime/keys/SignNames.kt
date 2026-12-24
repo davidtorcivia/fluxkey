@@ -10,6 +10,7 @@ internal object SignNames {
     class Signs(val signs: List<String>, val isEmojiFirst: Boolean, val rank: Int)
 
     private val byWord = HashMap<String, Signs>(1800)
+    private val bySign = HashMap<String, String>(600)
     private val words: Array<String>
 
     init {
@@ -22,12 +23,16 @@ internal object SignNames {
             val names = (if (cut < 0) text else text.substring(0, cut)).removePrefix(if (isEmojiFirst) "~" else "").split(' ')
             val found = Signs(if (cut < 0) emptyList() else text.substring(cut + 3).split(' '), isEmojiFirst, rank++)
             for (name in names) byWord[name] = found
+            found.signs.firstOrNull()?.let { bySign.putIfAbsent(it, names[0]) }
         }
         words = byWord.keys.filter { it[0].isLetter() }.toTypedArray().also { it.sort() }
     }
 
     /** What [word] stands for, in small letters. Null if it is not a name. */
     fun named(word: String): Signs? = byWord[word]
+
+    /** The first name for which [sign] is what people mean. */
+    fun nameOf(sign: String): String? = bySign[sign]
 
     /** What has a name that begins with [start], the name that is needed most first. */
     fun beginning(start: String): List<Signs> {

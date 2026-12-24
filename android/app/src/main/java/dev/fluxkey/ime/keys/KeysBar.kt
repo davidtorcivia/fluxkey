@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Insets
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Build
@@ -15,6 +16,7 @@ import android.view.RoundedCorner
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeProvider
 import dev.fluxkey.ime.KeyboardTheme
 import dev.fluxkey.ime.Lettering
@@ -50,6 +52,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     /** The bar was touched where it says nothing, from when until when. */
     var onEmpty: (Long, Long) -> Unit = { _, _ -> }
 
+    /** A screen reader asks for the keyboard on glass. */
+    var onKeyboard: () -> Unit = {}
+
     var mark: KeyMark? = null
         private set
     private var isMarkLocked = false
@@ -59,6 +64,10 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     private var below = 0
     private var beside = 0
     private var corner = 0
+
+    /** How high the system draws its buttons over the lower corners of a keyboard, with gesture navigation. 0 without them. */
+    private var buttons = 0
+    private var given = Insets.NONE
 
     /** How high the view is, and with it what the app has to leave free. */
     var reserved = 0
@@ -151,14 +160,22 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     private fun bodyOf(form: BarForm): Float = when (form) {
         BarForm.REST -> REST * density
-        BarForm.PAGE -> min(PAGE * density, resources.displayMetrics.heightPixels * PAGE_SHARE - below).coerceAtLeast(REST * density)
-        BarForm.OPEN -> LineGrid.height(wide.toFloat(), side, density, resources.displayMetrics.heightPixels * OPEN_SHARE - below)
+        BarForm.PAGE -> min(PAGE * density, resources.displayMetrics.heightPixels * PAGE_SHARE - under(form)).coerceAtLeast(REST * density)
+        BarForm.OPEN -> LineGrid.height(wide.toFloat(), side, density, resources.displayMetrics.heightPixels * OPEN_SHARE - under(form))
     }
 
-    private fun heightOf(form: BarForm) = (bodyOf(form) + 0.5f).toInt() + below
+    /** What is free below a form. At rest the words are between the buttons of the system. */
+    private fun under(form: BarForm) = if (form == BarForm.REST) below else max(below, buttons)
+
+    private fun heightOf(form: BarForm) = (bodyOf(form) + 0.5f).toInt() + under(form)
 
     /** From the sides of the screen, whose lower corners can be round. */
     private val side get() = max(SIDE * density, clearOfCorner(below + 7f * density) - 4f * density) + beside
+
+    /** The same at rest. */
+    private val restSide get() = max(
+        max(side, clearOfCorner(below + 9f * density) + beside), if (buttons > below) BUTTON * density + beside else 0f,
+    )
 
     /** How far from the side of the screen something has to stay that ends [above] pixels over its lower edge. */
     private fun clearOfCorner(above: Float): Float {
@@ -236,13 +253,14 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         wide = MeasureSpec.getSize(widthMeasureSpec)
+        readInsets()
         if (mover == null) {
             reserved = heightOf(form)
             edge = reserved.toFloat()
         }
         val high = resolveSize(reserved, heightMeasureSpec)
         setMeasuredDimension(wide, high)
-        val body = min(bodyOf(BarForm.PAGE).toInt(), (high - below).coerceAtLeast(0))
+        val body = min(bodyOf(BarForm.PAGE).toInt(), (high - under(BarForm.PAGE)).coerceAtLeast(0))
         page?.measure(
             MeasureSpec.makeMeasureSpec((wide - 2 * beside).coerceAtLeast(0), MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(body, MeasureSpec.EXACTLY),
@@ -252,7 +270,8 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         placeAll()
         page?.let {
-            it.layout(beside, height - below - it.measuredHeight, beside + it.measuredWidth, height - below)
+            val bottom = height - under(BarForm.PAGE)
+            it.layout(beside, bottom - it.measuredHeight, beside + it.measuredWidth, bottom)
             movePage()
         }
         if (isWaitingForRoom) {
@@ -263,7 +282,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     private fun placeAll() {
         // Room for the mark at both ends, or the words would not be in the middle.
-        val ends = max(side, clearOfCorner(below + 9f * density) + beside) + MARK_ROOM * density
+        val ends = restSide + MARK_ROOM * density
         val bottom = (height - below).toFloat()
         words.place(min(ends, width * 0.5f), max(width - ends, width * 0.5f), bottom - REST * density, bottom)
         grid.place(width.toFloat(), bodyOf(BarForm.OPEN), side)
@@ -271,6 +290,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        readInsets()
         requestApplyInsets()
     }
 
@@ -286,25 +306,34 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
         val oldBelow = below
         val oldBeside = beside
         val oldCorner = corner
+        val oldButtons = buttons
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bars = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
-            below = bars.bottom
-            beside = max(bars.left, bars.right)
+            given = insets.getInsets(barTypes())
+            buttons = insets.getInsets(WindowInsets.Type.captionBar()).bottom
         } else {
             @Suppress("DEPRECATION")
-            below = insets.systemWindowInsetBottom
-            @Suppress("DEPRECATION")
-            beside = max(insets.systemWindowInsetLeft, insets.systemWindowInsetRight)
+            given = Insets.of(insets.systemWindowInsetLeft, 0, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
         }
+        readInsets()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             corner = max(
                 insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
                 insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0,
             )
         }
-        if (below != oldBelow || beside != oldBeside || corner != oldCorner) requestLayout()
+        if (below != oldBelow || beside != oldBeside || corner != oldCorner || buttons != oldButtons) requestLayout()
         return insets
     }
+
+    /** After a turn, what the system gives to the window is cut to a size that it no longer has. The screen knows better. */
+    private fun readInsets() {
+        val real = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !isAttachedToWindow) given
+        else Insets.max(given, context.getSystemService(WindowManager::class.java).currentWindowMetrics.windowInsets.getInsets(barTypes()))
+        below = real.bottom
+        beside = max(real.left, real.right)
+    }
+
+    private fun barTypes() = WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout()
 
     /** What the system knew about its corners before apps could ask. */
     @SuppressLint("DiscouragedApi")
@@ -341,7 +370,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
             // It goes up with the bar, to the letters that are typed there.
             val restY = height - below - REST * 0.5f * density
             val openY = top + (LineGrid.TYPED * 0.5f + 1f) * density
-            val restX = max(side, clearOfCorner(below + 9f * density) + beside) + MARK_ROOM * 0.35f * density
+            val restX = restSide + MARK_ROOM * 0.35f * density
             val openX = side + LineGrid.START * 0.3f * density
             val alpha = markPaint.color ushr 24
             markPaint.alpha = (alpha * here * MARK_ALPHA).toInt()
@@ -438,6 +467,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
         /** On a low screen the page gets no more of it than a keyboard on glass does. */
         private const val PAGE_SHARE = 0.46f
         private const val SIDE = 8f
+
+        /** So far from the side of the screen a button of the system ends. */
+        private const val BUTTON = 78f
         private const val MARK_ROOM = 20f
         private const val MARK_ALPHA = 0.75f
     }

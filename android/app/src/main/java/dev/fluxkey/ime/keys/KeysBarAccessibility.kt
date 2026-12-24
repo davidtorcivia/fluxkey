@@ -13,7 +13,7 @@ import android.view.accessibility.AccessibilityNodeProvider
 import dev.fluxkey.ime.EmojiCatalog
 import dev.fluxkey.ime.KeySpeech
 
-/** Shows a screen reader the words and results of the bar, each as a button. Costs nothing while there is none. */
+/** Shows a screen reader the words and results of the bar, and at rest the way to the keyboard. Costs nothing while there is none. */
 internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNodeProvider() {
     private val manager = bar.context.getSystemService(AccessibilityManager::class.java)
     private var hovered = NONE
@@ -56,8 +56,15 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
 
     private fun idAt(x: Float, y: Float): Int {
         val target = bar.targetAt(x, y)
-        return if (target != KeysBar.NONE) target else if (bar.typedRow(box) && box.contains(x, y)) TYPED else NONE
+        return when {
+            target != KeysBar.NONE -> target
+            bar.form == BarForm.REST -> HOST
+            else -> if (bar.typedRow(box) && box.contains(x, y)) TYPED else NONE
+        }
     }
+
+    private fun isButton(id: Int) = id >= KeysBar.RESULT || id != TYPED && bar.line.words.getOrNull(id)?.isFixed == false
+    private fun classOf(id: Int) = if (isButton(id)) "android.widget.Button" else "android.widget.TextView"
 
     private fun placeOf(id: Int) = if (id == TYPED) bar.typedRow(box) else bar.cellOf(id, box)
 
@@ -73,7 +80,7 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
         @Suppress("DEPRECATION")
         val node = AccessibilityNodeInfo.obtain(bar, id)
         node.packageName = bar.context.packageName
-        node.className = if (id == TYPED) "android.widget.TextView" else "android.widget.Button"
+        node.className = classOf(id)
         node.contentDescription = nameOf(id)
         node.setParent(bar)
         node.isEnabled = true
@@ -89,7 +96,7 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
         node.isAccessibilityFocused = id == focused
         node.addAction(if (id == focused) AccessibilityAction.ACTION_CLEAR_ACCESSIBILITY_FOCUS else AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS)
         node.isSelected = if (id >= KeysBar.RESULT) id - KeysBar.RESULT == bar.state?.chosen else id == bar.line.marked
-        if (id != TYPED) {
+        if (isButton(id)) {
             node.isClickable = true
             node.addAction(AccessibilityAction.ACTION_CLICK)
         }
@@ -101,22 +108,34 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
         val node = AccessibilityNodeInfo.obtain(bar)
         bar.onInitializeAccessibilityNodeInfo(node)
         node.className = "android.inputmethodservice.KeyboardView"
-        // The view is clickable only to receive touches.
-        node.isClickable = false
-        node.removeAction(AccessibilityAction.ACTION_CLICK)
+        if (bar.form == BarForm.REST) {
+            node.contentDescription = "Show the keyboard"
+            node.isClickable = true
+            node.addAction(AccessibilityAction.ACTION_CLICK)
+        } else {
+            // The view is clickable only to receive touches.
+            node.isClickable = false
+            node.removeAction(AccessibilityAction.ACTION_CLICK)
+        }
         if (bar.typedRow(box)) node.addChild(bar, TYPED)
         for (id in bar.targets()) node.addChild(bar, id)
         return node
     }
 
     override fun performAction(id: Int, action: Int, arguments: Bundle?): Boolean {
-        if (id == HOST) return bar.performAccessibilityAction(action, arguments)
+        if (id == HOST) {
+            if (action != AccessibilityNodeInfo.ACTION_CLICK) return bar.performAccessibilityAction(action, arguments)
+            if (bar.form != BarForm.REST) return false
+            send(HOST, AccessibilityEvent.TYPE_VIEW_CLICKED)
+            bar.onKeyboard()
+            return true
+        }
         if (!placeOf(id)) return false
         return when (action) {
             AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS -> focus(id)
             AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS -> clearFocus(id)
             AccessibilityNodeInfo.ACTION_CLICK -> {
-                if (id == TYPED) return false
+                if (!isButton(id)) return false
                 send(id, AccessibilityEvent.TYPE_VIEW_CLICKED)
                 bar.take(id)
                 true
@@ -155,7 +174,7 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
         event.contentChangeTypes = change
         if (id != HOST) {
             event.setSource(bar, id)
-            event.className = "android.widget.Button"
+            event.className = classOf(id)
             if (placeOf(id)) event.contentDescription = nameOf(id)
         }
         send(event)
@@ -183,8 +202,15 @@ internal class KeysBarAccessibility(private val bar: KeysBar) : AccessibilityNod
             if (isPrivate && result.label.equals(typed, ignoreCase = true)) "What was typed" else spokenName(result)
 
         private fun spokenName(result: LineResult): String {
-            val sign = KeySpeech.symbol(result.label)
-            return if (sign != result.label || result.label.any { it.isLetterOrDigit() && it.code < 0x2000 }) sign else EmojiCatalog.spokenName(result.label)
+            val label = result.label
+            val sign = KeySpeech.symbol(label)
+            if (sign != label) return sign
+            val isRead = label.any { it.isLetterOrDigit() && it.code < 0x2000 }
+            // One sign has a good name in Unicode, but a letter of another alphabet and a picture made of signs do not.
+            val isOne = label.codePointCount(0, label.length) == 1
+            val isStrange = if (isOne) isRead && Character.UnicodeScript.of(label.codePointAt(0)) != Character.UnicodeScript.LATIN else !SignNames.isEmoji(label)
+            if (isStrange) SignNames.nameOf(label)?.let { return it }
+            return if (isRead) label else EmojiCatalog.spokenName(label)
         }
     }
 }

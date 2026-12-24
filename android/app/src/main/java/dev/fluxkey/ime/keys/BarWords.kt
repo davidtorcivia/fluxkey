@@ -8,8 +8,10 @@ import dev.fluxkey.ime.centeredBaseline
 import kotlin.math.max
 import kotlin.math.min
 
-/** [spoken] is what a screen reader calls it. A word that [isGone] is struck through. */
-internal data class BarWord(val text: String, val isQuiet: Boolean = false, val isGone: Boolean = false, val spoken: String = text)
+/** [spoken] is what a screen reader calls it. A word that [isGone] is struck through. A tap on one that is [isFixed] does nothing. */
+internal data class BarWord(
+    val text: String, val isQuiet: Boolean = false, val isGone: Boolean = false, val spoken: String = text, val isFixed: Boolean = false,
+)
 
 /** What the bar says at rest. [marked] is the present one of several, or -1. */
 internal data class BarLine(val words: List<BarWord>, val marked: Int = -1)
