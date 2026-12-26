@@ -107,8 +107,15 @@ class KeyboardCanvasView(
     internal var topBarPx = 0f
         private set
     private var navBarBottomInsetPx = 0
+    private var systemSwipePx = 0
 
-    internal val pressedKey: KeySpec? get() = touch.pressedKey
+    /** From here down there are no keys, only room, and a swipe up starts at its lower edge. */
+    internal val chinTop: Float get() = height - bottomChinPx()
+
+    /** From here down a swipe belongs to the system. */
+    internal val systemTop: Int get() = height - systemSwipePx
+
+    internal val pressedKey: KeySpec? get() = touch.pressedKey.takeUnless { touch.isPressSilent }
 
     private val isLandscape: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -123,6 +130,13 @@ class KeyboardCanvasView(
                 @Suppress("DEPRECATION")
                 insets.systemWindowInsetBottom
             }
+            val swipe = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                insets.getInsets(WindowInsets.Type.mandatorySystemGestures()).bottom
+            } else {
+                @Suppress("DEPRECATION")
+                insets.mandatorySystemGestureInsets.bottom
+            }
+            systemSwipePx = max(bottom, swipe)
             if (bottom != navBarBottomInsetPx) {
                 navBarBottomInsetPx = bottom
                 renderer.invalidateCache()

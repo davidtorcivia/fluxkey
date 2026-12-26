@@ -161,6 +161,18 @@ class KeysBarTest {
 
     // ---- Size ----
 
+    @Test fun `a swipe to another app that starts on the bar is no tap on it`() {
+        start()
+        val y = bar.height - 4f
+        touch(MotionEvent.ACTION_DOWN, 200f, y)
+        touch(MotionEvent.ACTION_MOVE, 200f, y - 20 * density)
+        touch(MotionEvent.ACTION_UP, 200f, y - 20 * density)
+        assertEquals(emptyList<String>(), done)
+        touch(MotionEvent.ACTION_DOWN, 200f, y)
+        touch(MotionEvent.ACTION_UP, 200f, y - 2 * density)
+        assertEquals(listOf("empty"), done)
+    }
+
     @Test fun `it is thin at rest and grows for the line and the page`() {
         start()
         assertEquals(dp(24f), bar.height)

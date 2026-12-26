@@ -35,8 +35,8 @@ android {
         applicationId = "dev.fluxkey.ime"
         minSdk = 29
         targetSdk = 37
-        versionCode = 18
-        versionName = "1.13.0"
+        versionCode = 19
+        versionName = "1.13.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

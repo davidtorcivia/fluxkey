@@ -14,12 +14,14 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.RoundedCorner
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeProvider
 import dev.fluxkey.ime.KeyboardTheme
 import dev.fluxkey.ime.Lettering
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -391,6 +393,8 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     /** The touch began on something, wherever it is now. */
     private var isOnTarget = false
+    private var downX = 0f
+    private var downY = 0f
 
     /** The places that can be tapped, also for a screen reader. Results come after [RESULT]. */
     fun targets(): List<Int> = when (form) {
@@ -431,6 +435,8 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
                 press(targetAt(event.x, event.y))
                 isOnTarget = pressed != NONE
             }
@@ -439,12 +445,16 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
                 val target = pressed
                 press(NONE)
                 if (target != NONE) take(target)
-                else if (form == BarForm.REST && !isOnTarget && targetAt(event.x, event.y) == NONE) onEmpty(event.downTime, event.eventTime)
+                else if (form == BarForm.REST && !isOnTarget && targetAt(event.x, event.y) == NONE && !hasMoved(event)) onEmpty(event.downTime, event.eventTime)
             }
             MotionEvent.ACTION_CANCEL -> press(NONE)
         }
         return true
     }
+
+    /** A swipe to another app can start on the bar. */
+    private fun hasMoved(event: MotionEvent) =
+        hypot(event.x - downX, event.y - downY) > ViewConfiguration.get(context).scaledTouchSlop
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
         form != BarForm.PAGE && accessibility.onHover(event) || super.dispatchHoverEvent(event)

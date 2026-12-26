@@ -466,6 +466,7 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         val wasSlip = isSlip
         val wasDragging = drag != Drag.NONE
         val wasHoldDeleting = holdDeleting
+        val key = pressedKey
         endPointer()
         kb.invalidate()
         if (wasSlip) return tapAt(downX, downY, event.eventTime)
@@ -474,10 +475,12 @@ internal class EmojiPanel(private val kb: KeyboardCanvasView) {
         val x = event.getX(idx)
         val y = event.getY(idx)
         val dx = x - downX
-        if (downY > gridBottom && abs(dx) >= kb.prefs.swipeThresholdDp * kb.density && abs(dx) > abs(y - downY) * 1.6f) {
+        if (downY > gridBottom && downY < kb.chinTop && abs(dx) >= kb.prefs.swipeThresholdDp * kb.density && abs(dx) > abs(y - downY) * 1.6f) {
             if (dx < 0f) kb.listener.onSwipeLeftDeleteWord() else kb.listener.onSwipeRightSpace(event.eventTime)
             return
         }
+        // Not on what a finger only reached from the keys or from below them.
+        if (downY > gridBottom && key?.rect?.contains(x, y) != true) return
         tapAt(x, y, event.eventTime)
     }
 
