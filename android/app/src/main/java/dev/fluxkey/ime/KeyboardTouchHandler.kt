@@ -220,7 +220,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         if (isBelowKeys && downPointerId != -1) spentPointers = spentPointers or (1 shl downPointerId)
         val previous = pressedKey
         if (!gestureConsumed && !longPressHandled) {
-            if (previous != null && !hasLeftTap(event, event.findPointerIndex(downPointerId))) {
+            if (previous != null && !isResting(event) && !hasLeftTap(event, event.findPointerIndex(downPointerId))) {
                 feelLate(previous)
                 kb.renderer.releaseTap()
                 kb.commitKey(previous, landingCentroidX(), landingCentroidY(), downTimeMs)
@@ -275,6 +275,10 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         kb.renderer.startTap(key, downX, downY)
         kb.renderer.releaseTap()
     }
+
+    /** Whether the finger rests on the line of the system. It wants something from the system, or nothing. */
+    private fun isResting(event: MotionEvent) =
+        isPressSilent && event.eventTime - downTimeMs >= ViewConfiguration.getLongPressTimeout()
 
     /** Whether the finger that landed below the keys has moved on, so that it does not mean one of them. */
     private fun hasLeftTap(event: MotionEvent, idx: Int) =
@@ -350,8 +354,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         val key = pressedKey ?: return
         if (gestureConsumed || cursorScrubActive || longPressHandled || momentarySymbolsActive) return
         if (hasLeftTap(event, idx)) return
-        // A finger that rests on the line of the system wants something from the system.
-        if (isPressSilent && event.eventTime - downTimeMs >= ViewConfiguration.getLongPressTimeout()) return
+        if (isResting(event)) return
         feelLate(key)
         val (x, y) = resolvedTapCoords(event.getX(idx), event.getY(idx), event.eventTime)
         kb.commitKey(key, x, y, event.eventTime)

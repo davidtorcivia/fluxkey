@@ -167,6 +167,21 @@ class BelowKeysTest {
     }
 
     @Test
+    fun aRestingFingerIsNotTypedByTheOtherThumb() {
+        val rig = rig()
+        for (column in listOf(0.5f, 0.95f)) {
+            rig.listener.events.clear()
+            rig.down(rig.x(column), rig.above(5f))
+            rig.idle(2000)
+            rig.down(rig.x(0.05f), rig.row(0), 1)
+            rig.idle(40)
+            rig.up(1)
+            rig.up(0)
+            assertEquals(listOf("letter q"), rig.listener.edits)
+        }
+    }
+
+    @Test
     fun whatGoesOnAfterAnotherFingerIsNoSwipeUp() {
         val rig = rig()
         for (edge in places) {
@@ -216,6 +231,7 @@ class BelowKeysTest {
                 assertEquals("$edge $column $dx $dy", emptyList<String>(), rig.swipeFrom(column, edge, dx, dy))
             }
         }
+        for (column in listOf(0.1f, 0.9f)) assertEquals(emptyList<String>(), rig.swipeFrom(column, 5f, 0f, 0f, ms = 600))
         rig.listener.events.clear()
         rig.down(rig.x(0.9f), rig.above(5f))
         assertEquals(emptyList<String>(), rig.listener.events)

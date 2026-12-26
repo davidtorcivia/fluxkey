@@ -9,6 +9,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.view.animation.AnimationUtils
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
@@ -70,6 +71,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private var pointerId = -1
     private var downX = 0f
     private var downY = 0f
+    private var downTimeMs = 0L
 
     /** The system may still take the finger, so the button is not felt or lit before it is used. */
     private var isSilent = false
@@ -671,6 +673,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
                 pointerId = event.getPointerId(i)
                 downX = x
                 downY = y
+                downTimeMs = event.eventTime
                 if (!isSilent) kb.listener.onKeyTouchDown()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
@@ -679,7 +682,9 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
                 pressed = null
                 val x = event.getX(i)
                 val y = event.getY(i)
-                if (kb.isBelow(target.bottom, downY) && kb.isPastTap(x - downX, y - downY)) return kb.invalidate()
+                val isResting = isSilent && event.eventTime - downTimeMs >= ViewConfiguration.getLongPressTimeout()
+                val isSwipe = kb.isBelow(target.bottom, downY) && kb.isPastTap(x - downX, y - downY)
+                if (isResting || isSwipe) return kb.invalidate()
                 if (targetAt(x, y) === target) {
                     if (isSilent) kb.listener.onKeyTouchDown()
                     tapped = target
