@@ -216,6 +216,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
             twoFingerTracking = true
         }
 
+        // It can still become the swipe to another app.
+        if (isBelowKeys && downPointerId != -1) spentPointers = spentPointers or (1 shl downPointerId)
         val previous = pressedKey
         if (!gestureConsumed && !longPressHandled) {
             if (previous != null && !hasLeftTap(event, event.findPointerIndex(downPointerId))) {
@@ -257,8 +259,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         val key = if (isOnStrip(y)) null else layout.findKeyAt(x, y)
         pressedKey = key
         downKeyAtStart = key
-        isBelowKeys = y > kb.chinTop
-        isPressSilent = isBelowKeys && y >= kb.systemTop
+        isBelowKeys = kb.isBelow(key?.rect?.bottom, y)
+        isPressSilent = isBelowKeys && kb.isSystems(y)
         if (key != null && !isPressSilent) {
             kb.listener.onKeyTouchDown()
             kb.renderer.startTap(key, x, y)
@@ -276,7 +278,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
 
     /** Whether the finger that landed below the keys has moved on, so that it does not mean one of them. */
     private fun hasLeftTap(event: MotionEvent, idx: Int) =
-        isBelowKeys && idx >= 0 && hypot(event.getX(idx) - downX, event.getY(idx) - downY) > TAP_REACH_DP * density
+        isBelowKeys && idx >= 0 && kb.isPastTap(event.getX(idx) - downX, event.getY(idx) - downY)
 
     private fun anchorTwoFingers(event: MotionEvent, i0: Int, i1: Int) {
         twoFingerStart0X = event.getX(i0)
@@ -329,7 +331,7 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         lastMoveX = downX
         cursorScrubAccumX = 0f
         downTimeMs = event.eventTime
-        isBelowKeys = downY > kb.chinTop
+        isBelowKeys = kb.isBelow(null, downY)
     }
 
     private fun onUpOrCancel(event: MotionEvent) {
@@ -348,6 +350,8 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
         val key = pressedKey ?: return
         if (gestureConsumed || cursorScrubActive || longPressHandled || momentarySymbolsActive) return
         if (hasLeftTap(event, idx)) return
+        // A finger that rests on the line of the system wants something from the system.
+        if (isPressSilent && event.eventTime - downTimeMs >= ViewConfiguration.getLongPressTimeout()) return
         feelLate(key)
         val (x, y) = resolvedTapCoords(event.getX(idx), event.getY(idx), event.eventTime)
         kb.commitKey(key, x, y, event.eventTime)
@@ -617,10 +621,5 @@ internal class KeyboardTouchHandler(private val kb: KeyboardCanvasView) {
     private fun landedMoving(): Boolean {
         val dt = earlyEndMs - downTimeMs
         return dt > 0L && hypot(earlyEndX - downX, earlyEndY - downY) / dt > 0.35f * density
-    }
-
-    private companion object {
-        /** A thumb that taps rolls less than this. */
-        const val TAP_REACH_DP = 10f
     }
 }

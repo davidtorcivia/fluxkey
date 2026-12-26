@@ -6,6 +6,7 @@ import dev.fluxkey.ime.FluxPrefs
 import dev.fluxkey.ime.KeyboardMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -14,10 +15,13 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 class BelowKeysTest {
 
-    private fun rig(setup: FluxPrefs.() -> Unit = {}) = KeyboardRig(setup = setup).apply {
+    private fun rig(setup: FluxPrefs.() -> Unit = {}) = KeyboardRig(setup = setup).apply { inset() }
+
+    /** As Android 17 reports them. */
+    private fun KeyboardRig.inset(bar: Float = 24f) {
         view.dispatchApplyWindowInsets(
             WindowInsets.Builder()
-                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, (24 * dp).toInt()))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, (bar * dp).toInt()))
                 .setInsets(WindowInsets.Type.mandatorySystemGestures(), Insets.of(0, 0, 0, (32 * dp).toInt()))
                 .build(),
         )
@@ -76,7 +80,7 @@ class BelowKeysTest {
     fun aTapStillTypes() {
         val rig = rig()
         for (edge in places) {
-            for ((dx, dy) in listOf(0f to 0f, 3f to -5f, -4f to 6f)) {
+            for ((dx, dy) in listOf(0f to 0f, 3f to -5f, -4f to 6f, 2f to 25f)) {
                 assertEquals("$edge", listOf("space"), rig.swipeFrom(0.5f, edge, dx, dy))
             }
             assertEquals("$edge", listOf("enter"), rig.swipeFrom(0.95f, edge, 0f, 0f))
@@ -153,6 +157,70 @@ class BelowKeysTest {
             assertEquals(listOf(what), rig.swipeFrom(0.5f, space / rig.dp, way, 0f))
         }
         assertEquals(listOf("undo"), rig.swipeFrom(0.5f, space / rig.dp, 0f, -60f))
+    }
+
+    @Test
+    fun aFingerThatRestsOnTheLineOfTheSystemTypesNothing() {
+        val rig = rig()
+        assertEquals(emptyList<String>(), rig.swipeFrom(0.5f, 5f, 0f, 0f, ms = 600))
+        assertEquals(listOf("space"), rig.swipeFrom(0.5f, 5f, 0f, 0f, ms = 100))
+    }
+
+    @Test
+    fun whatGoesOnAfterAnotherFingerIsNoSwipeUp() {
+        val rig = rig()
+        for (edge in places) {
+            rig.listener.events.clear()
+            rig.down(rig.x(0.5f), rig.above(edge))
+            rig.move(0, rig.x(0.5f), rig.above(edge + 5))
+            rig.down(rig.x(0.05f), rig.row(0), 1)
+            rig.up(1)
+            rig.swipe(0, 0f, -200 * rig.dp)
+            rig.up(0)
+            assertEquals("$edge", listOf("space", "letter q"), rig.listener.edits)
+        }
+    }
+
+    /** The line of the system can reach higher than the room below the keys. */
+    @Test
+    fun withoutRoomBelowTheKeysTheStripUnderThemIsStillTheSystems() {
+        val upright = rig { bottomLiftDp = 0 }
+        val sideways = KeyboardRig("w891dp-h411dp-land-notnight-420dpi").apply { inset() }
+        for ((rig, edges) in listOf(upright to 5..31, sideways to 5..31)) {
+            for (mode in listOf(KeyboardMode.QWERTY, KeyboardMode.SYMBOLS_1, KeyboardMode.EMOJI)) for (edge in edges step 2) {
+                for ((dx, dy) in listOf(0f to -60f, 60f to 0f, -60f to 0f, 14f to -14f)) {
+                    if (rig.view.mode != mode) rig.view.setMode(mode)
+                    val key = rig.view.keyLayout.run { if (mode == KeyboardMode.EMOJI) emojiBottomKeys else keys }.maxOf { it.rect.bottom }
+                    if (rig.above(edge.toFloat()) <= key) continue
+                    assertEquals("$mode $edge $dx $dy", emptyList<String>(), rig.swipeFrom(0.5f, edge.toFloat(), dx, dy))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun theKeysMakeRoomForInsetsThatComeLate() {
+        val rig = KeyboardRig("w891dp-h411dp-land-notnight-420dpi")
+        rig.inset(24f)
+        assertTrue(rig.view.keyLayout.keys.maxOf { it.rect.bottom } <= rig.above(24f))
+    }
+
+    @Test
+    fun aSwipeDoesNotEndADictation() {
+        val rig = rig()
+        rig.view.openVoice()
+        rig.idle(600)
+        rig.draw()
+        for (edge in places) for (column in listOf(0.1f, 0.9f)) {
+            for ((dx, dy) in listOf(0f to -15f, 0f to -40f, 0f to -60f, 0f to -200f, 40f to 0f, -40f to 0f)) {
+                assertEquals("$edge $column $dx $dy", emptyList<String>(), rig.swipeFrom(column, edge, dx, dy))
+            }
+        }
+        rig.listener.events.clear()
+        rig.down(rig.x(0.9f), rig.above(5f))
+        assertEquals(emptyList<String>(), rig.listener.events)
+        rig.up()
+        assertEquals(listOf("keyDown", "voiceDone"), rig.listener.events)
     }
 
     @Test

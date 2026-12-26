@@ -171,6 +171,20 @@ class KeysBarTest {
         touch(MotionEvent.ACTION_DOWN, 200f, y)
         touch(MotionEvent.ACTION_UP, 200f, y - 2 * density)
         assertEquals(listOf("empty"), done)
+        done.clear()
+        bar.dispatchApplyWindowInsets(insets((24 * density).toInt()))
+        wait(300)
+        signs.choices(listOf("the", "then", "they"))
+        wait(300)
+        val word = RectF().also { assertTrue(bar.cellOf(1, it)) }
+        for ((dx, dy) in listOf(0f to -12f, 0f to -40f, 0f to -200f, 20f to 0f)) {
+            touch(MotionEvent.ACTION_DOWN, word.centerX(), bar.height - 4f)
+            touch(MotionEvent.ACTION_MOVE, word.centerX() + dx * density, bar.height - 4f + dy * density)
+            touch(MotionEvent.ACTION_UP, word.centerX() + dx * density, bar.height - 4f + dy * density)
+            assertEquals("$dx $dy", emptyList<String>(), done)
+        }
+        tap(1)
+        assertEquals(1, done.size)
     }
 
     @Test fun `it is thin at rest and grows for the line and the page`() {

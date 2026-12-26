@@ -14,7 +14,6 @@ import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.RoundedCorner
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -444,8 +443,11 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
             MotionEvent.ACTION_UP -> {
                 val target = pressed
                 press(NONE)
-                if (target != NONE) take(target)
-                else if (form == BarForm.REST && !isOnTarget && targetAt(event.x, event.y) == NONE && !hasMoved(event)) onEmpty(event.downTime, event.eventTime)
+                when {
+                    target != NONE -> if (downY < height - below || !hasMoved(event)) take(target)
+                    form != BarForm.REST || isOnTarget || hasMoved(event) -> {}
+                    targetAt(event.x, event.y) == NONE -> onEmpty(event.downTime, event.eventTime)
+                }
             }
             MotionEvent.ACTION_CANCEL -> press(NONE)
         }
@@ -454,7 +456,7 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
 
     /** A swipe to another app can start on the bar. */
     private fun hasMoved(event: MotionEvent) =
-        hypot(event.x - downX, event.y - downY) > ViewConfiguration.get(context).scaledTouchSlop
+        hypot(event.x - downX, event.y - downY) > TAP * density
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean =
         form != BarForm.PAGE && accessibility.onHover(event) || super.dispatchHoverEvent(event)
@@ -468,6 +470,9 @@ internal class KeysBar(context: Context) : ViewGroup(context) {
         const val REST = 24f
         const val PAGE = 172f
         const val MOVE_MS = 160L
+
+        /** A thumb that taps rolls less than this. */
+        private const val TAP = 10f
         const val NONE = -1
         const val RESULT = 1000
 

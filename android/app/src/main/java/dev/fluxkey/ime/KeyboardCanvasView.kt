@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeProvider
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -109,11 +110,18 @@ class KeyboardCanvasView(
     private var navBarBottomInsetPx = 0
     private var systemSwipePx = 0
 
-    /** From here down there are no keys, only room, and a swipe up starts at its lower edge. */
-    internal val chinTop: Float get() = height - bottomChinPx()
+    /**
+     * Whether a finger that landed at [y] is below what ends at [bottom], such as a key: a swipe to another app starts
+     * there. The system may see it late or not at all, so what lands there can tap, but not swipe.
+     */
+    internal fun isBelow(bottom: Float?, y: Float): Boolean =
+        y > height - bottomChinPx() || isSystems(y) && bottom != null && y > bottom
 
-    /** From here down a swipe belongs to the system. */
-    internal val systemTop: Int get() = height - systemSwipePx
+    /** Whether a swipe that starts at [y] belongs to the system. */
+    internal fun isSystems(y: Float) = y >= height - systemSwipePx
+
+    /** Whether a finger that landed below the keys has gone too far for a tap. Nobody swipes down from there. */
+    internal fun isPastTap(dx: Float, dy: Float) = hypot(dx, min(dy, 0f)) > TAP_REACH_DP * density
 
     internal val pressedKey: KeySpec? get() = touch.pressedKey.takeUnless { touch.isPressSilent }
 
@@ -139,7 +147,8 @@ class KeyboardCanvasView(
             systemSwipePx = max(bottom, swipe)
             if (bottom != navBarBottomInsetPx) {
                 navBarBottomInsetPx = bottom
-                renderer.invalidateCache()
+                // Also if the height stays the same.
+                rebuildLayout()
                 requestLayout()
             }
             insets
@@ -485,5 +494,10 @@ class KeyboardCanvasView(
             KeyAction.SPACE -> if (emojiSearch.isQueryEmpty) exitEmojiSearch() else emojiSearch.append(' ')
             else -> {}
         }
+    }
+
+    private companion object {
+        /** A thumb that taps rolls less than this. */
+        const val TAP_REACH_DP = 10f
     }
 }

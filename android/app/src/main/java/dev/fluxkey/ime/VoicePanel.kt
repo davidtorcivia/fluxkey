@@ -68,6 +68,11 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
 
     private var pressed: RectF? = null
     private var pointerId = -1
+    private var downX = 0f
+    private var downY = 0f
+
+    /** The system may still take the finger, so the button is not felt or lit before it is used. */
+    private var isSilent = false
 
     /** What was tapped last. Null if nothing was, and it closes by itself. */
     private var tapped: RectF? = null
@@ -638,7 +643,7 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
     private fun drawButton(canvas: Canvas, rect: RectF, label: String, color: Int, ink: Int, seen: Float, edge: Float, shown: Float) {
         val corner = KeyboardRenderer.CORNER_DP * kb.density
         val theme = kb.paints.theme
-        val isPressed = pressed === rect
+        val isPressed = pressed === rect && !isSilent
         val text = kb.paints.text
         val fill = kb.paints.fill
         fill.color = (if (isPressed) theme.keyPressedBgColor else color) and 0x00FFFFFF or ((seen * 255f).toInt() shl 24)
@@ -660,15 +665,23 @@ internal class VoicePanel(private val kb: KeyboardCanvasView) {
                 val x = event.getX(i)
                 val y = event.getY(i)
                 if (kb.handleGutterTap(x, y)) return
-                pressed = targetAt(x, y) ?: return
+                val target = targetAt(x, y) ?: return
+                pressed = target
+                isSilent = kb.isBelow(target.bottom, y) && kb.isSystems(y)
                 pointerId = event.getPointerId(i)
-                kb.listener.onKeyTouchDown()
+                downX = x
+                downY = y
+                if (!isSilent) kb.listener.onKeyTouchDown()
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val target = pressed
                 if (target == null || event.getPointerId(i) != pointerId) return
                 pressed = null
-                if (targetAt(event.getX(i), event.getY(i)) === target) {
+                val x = event.getX(i)
+                val y = event.getY(i)
+                if (kb.isBelow(target.bottom, downY) && kb.isPastTap(x - downX, y - downY)) return kb.invalidate()
+                if (targetAt(x, y) === target) {
+                    if (isSilent) kb.listener.onKeyTouchDown()
                     tapped = target
                     if (target === cancelRect) kb.listener.onVoiceCancel() else kb.listener.onVoiceDone()
                 }
